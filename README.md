@@ -2,7 +2,7 @@
 
 Mul compiles typed programs into bytecode for [Multicall4V1](https://github.com/Juglipaff/multicall4). A program can read balances, call contracts, decode replies, branch on results and revert a whole batch. The `mulc` CLI writes a binary file. Execution happens when a Multicall4V1 interpreter receives that file's contents.
 
-[Language reference](LANGUAGE.md) · [Examples](examples/) · [Local tests](#local-tests) · [Benchmarks](benches/m13/README.md) · [Report a security issue](SECURITY.md) · [Release guide](RELEASING.md)
+[Language reference](LANGUAGE.md) · [Examples](examples/) · [Local tests](#local-tests) · [Benchmarks](benches/m13/README.md) · [Report a security issue](SECURITY.md)
 
 ## Install and compile
 
