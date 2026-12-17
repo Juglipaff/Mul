@@ -1,0 +1,80 @@
+name: Mul CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mul-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.97.1"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: "3.12.12"
+
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: "24.13.0"
+          package-manager-cache: false
+
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf
+        with:
+          version: v1.5.1
+
+      - name: Install compiler and check README example
+        run: |
+          cargo install --locked --path . --root "$RUNNER_TEMP/mul"
+          "$RUNNER_TEMP/mul/bin/mulc" --help
+          "$RUNNER_TEMP/mul/bin/mulc" examples/answer.mul "$RUNNER_TEMP/answer.bin"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          actual = (Path(os.environ["RUNNER_TEMP"]) / "answer.bin").read_bytes()
+          expected = bytes.fromhex(Path("tests/m20_1/snapshots/answer.hex").read_text())
+          if actual != expected:
+              raise SystemExit("Installed mulc output differs from answer.hex")
+          PY
+
+      - name: Prepare fixtures and reproduce them offline
+        run: |
+          root="$(python3 scripts/setup-fixtures.py)"
+          offline="$(python3 scripts/setup-fixtures.py --offline)"
+          test -n "$root" && test "$offline" = "$root" || exit 1
+          echo "MUL_MULTICALL4_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Run full suite
+        run: cargo test --locked --no-fail-fast
+
+      - name: Run M13 benchmark comparisons
+        run: |
+          cargo bench --locked --bench m13 > "$RUNNER_TEMP/m13.json"
+          python3 - "$RUNNER_TEMP/m13.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_text())
+          baseline = Path("tests/m14_1/m13.txt").read_text().splitlines()[1:]
+          expected = {line.split()[0] for line in baseline}
+          if not expected or set(report["cases"]) != expected or report["count"] != len(expected):
+              raise SystemExit("M13 report differs from workload manifest")
+          print(f"Compared {len(expected)} workloads against handwritten V1 and Solidity")
+          PY

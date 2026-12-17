@@ -1,0 +1,17 @@
+uint n = callvalue();
+if (n > 30) {
+    revert "range";
+}
+
+uint current = 0;
+uint next = 1;
+while {
+    if (n == 0) {
+        break;
+    }
+    uint sum = current + next;
+    current = next;
+    next = sum;
+    n = n - 1;
+}
+halt current;

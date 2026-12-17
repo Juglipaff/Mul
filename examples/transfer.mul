@@ -1,0 +1,9 @@
+import token from "abi/ERC20.json";
+
+address echo = 0x4444444444444444444444444444444444444444;
+bytes request = token.transfer(address, uint256).encode(caller(), callvalue());
+(bool ok, bytes reply) = call(echo, 0, request);
+if (!ok) {
+    revert reply;
+}
+halt reply;

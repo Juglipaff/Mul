@@ -1,0 +1,14 @@
+{
+  "multicall4": {
+    "url": "https://registry.npmjs.org/@juglipaff/multicall4/-/multicall4-1.0.1.tgz",
+    "sha512": "IvMIZ/zlSrOOSD7TlzPFUVUMR3mttFEB2AzRAQtmBfNBRHkOtL7ONAb4KA1dMfJj/p+r2qi39BZ0h7iHnNiaqg=="
+  },
+  "openzeppelin": {
+    "url": "https://registry.npmjs.org/@openzeppelin/contracts/-/contracts-5.6.1.tgz",
+    "sha512": "Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w=="
+  },
+  "solc": {
+    "url": "https://registry.npmjs.org/solc/-/solc-0.8.36.tgz",
+    "sha512": "cnDhjWo8dC5FxnEwCrWxUsJS7RPsHf+pVUe9Tr/+b15sQ40WCVn4vX4R+tOvN5gRfEgiquvFzfF4VV0kSnknhw=="
+  }
+}

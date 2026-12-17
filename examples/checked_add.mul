@@ -1,0 +1,4 @@
+import math from "lib/math.mul";
+
+uint maximum = ~0;
+halt math.safeAdd(maximum - 10, callvalue());

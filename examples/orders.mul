@@ -1,0 +1,22 @@
+struct Order {
+    address maker;
+    uint amount;
+    bytes memo;
+}
+
+uint count = callvalue();
+if (count > 8) {
+    revert "range";
+}
+
+Order[] orders = Order[]();
+while {
+    uint i = len(orders);
+    if (i == count) {
+        break;
+    }
+    uint amount = i + 1;
+    bytes memo = slice(bytes(amount), 32 - i, i);
+    push(orders, Order(caller(), amount, memo));
+}
+halt (Order[]).encode(orders);

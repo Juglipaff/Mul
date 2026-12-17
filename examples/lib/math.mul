@@ -1,0 +1,7 @@
+export fn safeAdd(uint a, uint b) -> uint {
+    uint sum = a + b;
+    if (sum < a) {
+        revert "add";
+    }
+    return sum;
+}

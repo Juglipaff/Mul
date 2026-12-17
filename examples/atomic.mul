@@ -1,0 +1,22 @@
+address counter = 0x6666666666666666666666666666666666666666;
+address reject = 0x5555555555555555555555555555555555555555;
+uint half = callvalue() / 2;
+
+(bool firstOk, bytes first) = call(counter, half, "first");
+if (!firstOk) {
+    revert first;
+}
+
+if (callvalue() % 2 == 1) {
+    (bool accepted, bytes reason) = call(reject, 0, "cancel");
+    if (!accepted) {
+        revert reason;
+    }
+    revert "cancel";
+}
+
+(bool secondOk, bytes second) = call(counter, half, "second");
+if (!secondOk) {
+    revert second;
+}
+halt uint(second);

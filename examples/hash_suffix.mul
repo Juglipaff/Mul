@@ -1,0 +1,4 @@
+uint input = callvalue();
+uint length = input % 33;
+bytes suffix = slice(bytes(input), 32 - length, length);
+halt keccak(suffix);
