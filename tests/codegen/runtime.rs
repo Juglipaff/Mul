@@ -22,7 +22,11 @@ pub enum Outcome {
 }
 
 fn install(db: &mut InMemoryDB, address: [u8; 20], code: &str, balance: u128) {
-    let code = Bytecode::new_raw(hex::decode(code).unwrap().into());
+    install_bytes(db, address, hex::decode(code).unwrap(), balance);
+}
+
+fn install_bytes(db: &mut InMemoryDB, address: [u8; 20], code: Vec<u8>, balance: u128) {
+    let code = Bytecode::new_raw(code.into());
     let account = AccountInfo::new(U256::from(balance), 1, code.hash_slow(), code);
     db.insert_account_info(Address::from(address), account);
 }
@@ -30,14 +34,20 @@ fn install(db: &mut InMemoryDB, address: [u8; 20], code: &str, balance: u128) {
 fn snapshot() -> InMemoryDB {
     static DB: OnceLock<InMemoryDB> = OnceLock::new();
     DB.get_or_init(|| {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../multicall4/out/Multicall4V1.sol/Multicall4V1.json");
-        let artifact: Value = serde_json::from_slice(&std::fs::read(&path)
-            .unwrap_or_else(|e| panic!("Multicall4 V1 artifact {}: {e}", path.display()))).unwrap();
-        let runtime = artifact["deployedBytecode"]["object"].as_str().unwrap();
-        assert!(runtime.len() > 2);
+        let root = std::env::var_os("MUL_MULTICALL4_ROOT").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../multicall4"));
+        let path = root.join("out/Multicall4V1.sol/Multicall4V1.json");
+        let file = path.display();
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("Multicall4 artifact {file}: {e}"));
+        let artifact: Value = serde_json::from_slice(&data)
+            .unwrap_or_else(|e| panic!("{file}: invalid JSON: {e}"));
+        let object = artifact["deployedBytecode"]["object"].as_str()
+            .unwrap_or_else(|| panic!("{file}: missing deployedBytecode.object string"));
+        let runtime = hex::decode(object)
+            .unwrap_or_else(|e| panic!("{file}: invalid deployedBytecode hex: {e}"));
+        assert!(!runtime.is_empty(), "{file}: empty deployedBytecode.object");
         let mut db = InMemoryDB::default();
-        install(&mut db, VM, runtime, 0);
+        install_bytes(&mut db, VM, runtime, 0);
         install(&mut db, ECHO, ECHO_CODE, 123);
         install(&mut db, FAIL, "365f5f37365ffd", 0);
         install(&mut db, COUNTER, "5f54600101805f555f5260205ff3", 0);

@@ -60,8 +60,11 @@ fn setup(db: &mut InMemoryDB, to: TxKind, data: &[u8]) -> ExecutionResult {
     run.result
 }
 
+#[path = "../../tests/common/solidity.rs"]
+mod solidity;
+
 fn deploy(db: &mut InMemoryDB, artifacts: &Value, name: &str, args: &[Token]) -> (Address,Value) {
-    let mut init = hex::decode(artifacts[name]["evm"]["bytecode"]["object"].as_str().unwrap()).unwrap();
+    let mut init = hex::decode(solidity::bytecode(artifacts, name)).expect("validated bytecode");
     init.extend(encode(args));
     let result = setup(db,TxKind::Create,&init);
     let gas = result.gas_used();
@@ -85,6 +88,13 @@ pub struct Env {
 }
 
 impl Env {
+    pub fn fixture() -> (Self, std::collections::BTreeMap<String, String>) {
+        let artifacts = solidity::compile("benches/m13/compile.cjs", &["Runner"]);
+        let imports = ["Asset", "Router", "Book"].into_iter()
+            .map(|name| (format!("{name}.json"), artifacts[name]["abi"].to_string())).collect();
+        (Self::new(&artifacts), imports)
+    }
+
     pub fn new(artifacts: &Value) -> Self {
         let mut db = InMemoryDB::default();
         db.insert_account_info(user(),AccountInfo {balance:U256::from(u128::MAX),..Default::default()});

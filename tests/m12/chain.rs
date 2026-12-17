@@ -35,14 +35,12 @@ pub fn calldata(sig: &str, args: &[Token]) -> Vec<u8> {
     [Keccak256::digest(sig.as_bytes())[..4].to_vec(),encode(args)].concat()
 }
 
+#[path = "../common/solidity.rs"]
+mod solidity;
+
 fn contracts() -> &'static Value {
     static ARTIFACTS: OnceLock<Value> = OnceLock::new();
-    ARTIFACTS.get_or_init(|| {
-        let out = Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/tests/m12/compile.cjs"))
-            .output().expect("Node.js required for local solc-js fixtures");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        serde_json::from_slice(&out.stdout).unwrap()
-    })
+    ARTIFACTS.get_or_init(|| solidity::compile("tests/m12/compile.cjs", &[]))
 }
 
 struct Node {
@@ -143,8 +141,7 @@ impl Chain {
         let user = accounts[0].as_str().unwrap().to_owned();
         let recipient = accounts[1].as_str().unwrap().to_owned();
         let deploy = |name: &str| {
-            let code = artifacts[name]["evm"]["bytecode"]["object"].as_str().unwrap();
-            assert!(!code.is_empty());
+            let code = solidity::bytecode(artifacts, name);
             let receipt = node.send(json!({"from":user,"data":format!("0x{code}"),"gas":"0x3938700"}),true);
             let address = receipt["contractAddress"].as_str().unwrap().to_owned();
             assert_ne!(node.rpc("eth_getCode",json!([address,"latest"])),"0x");

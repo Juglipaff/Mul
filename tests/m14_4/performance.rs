@@ -5,7 +5,7 @@ use sha3::{Digest, Keccak256};
 use proptest::prelude::*;
 use revm::primitives::Address;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, process::Command, sync::OnceLock};
+use std::{collections::BTreeMap, sync::OnceLock};
 
 #[path = "../../benches/m13/engine.rs"]
 mod engine;
@@ -45,14 +45,7 @@ struct Fixture {
 fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
-        let result = Command::new("node")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"),"/benches/m13/compile.cjs"))
-            .output().expect("M13 requires Node.js and sibling multicall4 checkout");
-        assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
-        let artifacts: Value = serde_json::from_slice(&result.stdout).unwrap();
-        let imports = ["Asset","Router","Book"].into_iter()
-            .map(|name| (format!("{name}.json"),artifacts[name]["abi"].to_string())).collect();
-        let env = Env::new(&artifacts);
+        let (env, imports) = Env::fixture();
         let cases = workloads::all(&env).into_iter().map(|c| (c.name.clone(),c)).collect();
         Fixture {env,imports,cases}
     })
@@ -388,3 +381,6 @@ fn propagated_width_reaches_create2_without_changing_address() {
     preimage.extend(Keccak256::digest([0x60,1,0x5f,0xf3]));
     savings(template,">31","==32",32,Keccak256::digest(preimage)[12..].to_vec());
 }
+
+#[path = "../m19/cost.rs"]
+mod m19;

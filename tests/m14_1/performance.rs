@@ -1,7 +1,6 @@
 use super::*;
 use super::properties::{Op,Tree,trees};
 use proptest::prelude::*;
-use std::process::Command;
 use std::sync::OnceLock;
 
 const FIELDS: [&str;6] = ["transaction gas","execution gas","program bytes","calldata gas","EVM steps","peak frame bytes"];
@@ -29,14 +28,7 @@ struct Sample {
 fn fixture() -> &'static Fixture {
     static ONCE: OnceLock<Fixture> = OnceLock::new();
     ONCE.get_or_init(|| {
-        let compiled = Command::new("node")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"),"/benches/m13/compile.cjs"))
-            .output().expect("M13 needs Node.js and the sibling multicall4 checkout");
-        assert!(compiled.status.success(),"{}",String::from_utf8_lossy(&compiled.stderr));
-        let artifacts: Value = serde_json::from_slice(&compiled.stdout).unwrap();
-        let imports = ["Asset","Router","Book"].into_iter()
-            .map(|name| (format!("{name}.json"),artifacts[name]["abi"].to_string())).collect();
-        let env = Env::new(&artifacts);
+        let (env, imports) = Env::fixture();
         let workloads: BTreeMap<_,_> = workloads::all(&env).into_iter()
             .map(|case| (case.name.clone(),case)).collect();
         let mut baseline = BTreeMap::new();
@@ -271,3 +263,6 @@ proptest! {
         relative_budget(&chain(n,right),input.into());
     }
 }
+
+#[path = "../m19/baseline.rs"]
+mod m19;

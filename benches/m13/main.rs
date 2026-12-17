@@ -9,7 +9,6 @@ use revm::primitives::{Address,hex};
 use serde_json::{Value,json};
 use sha3::{Digest,Keccak256};
 use std::collections::BTreeMap;
-use std::process::Command;
 
 const FUNDS: u128 = 100_001;
 const RESERVE_IN: u128 = 1_000_000;
@@ -99,13 +98,7 @@ fn report(case: &Case, result: &Value) {
 
 fn main() {
     let filter = std::env::var("M13_FILTER").unwrap_or_default();
-    let compiled = Command::new("node").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/benches/m13/compile.cjs"))
-        .output().expect("Node.js required for pinned Solidity compiler");
-    assert!(compiled.status.success(),"{}",String::from_utf8_lossy(&compiled.stderr));
-    let artifacts: Value = serde_json::from_slice(&compiled.stdout).expect("Solidity artifacts");
-    let imports = ["Asset","Router","Book"].into_iter()
-        .map(|name| (format!("{name}.json"),artifacts[name]["abi"].to_string())).collect();
-    let env = Env::new(&artifacts);
+    let (env, imports) = Env::fixture();
     let mut rows = BTreeMap::new();
     eprintln!("{:<23} {:^30} | {:^30} | {:^30} | {:^17}",
         "workload","Mul","handwritten V1","Solidity","Mul tx ratios");
