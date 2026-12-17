@@ -1,0 +1,22 @@
+import token from '../Asset.json';
+import math from './safe.mul';
+
+export struct Payment {address recipient;uint amount;}
+
+export fn available(address asset,address holder)->uint {
+    (bool ok,bytes data)=call(asset,0,token.balanceOf(address).encode(holder));
+    if(!ok){revert data;}
+    uint n=token.balanceOf(address).decode(data);
+    return n;
+}
+
+export fn pay(address asset,Payment payment)->uint {
+    uint beforeAmount=available(asset,self());
+    (bool ok,bytes data)=call(asset,0,token.transfer(address,uint256).encode(payment.recipient,payment.amount));
+    if(!ok){revert data;}
+    bool sent=token.transfer(address,uint256).decode(data);
+    if(!sent){revert 'false';}
+    return math.safeSub(beforeAmount,payment.amount);
+}
+
+revert 'library executed';

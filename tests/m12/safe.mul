@@ -1,0 +1,16 @@
+export fn safeAdd(uint a,uint b)->uint {
+    uint result=a+b;
+    if(result<a){revert 'add';}
+    return result;
+}
+
+export fn safeSub(uint a,uint b)->uint {
+    if(b>a){revert 'sub';}
+    return a-b;
+}
+
+export fn safeMul(uint a,uint b)->uint {
+    uint result=a*b;
+    if(a!=0 && result/a!=b){revert 'mul';}
+    return result;
+}
