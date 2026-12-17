@@ -81,7 +81,7 @@ impl Generator<'_> {
                 a.push_word(32);
                 a.dup(regs[0],4);
                 a.dup(block,4);
-                a.op(8);
+                a.op(DUP);
                 a.dup(HP,32);
                 a.dup(block,32);
                 a.op(ADD);
@@ -120,7 +120,7 @@ impl Generator<'_> {
                 if elem.unrestricted() {
                     a.dup(length,32);
                     a.push_word(63);
-                    a.op(0x29);
+                    a.op(GT);
                     a.require_top();
                     a.load_word(start);
                     a.push_word(32);
@@ -157,25 +157,6 @@ impl Generator<'_> {
 }
 
 impl Asm {
-    pub(super) fn load_word(&self, ptr: Reg) {
-        self.dup(ptr,4);
-        self.push(&32u32.to_be_bytes());
-        self.op(8);
-    }
-
-    pub(super) fn push_word(&self, n: u32) {
-        let mut word = [0;32];
-        word[28..].copy_from_slice(&n.to_be_bytes());
-        self.push(&word);
-    }
-
-    pub(super) fn require_top(&self) {
-        let ok = self.label();
-        self.branch_top(ok);
-        self.pair(0,0,3);
-        self.mark(ok);
-    }
-
     fn expect_word(&self, r: Reg, n: u32) {
         self.dup(r,32);
         self.push_word(n);
@@ -184,10 +165,10 @@ impl Asm {
     }
 
     pub(super) fn reserve(&self, count: Reg) {
-        self.op(20);
+        self.op(ADDRESS);
         self.push(&u32::MAX.to_be_bytes());
         self.dup(count,4);
-        self.op(0x1b);
+        self.op(EXTCODECOPY);
         self.advance(count);
     }
 
@@ -295,7 +276,7 @@ impl Asm {
             let end = self.bin(HP, ADD, bytes);
             self.require(self.le(end, self.num(u32::MAX)));
             let cost = self.bin(words, MUL, self.num(GAS_PER_DECODED_WORD));
-            self.op(19);
+            self.op(GAS);
             let available = self.take();
             self.require(self.le(cost, available));
         });

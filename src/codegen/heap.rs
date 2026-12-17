@@ -170,7 +170,7 @@ impl Region {
             }
             a.dup(base,4);
             a.dup(discard,4);
-            a.op(10);
+            a.op(POP);
             a.set(HP,dest);
         } else {
             a.rewind(base);
@@ -212,21 +212,21 @@ impl Asm {
 
     fn rewind_loop(&self, base: Reg, bias: Reg) {
         self.dup(base,32);
-        self.pair(HP,32,9);
+        self.pair(HP, 32, SWAP);
         self.dup(bias,32);
         self.op(ADD);
-        self.op(10);
+        self.op(POP);
     }
 
     pub(super) fn rewind(&self, base: Reg) {
         self.dup(base,32);
-        self.pair(HP,32,9);
+        self.pair(HP, 32, SWAP);
         self.dup(HP,32);
         self.op(SUB);
-        self.pair(SCRATCH,32,9);
+        self.pair(SCRATCH, 32, SWAP);
         self.dup(HP,4);
         self.dup(SCRATCH,4);
-        self.op(10);
+        self.op(POP);
         self.pop_top(32);
     }
 }

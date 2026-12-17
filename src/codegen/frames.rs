@@ -34,8 +34,8 @@ impl ScalarLoop {
                     Token::Plus => ADD,
                     Token::Star => MUL,
                     Token::BitAnd => AND,
-                    Token::BitOr => 0x2f,
-                    Token::BitXor => 0x30,
+                    Token::BitOr => OR,
+                    Token::BitXor => XOR,
                     _ => return None,
                 };
                 (call,Some(opcode))
@@ -170,7 +170,7 @@ impl Generator<'_> {
                 }
             }
             let size = args.len() as u32*32;
-            a.pair(ARGS,size,9);
+            a.pair(ARGS, size, SWAP);
             a.pop_top(size);
         } else {
             for (i,r) in self.args(scope,args)?.into_iter().enumerate() {
@@ -197,7 +197,7 @@ impl Generator<'_> {
         a.branch_top(done);
         if let Some(op) = plan.reduction {
             self.stack(&scope,&plan.next[0],32,depth)?;
-            a.pair(ARGS,32,9);
+            a.pair(ARGS, 32, SWAP);
             a.op(op);
         } else {
             self.arguments(&scope,&plan.next)?;
@@ -208,7 +208,7 @@ impl Generator<'_> {
         a.store(ARGS);
         a.push(&[1]);
         a.dup(LINK,4);
-        a.op(1);
+        a.op(JUMPI);
         Ok(())
     }
 
@@ -246,7 +246,7 @@ impl Generator<'_> {
         let saved = scope.frame.filter(|_| !fast).map(|start| (start,top-start));
         if !fast { a.set(FRAME,HP); }
         if let Some((start,size)) = saved {
-            a.pair(start,size,8);
+            a.pair(start, size, DUP);
             a.bump(size);
         }
         a.link(resume);
@@ -255,12 +255,67 @@ impl Generator<'_> {
         if let Some((start,size)) = saved {
             a.dup(FRAME,4);
             a.push(&size.to_be_bytes());
-            a.op(8);
-            a.pair(start,size,9);
+            a.op(DUP);
+            a.pair(start, size, SWAP);
             a.pop_top(size);
         }
         if !fast || base.is_some() { a.reclaim_call(base.unwrap_or(FRAME),ty); }
         let n = match ty { Ty::Void => 0, Ty::Tuple(ts) => ts.len(), _ => 1 };
         Ok((0..n).map(|i| a.copy(ARGS+i as u32*32)).collect())
+    }
+}
+
+impl Generator<'_> {
+    pub(super) fn emit_function(&self, function: &mut Function) -> Result<()> {
+        let a = &self.a;
+        let mark = a.checkpoint();
+        a.mark(self.functions[&function.id]);
+        if self.plans.inline.contains_key(&function.id) { return Ok(()); }
+        if let Some(plan) = self.plans.loops.get(&function.id) {
+            return self.scalar_loop(function, plan);
+        }
+        let mut scope = Scope {
+            frame: Some(a.copy(LINK)),
+            responses: responses::analyze(&mut function.body),
+            ..Scope::default()
+        };
+        a.copy(FRAME);
+        for (i, param) in function.params.iter().enumerate() {
+            scope.vars.insert(*param, a.copy(ARGS + i as u32 * 32));
+        }
+        self.block(&scope, &function.body)?;
+        self.ret(&scope, &[])?;
+        a.release(mark, &[]);
+        Ok(())
+    }
+
+    pub(super) fn emit_return(&self, scope: &Scope, values: &[Value]) -> Result<()> {
+        if let Some((output, end)) = scope.inline_exit {
+            let value = values.first().context("missing inline return value")?;
+            self.stack(scope, value, 32, 0)?;
+            self.a.store(output);
+            self.a.jump(end);
+            return Ok(());
+        }
+        if self.tail_call(scope, values)? { return Ok(()); }
+        if let [value] = values && expressions::stackable(value) {
+            self.stack(scope, value, 32, 0)?;
+            self.a.store(ARGS);
+            return self.ret(scope, &[]);
+        }
+        self.ret(scope, &self.args(scope, values)?)
+    }
+
+    pub(super) fn ret(&self, scope: &Scope, regs: &[Reg]) -> Result<()> {
+        let a = &self.a;
+        let frame = scope.frame.context("return outside function")?;
+        for (i, r) in regs.iter().enumerate() {
+            a.set(ARGS + i as u32 * 32, *r);
+        }
+        a.set(FRAME, frame + 32);
+        a.push(&[1]);
+        a.dup(frame, 4);
+        a.op(JUMPI);
+        Ok(())
     }
 }

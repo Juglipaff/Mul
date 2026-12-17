@@ -121,7 +121,7 @@ fn accumulation(tail: &mut [Stmt], data: Local) -> Option<(Local,u8,usize)> {
         || !matches!(right.value,Expr::Local(id) if id==input) { return None; }
     let opcode = match op {
         Token::Plus => ADD, Token::Minus => SUB, Token::Star => MUL,
-        Token::BitAnd => AND, Token::BitOr => 0x2f, Token::BitXor => 0x30,
+        Token::BitAnd => AND, Token::BitOr => OR, Token::BitXor => XOR,
         _ => return None,
     };
     (!analysis::escapes(&tail[offset+1..], &[data,input])).then_some((dst,opcode,offset+1))

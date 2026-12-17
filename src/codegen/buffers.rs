@@ -174,7 +174,7 @@ impl Asm {
     pub(super) fn store_at(&self, ptr: Reg) {
         self.dup(ptr,4);
         self.push(&32u32.to_be_bytes());
-        self.op(9);
+        self.op(SWAP);
         self.pop_top(32);
     }
 
@@ -260,12 +260,12 @@ impl Generator<'_> {
                     let ptr = scope.vars[&id];
                     self.stack(scope,index,32,0)?;
                     if checked {
-                        a.pair(SCRATCH,32,9);
+                        a.pair(SCRATCH, 32, SWAP);
                         a.dup(SCRATCH,32);
                         a.load_word(ptr);
                         a.op(LT);
                         a.require_top();
-                        a.pair(SCRATCH,32,9);
+                        a.pair(SCRATCH, 32, SWAP);
                     }
                     a.word_address(ptr);
                     let address = a.take();
@@ -299,7 +299,7 @@ impl Generator<'_> {
                     a.dup(HP,32);
                     a.push_word(32);
                     a.op(SUB);
-                    a.pair(HP,32,9);
+                    a.pair(HP, 32, SWAP);
                     a.pop_top(64);
                 }
                 Step::Append(id,value,width) => {

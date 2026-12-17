@@ -39,8 +39,8 @@ fn reply_word(v: &Value, data: Local) -> bool {
 
 fn exit(stmt: &Stmt,status: Local,data: Local) -> Option<(Reply,u8)> {
     let (value,op) = match stmt {
-        Stmt::Halt(v) => (v,2),
-        Stmt::Revert(v) => (v,3),
+        Stmt::Halt(v) => (v, RETURN),
+        Stmt::Revert(v) => (v, REVERT),
         _ => return None,
     };
     let Some(v) = value else {return Some((Reply::Empty,op))};
@@ -109,30 +109,28 @@ impl Generator<'_> {
             begin();
             a.dup(start,4);
             a.dup(len,4);
-            a.op(8);
+            a.op(DUP);
             Operand::Register(len)
         };
         to.emit(a,20);
         if let (Operand::Literal(amount),Operand::Literal(size)) = (&value,&len) {
-            a.push(&[*amount,*size].concat());
+            a.push_parts(amount, size);
         } else {
             value.emit(a,32);
             len.emit(a,4);
         }
-        a.op(5);
+        a.op(CALL);
         Ok(())
     }
 
     fn send(&self,scope: &Scope,args: &[Value],prefix: u32) -> Result<()> {
         self.send_raw(scope,args,prefix,None)?;
-        self.a.pair(SCRATCH,5,9);
+        self.a.pair(SCRATCH, 5, SWAP);
         Ok(())
     }
 
     pub(super) fn discard_call(&self,scope: &Scope,args: &[Value]) -> Result<()> {
-        self.send(scope,args,0)?;
-        self.a.drop_trailer(5);
-        Ok(())
+        self.drop_response(scope, args, false)
     }
 
     pub(super) fn checked_word(&self, scope: &Scope, args: &[Value], accumulator: Option<Reg>) -> Result<()> {
@@ -163,42 +161,24 @@ impl Generator<'_> {
             a.release(mark,&[]);
             return Ok(());
         }
-        let result = if matches!(plan.projection,Some(Word | Boolean)) {
-            let r = if plan.guard {
-                self.checked_word(scope,args,None)?;
-                a.take()
-            } else {
-                self.send(scope,args,0)?;
-                a.require_reply_word();
-                a.dup(HP,4);
-                a.push(&32u32.to_be_bytes());
-                a.op(8);
-                let r = a.reg();
-                a.pair(r,32,9);
-                a.pop_top(32+5+32);
-                r
-            };
-            if plan.projection==Some(Boolean) {
-                a.dup(r,32);
-                a.push_word(2);
-                a.op(LT);
-                a.require_top();
+        let result = match plan.projection {
+            Some(Word | Boolean) => {
+                let r = self.project_word(scope, args, plan.guard)?;
+                if plan.projection == Some(Boolean) {
+                    a.dup(r, 32);
+                    a.push_word(2);
+                    a.op(LT);
+                    a.require_top();
+                }
+                Some(r)
             }
-            Some(r)
-        } else {
-            if plan.guard {
-                self.send_raw(scope,args,0,None)?;
-                a.require_top();
-                a.pair(SCRATCH,4,9);
-                a.drop_trailer(4);
-            } else {
-                self.send(scope,args,0)?;
-                a.drop_trailer(5);
+            Some(Length) | None => {
+                self.drop_response(scope, args, plan.guard)?;
+                plan.projection.map(|_| {
+                    a.reply_length();
+                    a.take()
+                })
             }
-            plan.projection.map(|_| {
-                a.reply_length();
-                a.take()
-            })
         };
         if let Some(r) = result {
             scope.vars.insert(data,r);
@@ -209,13 +189,37 @@ impl Generator<'_> {
                 a.push_word(1);
             } else {
                 a.push(&[0;31]);
-                a.pair(SCRATCH+4,1,8);
+                a.pair(SCRATCH+4, 1, DUP);
             }
             let flag = a.take();
             scope.vars.insert(status,flag);
             keep.push(flag);
         }
         a.release(mark,&keep);
+        Ok(())
+    }
+
+    fn project_word(&self, scope: &Scope, args: &[Value], guard: bool) -> Result<Reg> {
+        if guard {
+            self.checked_word(scope, args, None)?;
+            return Ok(self.a.take());
+        }
+        self.send(scope, args, 0)?;
+        let result = self.a.reg();
+        self.a.store_reply_word(result);
+        Ok(result)
+    }
+
+    fn drop_response(&self, scope: &Scope, args: &[Value], guard: bool) -> Result<()> {
+        if guard {
+            self.send_raw(scope, args, 0, None)?;
+            self.a.require_top();
+            self.a.pair(SCRATCH, 4, SWAP);
+            self.a.drop_trailer(4);
+        } else {
+            self.send(scope, args, 0)?;
+            self.a.drop_trailer(5);
+        }
         Ok(())
     }
 
@@ -227,22 +231,22 @@ impl Generator<'_> {
         a.op(ADD);
         a.push_word(37);
         a.op(ADD);
-        a.pair(HP,32,9);
+        a.pair(HP, 32, SWAP);
         let result=a.take();
         a.reply_length();
         a.dup(result,4);
         a.push(&32u32.to_be_bytes());
-        a.op(9);
+        a.op(SWAP);
         a.pop_top(32);
         a.push(&[0;31]);
-        a.pair(SCRATCH+4,1,8);
+        a.pair(SCRATCH+4, 1, DUP);
         Ok(vec![a.take(),result])
     }
 
     fn send_checked(&self,scope: &Scope,args: &[Value],prefix: u32,guard: bool) -> Result<()> {
         self.send(scope,args,prefix)?;
         if guard {
-            self.a.pair(SCRATCH+4,1,8);
+            self.a.pair(SCRATCH+4, 1, DUP);
             self.a.require_top();
         }
         Ok(())
@@ -262,13 +266,7 @@ impl Generator<'_> {
             && reply_word(v,*data)
         {
             self.send_checked(scope,args,0,guard)?;
-            let a=&self.a;
-            a.require_reply_word();
-            a.dup(HP,4);
-            a.push(&32u32.to_be_bytes());
-            a.op(8);
-            a.pair(ARGS,32,9);
-            a.pop_top(32+5+32);
+            self.a.store_reply_word(ARGS);
             self.ret(scope,&[])?;
             return Ok(true);
         }
@@ -280,7 +278,7 @@ impl Generator<'_> {
             Reply::Status => a.pair(SCRATCH+4,1,op),
             Reply::Length => {
                 a.reply_length();
-                a.pair(SCRATCH,32,9);
+                a.pair(SCRATCH, 32, SWAP);
                 a.pair(SCRATCH,32,op);
             }
             Reply::Word => {
@@ -296,22 +294,29 @@ impl Generator<'_> {
 }
 
 impl Asm {
+    fn store_reply_word(&self, target: Reg) {
+        self.require_reply_word();
+        self.load_word(HP);
+        self.pair(target, 32, SWAP);
+        self.pop_top(32 + 5 + 32);
+    }
+
     fn drop_trailer(&self, size: u32) {
         self.pop_top(size);
         self.dup(HP,4);
-        self.pair(SCRATCH,4,8);
-        self.op(10);
+        self.pair(SCRATCH, 4, DUP);
+        self.op(POP);
     }
 
     pub(super) fn exit_reply_bytes(&self, op: u8) {
-        for i in (0..4).rev() { self.pair(SCRATCH+i,1,8); }
+        for i in (0..4).rev() { self.pair(SCRATCH+i, 1, DUP); }
         self.dup(HP,4);
         self.push(&4u32.to_be_bytes());
-        self.op(9);
+        self.op(SWAP);
         self.reply_length();
         self.push_word(4);
         self.op(ADD);
-        self.pair(SCRATCH,32,9);
+        self.pair(SCRATCH, 32, SWAP);
         self.dup(HP,4);
         self.dup(SCRATCH,4);
         self.op(op);
@@ -326,6 +331,6 @@ impl Asm {
 
     fn reply_length(&self) {
         self.push(&[0;28]);
-        self.pair(SCRATCH,4,8);
+        self.pair(SCRATCH, 4, DUP);
     }
 }

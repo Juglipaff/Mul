@@ -91,12 +91,12 @@ impl<'a> Write<'a> {
                         if integer(right).is_some_and(|n|known.is_some_and(|xs|n as usize<=xs.len())));
                     genr.stack(scope,index,32,0)?;
                     if !proven {
-                        a.pair(SCRATCH,32,9);
+                        a.pair(SCRATCH, 32, SWAP);
                         a.dup(SCRATCH,32);
                         a.load_word(ptr);
                         a.op(LT);
                         a.require_top();
-                        a.pair(SCRATCH,32,9);
+                        a.pair(SCRATCH, 32, SWAP);
                     }
                     a.word_address(ptr);
                     shape=None;
@@ -218,7 +218,7 @@ impl Generator<'_> {
                 self.emit_bytes(scope,write.value,0)?;
                 a.dup(start,4);
                 a.push(&len.to_be_bytes());
-                a.op(9);
+                a.op(SWAP);
                 a.pop_top(len);
             }
             a.write(fixed.unwrap(),r,32);

@@ -137,8 +137,8 @@ impl<'a> Submission<'a> {
             _ => return None,
         };
         let (result,exit)=match end {
-            Stmt::Halt(Some(v)) => (v,2),
-            Stmt::Revert(Some(v)) => (v,3),
+            Stmt::Halt(Some(v)) => (v, RETURN),
+            Stmt::Revert(Some(v)) => (v, REVERT),
             _ => return None,
         };
         let Expr::Cast {value:raw,..}=&result.value else {return None};
@@ -153,13 +153,13 @@ impl<'a> Submission<'a> {
         genr.stack(scope,self.target,20,1)?;
         genr.stack(scope,self.amount,32,21)?;
         a.dup(size,4);
-        a.op(5);
-        a.pair(SCRATCH,5,9);
-        a.pair(SCRATCH+4,1,8);
+        a.op(CALL);
+        a.pair(SCRATCH, 5, SWAP);
+        a.pair(SCRATCH+4, 1, DUP);
         if self.bubble {
             let success=a.label();
             a.branch_top(success);
-            a.exit_reply_bytes(3);
+            a.exit_reply_bytes(REVERT);
             a.mark(success);
         } else {
             a.require_top();
@@ -247,7 +247,7 @@ impl Generator<'_> {
         a.dup(offset,32);
         a.push_word(width);
         a.op(ADD);
-        a.pair(offset,32,9);
+        a.pair(offset, 32, SWAP);
         a.dup(offset,32);
         a.dup(stop,32);
         a.op(LT);

@@ -117,7 +117,7 @@ impl<'a> Counted<'a> {
         a.dup(index,32);
         a.push_word(1);
         a.op(ADD);
-        a.pair(index,32,9);
+        a.pair(index, 32, SWAP);
         if !keep_old {a.pop_top(32);}
     }
 }
@@ -256,13 +256,13 @@ impl Generator<'_> {
         a.mark(end);
         a.dup(start,4);
         a.dup(size,4);
-        a.op(9);
+        a.op(SWAP);
         a.dup(HP,4);
         a.dup(size,4);
-        a.op(10);
+        a.op(POP);
         a.jump(done);
         a.mark(fail);
-        a.pair(0,0,3);
+        a.pair(0, 0, REVERT);
         a.mark(done);
         a.release(mark,&[]);
         Ok(())
@@ -333,7 +333,7 @@ impl Generator<'_> {
         a.op(ADD);
         a.push_word(32);
         a.op(ADD);
-        a.pair(HP,32,9);
+        a.pair(HP, 32, SWAP);
         scope.vars.insert(*dst,a.take());
         Ok(true)
     }

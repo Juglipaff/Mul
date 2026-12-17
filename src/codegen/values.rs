@@ -81,19 +81,19 @@ impl Asm {
     pub fn hash(&self, ptr: Reg, len: Reg) -> Reg {
         self.dup(ptr,4);
         self.dup(len,4);
-        self.op(0x1d);
+        self.op(SHA3);
         self.take()
     }
 
     fn little_endian(&self, count: Reg) -> Reg {
         for i in 0..4 {
-            self.pair(count+31-i,1,8);
+            self.pair(count+31-i, 1, DUP);
         }
         self.take_low_four()
     }
 
     fn take_low_four(&self) -> Reg {
-        self.pair(SCRATCH+28,4,9);
+        self.pair(SCRATCH+28, 4, SWAP);
         self.pop_top(4);
         self.push(&[0;28]);
         self.dup(SCRATCH,4);
@@ -171,7 +171,7 @@ impl Generator<'_> {
             let size = a.top()-input;
             let resume = a.label();
             a.set(FRAME,HP);
-            a.pair(input,size,8);
+            a.pair(input, size, DUP);
             a.bump(size);
             a.set(input,r);
             a.link(resume);
@@ -179,13 +179,13 @@ impl Generator<'_> {
             a.mark(resume);
             a.dup(FRAME,4);
             a.push(&size.to_be_bytes());
-            a.op(8);
-            a.pair(input,size,9);
+            a.op(DUP);
+            a.pair(input, size, SWAP);
             a.pop_top(size);
             let compacted = a.bin(HP,SUB,a.num(size));
             a.dup(FRAME,4);
             a.push(&size.to_be_bytes());
-            a.op(10);
+            a.op(POP);
             a.set(HP,compacted);
             return Ok(());
         }
@@ -208,7 +208,7 @@ impl Generator<'_> {
                 a.set(FRAME,frame);
                 a.push(&[1]);
                 a.dup(link,4);
-                a.op(1);
+                a.op(JUMPI);
                 a.mark(end);
                 Ok(())
             })
@@ -234,14 +234,14 @@ impl Generator<'_> {
             }
         }
         let total=a.add(size,4);
-        let prefix=|reg|for i in 0..4 {a.pair(reg+31-i,1,8);};
+        let prefix=|reg|for i in 0..4 {a.pair(reg+31-i, 1, DUP);};
         prefix(size);
         for (ptr,n,len) in parts {
             if let Some(len)=len {
                 prefix(len);
                 a.dup(ptr,4);
                 a.dup(len,4);
-                a.op(8);
+                a.op(DUP);
             } else {a.dup(ptr,n);}
         }
         a.advance(total);
