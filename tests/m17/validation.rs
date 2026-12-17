@@ -2,7 +2,7 @@ use super::*;
 use ir::{Block, Builtin, Checks, Expr, Function, Program, Stmt, Target, Value};
 use sema::SemanticType as Ty;
 
-fn value(ty: Ty, value: Expr) -> Value { Value { ty, value } }
+fn value(ty: Ty, value: Expr) -> Value { Value { origin: None, ty, value } }
 fn number(n: u128) -> Value { value(Ty::Uint, Expr::Constant(word(n))) }
 fn local(id: usize) -> Value { value(Ty::Uint, Expr::Local(id)) }
 fn decl(binding: usize, value: Value) -> Stmt { Stmt::Decl { binding, value } }

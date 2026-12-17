@@ -15,7 +15,7 @@ fn appended(stmt: &Stmt, id: Local) -> Option<&Value> {
 fn collect_records(body: &mut Block) {
     let mut out=Vec::with_capacity(body.len());
     for stmt in std::mem::take(body) {
-        if let Some(Stmt::Decl {binding,value:Value {value:Expr::Array(items),ty:Ty::Array(_,None)}})=out.last_mut()
+        if let Some(Stmt::Decl {binding,value:Value {value:Expr::Array(items),ty:Ty::Array(_,None),..}})=out.last_mut()
             && let Some(item)=appended(&stmt,*binding)
             && reusable(item)
         {
@@ -60,7 +60,7 @@ impl Column {
             let mut at=at.clone();
             self.rewrite(&mut at,id,fields);
             v.value=Expr::Index {
-                base:Box::new(Value {ty,value:Expr::Local(id)}),index:at,check_bounds:*check_bounds
+                base:Box::new(Value {origin:array.origin.clone(),ty,value:Expr::Local(id)}),index:at,check_bounds:*check_bounds
             };
             return;
         }
@@ -99,7 +99,7 @@ fn project_builder(body: &mut [Stmt]) {
     args[0].ty=ty.clone();
     args[1]=selected;
     for stmt in &mut rewritten {
-        analysis::values_mut(stmt,&mut |v|inline::substitute(v,&[*binding],&[Value {ty:ty.clone(),value:Expr::Local(*binding)}]));
+        analysis::values_mut(stmt,&mut |v|inline::substitute(v,&[*binding],&[Value {origin:value.origin.clone(),ty:ty.clone(),value:Expr::Local(*binding)}]));
     }
     tail.clone_from_slice(&rewritten);
 }

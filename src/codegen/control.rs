@@ -70,7 +70,8 @@ impl Generator<'_> {
                 Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } =>
                     self.discard_call(scope, args)?,
                 Expr::Constant(_) => (),
-                _ => { self.invoke(scope, value)?; }
+                Expr::Call { .. } => { self.invoke(scope, value)?; }
+                _ => { self.expr(scope, value)?; }
             },
             Stmt::Block(body) => self.scoped_block(scope, body)?,
             Stmt::If { condition, then_body, else_branch } =>

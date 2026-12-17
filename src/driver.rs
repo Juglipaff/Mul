@@ -3,26 +3,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 #[cfg(not(unix))]
 use same_file::Handle;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 use crate::ast::{Item, Program};
-use crate::lexer::{Span, lex_spanned};
+use crate::lexer::lex_spanned;
+use crate::sema::diagnostic;
 use crate::{codegen, parser, sema};
-
-fn diagnostic(file: &Path, source: &str, span: &Span, message: impl std::fmt::Display) -> anyhow::Error {
-    let before = &source[..span.start];
-    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
-    let start = before.rfind('\n').map_or(0, |i| i + 1);
-    let text = source[start..].split('\n').next().unwrap_or_default().trim_end_matches('\r');
-    let indent: String = before[start..].chars().map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
-    let column = indent.len() + 1;
-    let width = source[span.clone()].chars().take_while(|&c| c != '\n').count().max(1);
-    anyhow!("{}:{line}:{column}: {message}\n{text}\n{indent}{}", file.display(), "^".repeat(width))
-}
 
 fn parse(file: &Path, source: &str) -> Result<Program> {
     let tokens = lex_spanned(source).map_err(|span| {
@@ -33,7 +23,7 @@ fn parse(file: &Path, source: &str) -> Result<Program> {
 
 fn emit(entry: &Path, source: &str, program: &Program, files: &BTreeMap<String, String>) -> Result<Vec<u8>> {
     let name = entry.file_name().and_then(|s| s.to_str()).context("invalid entry file name")?;
-    let analysis = sema::analyze(program, name, files).map_err(|e| {
+    let analysis = sema::analyze_with_source(program, name, Some(source), files).map_err(|e| {
         let text = files.get(&e.file).map_or(source, String::as_str);
         let path = entry.with_file_name(&e.file);
         diagnostic(&path, text, &e.span, format!("{:?}: {}", e.kind, e.message))

@@ -1,0 +1,10 @@
+import standard from "abis/USDC.json";
+import legacy from "abis/USDT.json";
+
+address recipient = 0x1111111111111111111111111111111111111111;
+bytes request = standard.transfer(address,uint256).encode(recipient,callvalue());
+if (request != legacy.transfer(address,uint256).encode(recipient,callvalue())) { revert; }
+legacy.transfer(address,uint256).decode(0x);
+bool ok = standard.transfer(address,uint256).decode(bytes(uint(1)));
+if (!ok) { revert; }
+halt request;

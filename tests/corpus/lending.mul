@@ -1,0 +1,9 @@
+import pool from "abis/Pool.json";
+
+address asset = 0x1111111111111111111111111111111111111111;
+address user = 0x2222222222222222222222222222222222222222;
+uint n = callvalue();
+bytes supply = pool.supply(address,uint256,address,uint16).encode(asset,n,user,0);
+bytes borrow = pool.borrow(address,uint256,uint256,uint16,address).encode(asset,n/2,2,0,user);
+bytes withdraw = pool.withdraw(address,uint256,address).encode(asset,n/4,user);
+halt pool.multicall(bytes[]).encode([supply,borrow,withdraw]);

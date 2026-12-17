@@ -189,7 +189,7 @@ fn constant_decode(slots: &[Slot], raw: &[u8]) -> Option<Vec<Value>> {
             }
             _ => return None,
         };
-        out.push(Value { ty,value:Expr::Constant(data.to_vec()) });
+        out.push(Value { origin:None,ty,value:Expr::Constant(data.to_vec()) });
     }
     (tail==raw.len()).then_some(out)
 }
@@ -241,13 +241,13 @@ fn projection(v: &Value) -> Option<Value> {
         }
     }
     if *op==Builtin::Len {
-        return Some(Value {ty:Ty::Uint,value:Expr::Constant(word(len).to_vec())});
+        return Some(Value {origin:v.origin.clone(),ty:Ty::Uint,value:Expr::Constant(word(len).to_vec())});
     }
     let start = number(literal(&args[1])?)?.checked_sub(base)?;
     if start%32!=0 || number(literal(&args[2])?)?!=32 { return None; }
     let field = inputs.get(start/32)?;
     if values::width(&field.ty)!=Some(32) { return None; }
-    Some(Value {ty:Ty::Bytes,value:Expr::Cast {value:Box::new(field.clone()),check_width:false}})
+    Some(Value {origin:v.origin.clone(),ty:Ty::Bytes,value:Expr::Cast {value:Box::new(field.clone()),check_width:false}})
 }
 
 fn substitute(v: &mut Value, replacements: &[(Local,Value)]) {
@@ -353,7 +353,7 @@ fn read_constant(slot: &Slot, ty: &Ty, raw: &[u8], fields: &Fields) -> Option<(V
         (Slot::Bool,Ty::Bool) if number(head)?<=1 => (Expr::Constant(head[31..].to_vec()),32),
         _ => return None,
     };
-    Some((Value {ty:ty.clone(),value},size))
+    Some((Value {origin:None,ty:ty.clone(),value},size))
 }
 
 fn read_fields<'a>(pairs: impl Iterator<Item=(&'a Slot,&'a Ty)> + Clone, raw: &[u8], fields: &Fields) -> Option<(Vec<Value>,usize)> {
@@ -449,8 +449,9 @@ fn project_column(body: &mut [Stmt]) {
         args.get(*field).cloned()
     }).collect::<Option<Vec<_>>>() else {return};
     let ty=Ty::Array(Box::new(out.ty.clone()),None);
-    *value=Value {ty:ty.clone(),value:Expr::Array(column)};
-    out.value=Expr::Index {base:Box::new(Value {ty,value:Expr::Local(*binding)}),index:index.clone(),check_bounds:*check_bounds};
+    value.ty=ty.clone();
+    value.value=Expr::Array(column);
+    out.value=Expr::Index {base:Box::new(Value {origin:array.origin.clone(),ty,value:Expr::Local(*binding)}),index:index.clone(),check_bounds:*check_bounds};
 }
 
 #[path = "batches.rs"]

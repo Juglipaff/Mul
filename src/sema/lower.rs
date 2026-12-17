@@ -107,6 +107,9 @@ impl Checker<'_> {
                 Expr::Literal(_) | Expr::Signature { .. } => return Err(missing()),
             }
         };
-        Ok(ir::Value { ty, value })
+        let origin = self.source.as_ref().map(|source| ir::Origin {
+            source: source.clone(), span: span.clone(),
+        });
+        Ok(ir::Value { origin, ty, value })
     }
 }

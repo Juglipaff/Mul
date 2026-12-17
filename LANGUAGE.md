@@ -269,7 +269,9 @@ lvalue = ident { "." ident | "[" expr "]" }
 expr;
 ```
 
-`expr` must be a call to a builtin, `call`, `create`, `create2`, or a user-defined function. Return values are discarded.
+Any well-typed expression may stand alone as a statement, including `42;`, `a + b;`, `Order(maker, amount);` and `(uint8).decode(raw);`. The statement supplies no expected result type. Normal name resolution and type checking apply.
+
+Execution evaluates the expression and discards all results, including tuple results. Calls that return no value are also valid. Discarding a result preserves evaluation order, short-circuiting, side effects and runtime checks. For example, `(uint8).decode(raw);` reverts on invalid input even though the decoded value is unused.
 
 ### 4.5 Block
 

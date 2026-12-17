@@ -7,6 +7,10 @@ impl Generator<'_> {
     }
 
     pub(super) fn expr(&self, scope: &Scope, node: &Value) -> Result<Reg> {
+        at_expression(node, self.expr_inner(scope, node))
+    }
+
+    fn expr_inner(&self, scope: &Scope, node: &Value) -> Result<Reg> {
         let a = &self.a;
         let ty = &node.ty;
         if stackable(node) {

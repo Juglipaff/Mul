@@ -69,7 +69,7 @@ fn fold(v: &Value, prev: Option<&Stmt>) -> Option<Value> {
                 let mut data=vec![0;28];
                 data.extend(offset.checked_add(start)?.to_be_bytes());
                 merged[1].value=Expr::Constant(data);
-                return Some(Value {ty:v.ty.clone(),value:Expr::Call {
+                return Some(Value {origin:v.origin.clone(),ty:v.ty.clone(),value:Expr::Call {
                     target:Target::Builtin(Builtin::Slice),args:merged,checks:Checks::Proven
                 }});
             }
@@ -77,7 +77,7 @@ fn fold(v: &Value, prev: Option<&Stmt>) -> Option<Value> {
                 let src = prior(base,prev).unwrap_or(base);
                 if let Expr::Constant(data) = &src.value {
                     let part = data.get(start as usize..end as usize)?;
-                    return Some(Value {ty:Ty::Bytes,value:Expr::Constant(part.to_vec())});
+                    return Some(Value {origin:v.origin.clone(),ty:Ty::Bytes,value:Expr::Constant(part.to_vec())});
                 }
             }
         }

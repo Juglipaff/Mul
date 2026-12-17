@@ -96,9 +96,6 @@ impl Checker<'_> {
                 self.check(value, &ty)?;
             }
             Stmt::Expr(value) => {
-                if !matches!(value.value, Expr::Call { .. }) {
-                    return Err(self.error(InvalidStatement, span, "expected a call"));
-                }
                 self.infer(value, None)?;
             }
             Stmt::Block(body) => return self.block(body),

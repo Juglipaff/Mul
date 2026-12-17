@@ -40,7 +40,20 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone)]
+pub struct Source {
+    pub file: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Origin {
+    pub source: std::sync::Arc<Source>,
+    pub span: crate::lexer::Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Value {
+    pub origin: Option<Origin>,
     pub ty: Ty,
     pub value: Expr,
 }

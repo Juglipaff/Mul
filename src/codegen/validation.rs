@@ -123,14 +123,7 @@ impl Validator<'_> {
     }
 
     fn compatible(&self, slot: &Slot, ty: &Ty) -> bool {
-        match (slot, ty) {
-            (Slot::Tuple(slots), Ty::Struct { .. }) => self.fields.get(ty).is_some_and(|fields|
-                slots.len() == fields.len() && slots.iter().zip(fields).all(|(s,t)| self.compatible(s,t))),
-            (Slot::Array(s, len), Ty::Array(elem, size)) => len == size && self.compatible(s, elem),
-            (Slot::Uint(n) | Slot::Int(n), _) if !(8..=256).contains(n) || n%8 != 0 => false,
-            (Slot::FixedBytes(n), _) if !(1..=32).contains(n) => false,
-            _ => slot.suggested().as_ref() == Some(ty),
-        }
+        slot.compatible(ty, self.fields, |field| field)
     }
 
     fn call(&mut self, target: &Target, args: &[Value], checks: &Checks, ty: &Ty) -> Result<()> {

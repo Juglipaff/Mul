@@ -42,6 +42,17 @@ impl fmt::Display for SemanticError {
 
 impl std::error::Error for SemanticError {}
 
+pub(crate) fn diagnostic(file: &std::path::Path, source: &str, span: &Span, message: impl std::fmt::Display) -> anyhow::Error {
+    let before = &source[..span.start];
+    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+    let start = before.rfind('\n').map_or(0, |i| i + 1);
+    let text = source[start..].split('\n').next().unwrap_or_default().trim_end_matches('\r');
+    let indent: String = before[start..].chars().map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
+    let column = indent.len() + 1;
+    let width = source[span.clone()].chars().take_while(|&c| c != '\n').count().max(1);
+    anyhow::anyhow!("{}:{line}:{column}: {message}\n{text}\n{indent}{}", file.display(), "^".repeat(width))
+}
+
 type Result<T> = std::result::Result<T, SemanticError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -107,25 +118,34 @@ struct World {
     modules: HashMap<String, Module>,
     fields: HashMap<Ty, Vec<(String, Ty)>>,
     abis: HashMap<String, Vec<abi::Entry>>,
+    layouts: abi::Layouts,
     results: BTreeMap<String, Analysis>,
 }
 
 struct Checker<'a> {
     file: &'a str,
+    source: Option<std::sync::Arc<ir::Source>>,
     world: &'a mut World,
     scopes: Vec<HashMap<String, (ir::Local, Ty)>>,
     declarations: HashMap<usize, Function>,
     locals: HashMap<Span, ir::Local>,
     fields: HashMap<Span, usize>,
     targets: HashMap<Span, ir::Target>,
+    abi_sites: HashMap<Span, abi::Entry>,
     returns: Option<Ty>,
     loops: usize,
     analysis: Analysis,
 }
 
 pub fn analyze(program: &Program, entry: &str, files: &BTreeMap<String, String>) -> Result<Analysis> {
+    analyze_with_source(program, entry, None, files)
+}
+
+pub(crate) fn analyze_with_source(
+    program: &Program, entry: &str, source: Option<&str>, files: &BTreeMap<String, String>,
+) -> Result<Analysis> {
     let mut world = World::default();
-    let body = world.module(entry, program, files)?;
+    let body = world.module(entry, program, source, files)?;
     let mut root = world.results.remove(entry).unwrap();
     root.imports = world.results;
     let fields = world.fields.into_iter().map(|(ty, fields)| {
@@ -154,14 +174,17 @@ pub(crate) fn relative(file: &str, path: &str) -> Option<String> {
 }
 
 impl World {
-    fn module(&mut self, file: &str, program: &Program, files: &BTreeMap<String, String>) -> Result<ir::Block> {
+    fn module(&mut self, file: &str, program: &Program, source: Option<&str>, files: &BTreeMap<String, String>) -> Result<ir::Block> {
         let is_entry = self.modules.is_empty();
         self.modules.insert(file.into(), Module::default());
         let mut checker = Checker {
+            source: source.map(|text| std::sync::Arc::new(ir::Source {
+                file: file.to_owned(), text: text.to_owned(),
+            })),
             file, world: self, scopes: vec![HashMap::new()], returns: None,
             loops: 0, analysis: Analysis::default(),
             declarations: HashMap::new(), locals: HashMap::new(),
-            fields: HashMap::new(), targets: HashMap::new(),
+            fields: HashMap::new(), targets: HashMap::new(), abi_sites: HashMap::new(),
         };
         checker.declare(program, files)?;
         checker.bodies(program)?;
@@ -209,6 +232,7 @@ impl Checker<'_> {
         let source = files.get(&key).ok_or_else(|| self.error(MissingImport, span, &key))?;
         if key.ends_with(".json") {
             let entries = abi::read(source).ok_or_else(|| self.error(InvalidAbi, span, &key))?;
+            self.charge_abi(entries.iter().map(abi::Entry::nodes).sum(), span)?;
             self.world.abis.insert(key.clone(), entries);
         } else {
             let active = self.world.modules.len() - self.world.results.len();
@@ -219,7 +243,7 @@ impl Checker<'_> {
             let program = parse(&tokens, source.len()).map_err(|e| SemanticError {
                 file: key.clone(), span: e.span.clone(), kind: InvalidImport, message: e.to_string(),
             })?;
-            self.world.module(&key, &program, files)?;
+            self.world.module(&key, &program, Some(source), files)?;
         }
         Ok(key)
     }

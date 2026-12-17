@@ -1,0 +1,8 @@
+import nft from "abis/BAYC.json";
+
+address src = 0x1111111111111111111111111111111111111111;
+address dst = 0x2222222222222222222222222222222222222222;
+if (callvalue() == 0) {
+    halt nft.safeTransferFrom(address,address,uint256).encode(src,dst,7);
+}
+halt nft.safeTransferFrom(address,address,uint256,bytes).encode(src,dst,7,0xdeadbeef);

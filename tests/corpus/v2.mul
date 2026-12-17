@@ -1,0 +1,8 @@
+import router from "abis/Router02.json";
+
+address[] path = [0x1111111111111111111111111111111111111111,
+                  0x2222222222222222222222222222222222222222,
+                  0x3333333333333333333333333333333333333333];
+uint[] quote = router.getAmountsOut(uint256,address[]).decode((uint256[]).encode([callvalue(),9,7]));
+halt router.swapExactTokensForTokens(uint256,uint256,address[],address,uint256)
+    .encode(quote[0],quote[2],path,path[1],4000000000);

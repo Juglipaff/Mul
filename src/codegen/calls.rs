@@ -3,6 +3,10 @@ use crate::ir::Builtin;
 
 impl Generator<'_> {
     pub(super) fn invoke(&self, scope: &Scope, node: &Value) -> Result<Vec<Reg>> {
+        at_expression(node, self.invoke_inner(scope, node))
+    }
+
+    fn invoke_inner(&self, scope: &Scope, node: &Value) -> Result<Vec<Reg>> {
         let Expr::Call { target, args, checks } = &node.value else { bail!("expected call") };
         let required = !matches!(checks, Checks::Proven);
         match target {

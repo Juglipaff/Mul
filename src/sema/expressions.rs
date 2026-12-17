@@ -91,8 +91,10 @@ impl Checker<'_> {
                     _ => hint,
                 };
                 let mut lhs = self.single(left, operand_hint)?;
-                let rhs = self.single(right, Some(&lhs.ty))?;
-                if lhs.ty != rhs.ty && matches!(left.value, Expr::Literal(UintLit(_) | HexLit(_))) {
+                let contextual = matches!(left.value, Expr::Literal(UintLit(_)))
+                    || matches!(&left.value, Expr::Literal(HexLit(data)) if data.len() == 20);
+                let rhs = self.single(right, if contextual { operand_hint } else { Some(&lhs.ty) })?;
+                if contextual && lhs.ty != rhs.ty {
                     lhs = self.single(left, Some(&rhs.ty))?;
                 }
                 let ty = &lhs.ty;

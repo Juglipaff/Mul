@@ -1,0 +1,8 @@
+import weth from "abis/WETH.json";
+
+if (callvalue() == 0) {
+    weth.deposit().decode(0x);
+    halt weth.deposit().encode();
+}
+weth.withdraw(uint256).decode(0x);
+halt weth.withdraw(uint256).encode(callvalue());

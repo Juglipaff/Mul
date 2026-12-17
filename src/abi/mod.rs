@@ -1,4 +1,6 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Slot {
     Uint(u32),
     Int(u32),
@@ -7,8 +9,8 @@ pub(crate) enum Slot {
     Bytes,
     String,
     FixedBytes(u32),
-    Tuple(Vec<Slot>),
-    Array(Box<Slot>, Option<usize>),
+    Tuple(Arc<[Slot]>),
+    Array(Arc<Slot>, Option<usize>),
 }
 
 impl Slot {

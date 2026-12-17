@@ -1,0 +1,7 @@
+import registry from "abis/ENS.json";
+
+bytes node = bytes(callvalue());
+address owner = registry.owner(bytes32).decode(bytes(uint(1)));
+address resolver = registry.resolver(bytes32).decode(bytes(uint(2)));
+uint ttl = registry.ttl(bytes32).decode(bytes(uint(3600)));
+halt registry.setRecord(bytes32,address,address,uint64).encode(node,owner,resolver,ttl);

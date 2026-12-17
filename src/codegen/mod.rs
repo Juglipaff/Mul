@@ -49,7 +49,11 @@ struct Scope {
 
 /// Generates Multicall4V1 bytecode from a complete entry analysis, leaving it reusable.
 pub fn generate_typed(analysis: &Analysis) -> Result<Vec<u8>> {
-    let input = analysis.ir.as_ref().context("expected a complete analyzed program")?;
+    let input = analysis.ir.as_ref().context("code generation requires a complete analyzed program")?;
+    generate_program(input).context("code generation failed")
+}
+
+fn generate_program(input: &Program) -> Result<Vec<u8>> {
     validation::validate(input).context("invalid input IR")?;
     let mut program = input.clone();
     optimize(&mut program);
@@ -58,6 +62,29 @@ pub fn generate_typed(analysis: &Analysis) -> Result<Vec<u8>> {
         return Ok(code);
     }
     emit(&mut program)
+}
+
+#[derive(Debug)]
+struct EmissionSite(crate::ir::Origin);
+
+impl std::fmt::Display for EmissionSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let site = &self.0;
+        let file = std::path::Path::new(&site.source.file);
+        let diagnostic = crate::sema::diagnostic(file, &site.source.text, &site.span, "during bytecode emission");
+        write!(f, "{diagnostic}")
+    }
+}
+
+fn at_expression<T>(node: &Value, result: Result<T>) -> Result<T> {
+    result.map_err(|error| {
+        if let Some(origin) = &node.origin
+            && !error.is::<EmissionSite>()
+        {
+            return error.context(EmissionSite(origin.clone()));
+        }
+        error
+    })
 }
 
 fn optimize(program: &mut Program) {

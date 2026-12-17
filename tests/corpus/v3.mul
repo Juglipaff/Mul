@@ -1,0 +1,7 @@
+import router from "abis/SwapRouter.json";
+
+struct Route { bytes path; address recipient; uint deadline; uint amount; uint minimum; }
+bytes path = 0x11111111111111111111111111111111111111110001f42222222222222222222222222222222222222222000bb83333333333333333333333333333333333333333;
+Route route = Route(path,0x2222222222222222222222222222222222222222,4000000000,callvalue(),7);
+bytes swap = router.exactInput((bytes,address,uint256,uint256,uint256)).encode(route);
+halt router.multicall(bytes[]).encode([swap,router.refundETH().encode()]);
