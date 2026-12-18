@@ -1,4 +1,7 @@
 mod common;
+#[path = "common/snapshots.rs"]
+mod snapshot;
+use snapshot::{fixtures, inventory, library, read, snapshots};
 #[allow(dead_code)]
 #[path = "common/chain.rs"]
 mod chain;
@@ -16,27 +19,6 @@ use std::{fs, path::{Path, PathBuf}, sync::OnceLock};
 
 fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples")
-}
-
-fn snapshots() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots")
-}
-
-fn read(path: &Path) -> Vec<u8> {
-    fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
-fn library(root: &Path, name: &str) -> Vec<u8> {
-    let dir = Workspace::new();
-    let entry = root.join(format!("{name}.mul"));
-    let out = dir.0.join("output.bin");
-    mulc::SourcePolicy {
-        import_root: Some(root.to_owned()),
-        ..Default::default()
-    }.compile_to_file(&entry, &out).unwrap_or_else(|e| panic!("{}: {e:#}", entry.display()));
-    let code = read(&out);
-    assert!(!code.is_empty(), "{name} emitted empty bytecode");
-    code
 }
 
 macro_rules! catalog {
@@ -57,8 +39,7 @@ macro_rules! catalog {
 
                 #[test]
                 fn exact_v1_bytecode() {
-                    let expected = super::golden(stringify!($name));
-                    assert_eq!(super::$name(), expected.as_slice(), "{}", stringify!($name));
+                    super::snapshot::assert_code(stringify!($name), super::$name());
                 }
             }
         )+
@@ -81,14 +62,6 @@ catalog! {
     orders => [],
     transfer => ["abi/ERC20.json"],
     atomic => [],
-}
-
-fn golden(name: &str) -> Vec<u8> {
-    let file = snapshots().join(format!("{name}.hex"));
-    let data = read(&file);
-    let text = std::str::from_utf8(&data).expect("snapshot must contain ASCII hex").trim();
-    assert!(!text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit()), "{}", file.display());
-    hex::decode(text).unwrap_or_else(|e| panic!("{}: {e}", file.display()))
 }
 
 fn portable(name: &str, deps: &[&str], expected: &[u8]) {
@@ -119,18 +92,6 @@ fn portable(name: &str, deps: &[&str], expected: &[u8]) {
     }
 }
 
-fn inventory(root: &Path, extension: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(root).unwrap_or_else(|e| panic!("{}: {e}", root.display())) {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|ext| ext == extension) {
-            names.push(path.file_stem().unwrap().to_str().unwrap().to_owned());
-        }
-    }
-    names.sort();
-    names
-}
-
 #[test]
 fn every_top_level_program_has_a_catalog_entry() {
     let mut names = NAMES.to_vec();
@@ -140,7 +101,8 @@ fn every_top_level_program_has_a_catalog_entry() {
 
 #[test]
 fn every_catalog_entry_has_one_snapshot_and_no_orphans() {
-    let mut names = NAMES.to_vec();
+    let mut names = inventory(&fixtures(), "mul");
+    names.extend(NAMES.iter().map(|name| name.to_string()));
     names.sort();
     assert_eq!(inventory(&snapshots(), "hex"), names);
 }

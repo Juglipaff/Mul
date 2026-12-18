@@ -1,0 +1,33 @@
+{
+  "campaign": "grammar-functions",
+  "case": {
+    "calls": [
+      [
+        "6666666666666666666666666666666666666666",
+        0,
+        "fffffffffffdffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      ],
+      [
+        "6666666666666666666666666666666666666666",
+        0,
+        "fffffffffffdffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      ],
+      [
+        "6666666666666666666666666666666666666666",
+        0,
+        "fffffffffffdffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      ],
+      [
+        "6666666666666666666666666666666666666666",
+        0,
+        "fffffffffffdffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      ]
+    ],
+    "imports": {},
+    "payload": "20030000e3bbfcfdebf67fff77ffeedfdf6ecbfebf33f9d6efeeff3eff7f35feeffa0000fffffffffffdffffffffffffffffffffffffffffffffffffffffffffffffffffd7e202276bd9a286f0ed8cd45105d57e12787c74c297a5f663c1ee4e0a6aedd300000000000000000000000000000000000000000000000000000000000000e000000000000000000000000000000000000000000000000000000000000001c0000000000000000000000000000000000000000000000000000000000000026000000000000000000000000000000000000000000000000000000000000002e00000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000001d435361655000000000000000000000000000000000000000000000000000001d4353616560000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001d435361656fffffffffffdfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000074ba6ad12ca338ba41b9c94ce9c3793cff56ac5ae1fffffffffffdfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000001d435361655000000000000000000000000000000000000000000000000000001d43536165600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000014ba6ad12ca338ba41b9c94ce9c3793cff56ac5ae1000000000000000000000000",
+    "revert": false,
+    "source": "fn mix(uint x,uint y)->uint {\n        if ((((45738530790102943290302303190428039028179943846505730972287900225939155356773 | callvalue()) < (~57896044618658097711785492504343953926634992332820282019728792003956564819967)) && ((66427724314933104726932142145637208591484232491331211988552998267345945742388 + y) < (callvalue() | y)))) { return ((~y) ^ (15 << x)); } return (~(256 << 102415331959541496992332873316409417559932071473863731993371446659276448128969));\n    }\n        struct Record { uint[] items; bytes memo; }\n        fn tick(uint cutoff)->bool {\n            (bool success,bytes data) = call(0x6666666666666666666666666666666666666666,0,bytes(cutoff));\n            if (!success) { revert; }\n            return uint(data) <= cutoff;\n        }\n        uint x = callvalue();\n        uint y = x + 1;\n        Record current = Record([x,y,0],0xba6ad12ca338ba41b9c94ce9c3793cff56ac5ae1);\n        Record saved = current;\nuint i1 = 0; while {\n                        if (i1 == 3) { break; }\n                        i1 = i1 + 1;\n                        if ((y == 0)) { continue; }\nx = mix(uint(sint((x & 1)) >> sint((~14))), y);\npush(current.items, x);\ncurrent.memo = concat(current.memo, bytes(x));\ncurrent.items[x % len(current.items)] = y;\nbytes packet6 = (uint256[],bytes,uint256).encode(current.items,current.memo,x);\n                     (uint[] items6,bytes memo6,uint key6) =\n                         (uint256[],bytes,uint256).decode(packet6);\n                     current = Record(items6,memo6);\n                     x = key6;\ny = current.items[x % len(current.items)];\n}\nif (((((~y) == (callvalue() - callvalue())) || tick((x | 5))) && (y < (15 * 0)))) {\n(bool ok9,bytes reply9) = call(0x6666666666666666666666666666666666666666,0,bytes(((255 - callvalue()) & (y << 7))));\n                     x = uint(reply9); y = y + uint(ok9);\nuint i10 = 0; while {\n                        if (i10 == 1) { break; }\n                        i10 = i10 + 1;\n                        if ((!(sint((57896044618658097711785492504343953926634992332820282019728792003956564819968 - 115792089237316195423570985008687907853269984665640564039457584007913129639935)) < sint((11 + y))))) { continue; }\npush(current.items, (y * 0));\nx = ((1 + y) ^ (callvalue() >> 84155159217801756635742877834586155703186568211614622112528656566584185673477));\n}\n}\nuint i13 = 0; while {\n                        if (i13 == 1) { break; }\n                        i13 = i13 + 1;\n                        if ((((y >> y) == (x ^ x)) || ((~y) < (255 * x)))) { continue; }\ncurrent.items[(y + (~45014669160945287371318932290702102618074498461622224064856555761265970103891)) % len(current.items)] = ((115792089237316195423570985008687907853269984665640564039457584007913129639935 | x) | (57896044618658097711785492504343953926634992332820282019728792003956564819968 * 7));\n}\nif ((!((34838315084774357029180887434189809011496142684292933881049257274972600484607 * 8) < (y - y)))) {\ny = (y - y);\n}\nuint i17 = 0; while {\n                        if (i17 == 3) { break; }\n                        i17 = i17 + 1;\n                        if ((tick((x & x)) && (((y - 12057901995719815639496174626457326976251425725027091910788407764701578760801) == (255 - callvalue())) && tick(uint(sint(x) >> sint(15)))))) { continue; }\ny = (uint(sint(callvalue()) >> sint(2)) * (86798462326488901508006014259415078750288046210810174214711136021062729360763 - y));\n}\nhalt (uint256,uint256,uint256,uint256[],bytes,uint256[],bytes).encode(\n            ((88168768329080142569442043652401093108612948038198033506057400424093504555476 | 31333752188340204596635457019038162206817555637359665359074934404463264634676) << (callvalue() * y)),x,y,current.items,current.memo,saved.items,saved.memo);\n",
+    "value": 2010937431637
+  },
+  "seed": 95028646423
+}

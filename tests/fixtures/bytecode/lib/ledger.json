@@ -1,0 +1,16 @@
+[
+  {
+    "type": "function", "name": "lookup", "stateMutability": "view",
+    "inputs": [{"name": "id", "type": "uint256"}],
+    "outputs": [{"name": "amount", "type": "uint256"}]
+  },
+  {
+    "type": "function", "name": "lookup", "stateMutability": "view",
+    "inputs": [{"name": "owner", "type": "address"}],
+    "outputs": [{"name": "amount", "type": "uint256"}]
+  },
+  {
+    "type": "error", "name": "Denied",
+    "inputs": [{"name": "owner", "type": "address"}, {"name": "amount", "type": "uint256"}]
+  }
+]

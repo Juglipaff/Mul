@@ -1,0 +1,5 @@
+import api from 'lib/ledger.json';
+
+bytes byId = api.lookup(uint256).selector;
+bytes byOwner = api.lookup(address).selector;
+halt concat(concat(byId, byOwner), api.Denied(address,uint256).selector);

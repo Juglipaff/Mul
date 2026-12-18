@@ -1,4 +1,29 @@
-# Differential and compiler-input tests
+# Compiler tests
+
+## Bytecode snapshots
+
+Each top-level program in [examples](../examples) and [bytecode fixtures](fixtures/bytecode)
+has one [snapshot](snapshots) named after the source file. Keep imported dependencies
+in subdirectories. Snapshots contain the raw Multicall4 V1 program as one line of
+lowercase hexadecimal without a `0x` prefix, followed by a newline.
+
+Prepare the [pinned fixtures](../README.md#prepare-pinned-fixtures) and run both suites
+from the repository root with `cargo test --locked --test examples --test bytecode_snapshots`.
+Tests only read snapshots. A mismatch reports both lengths, the first differing byte
+offset and nearby expected and actual bytes.
+
+For intentional changes, review the byte difference and the independent REVM behavior
+checks before accepting new output. Use a compiler built from the intended revision
+and list only the programs to update, without extensions.
+
+```sh
+python3 scripts/update-snapshots.py --compiler target/debug/mulc --bless signed_arithmetic
+```
+
+The command compiles all selected programs before writing any snapshots. Review
+the changed files and rerun both suites after updating.
+
+## Differential and compiler-input tests
 
 Run the suite with `cargo test --test differential_fuzzing`. Filter on `programs::`, `effects::` or
 `fuzz::` for one group. Use `cargo test --test differential_fuzzing harness::replay_regressions`

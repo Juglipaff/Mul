@@ -1,0 +1,58 @@
+name: Extended differential fuzzing
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mul-extended-fuzzing-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: "1.97.1"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ inputs.release_tag }}
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: "3.12.12"
+
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: "24.13.0"
+          package-manager-cache: false
+
+      - name: Prepare pinned fixtures
+        run: |
+          root="$(python3 scripts/setup-fixtures.py)"
+          echo "MUL_MULTICALL4_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Run extended campaigns
+        run: python3 scripts/run-fuzz.py --output target/fuzz-report --cases 256 --timeout-seconds 3600
+
+      - name: Save replay data and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fuzz-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/fuzz-report
+          if-no-files-found: error
+          retention-days: 14

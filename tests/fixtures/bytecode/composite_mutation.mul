@@ -1,0 +1,8 @@
+struct Batch { uint[] amounts; bytes memo; }
+
+Batch[] live = [Batch([callvalue(), 7], 'old')];
+Batch[] saved = live;
+push(live[0].amounts, 9);
+live[0].amounts[0] = live[0].amounts[0] + 1;
+live[0].memo = concat(live[0].memo, '!');
+halt (Batch[],Batch[]).encode(saved, live);

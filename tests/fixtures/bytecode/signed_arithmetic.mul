@@ -1,0 +1,2 @@
+sint n = sint(callvalue()) - 17;
+halt (int256,int256,int256,bool).encode(n / 3, n % 3, n >> 1, n < 0);

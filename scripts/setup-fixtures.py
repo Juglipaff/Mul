@@ -2,7 +2,9 @@
 
 import argparse
 import base64
+import binascii
 import hashlib
+from http.client import IncompleteRead
 import io
 import json
 import os
@@ -22,9 +24,14 @@ RUNTIME = Path("out/Multicall4V1.sol/Multicall4V1.json")
 
 
 def archive(spec, offline):
-    digest = base64.b64decode(spec["sha512"], validate=True)
-    cached = CACHE / (digest.hex() + ".tgz")
     url = spec["url"]
+    try:
+        digest = base64.b64decode(spec["sha512"], validate=True)
+    except (binascii.Error, ValueError, TypeError) as error:
+        raise SystemExit(f"Invalid SHA-512 digest for {url} in fixtures.lock.json: {error}") from None
+    if len(digest) != hashlib.sha512().digest_size:
+        raise SystemExit(f"Invalid SHA-512 digest length for {url} in fixtures.lock.json")
+    cached = CACHE / (digest.hex() + ".tgz")
     if cached.is_file():
         data = cached.read_bytes()
         if hashlib.sha512(data).digest() == digest:
@@ -32,8 +39,11 @@ def archive(spec, offline):
     if offline:
         raise SystemExit(f"Missing or corrupt cached archive for {url}. Run without --offline.")
     print(f"Fetching {url}", file=sys.stderr)
-    with urlopen(url, timeout=60) as response:
-        data = response.read()
+    try:
+        with urlopen(url, timeout=60) as response:
+            data = response.read()
+    except IncompleteRead:
+        raise SystemExit(f"Incomplete download from {url}. Retry fixture setup.") from None
     if hashlib.sha512(data).digest() != digest:
         raise SystemExit(f"SHA-512 mismatch for {url}")
     with tempfile.TemporaryDirectory(dir=CACHE) as work:

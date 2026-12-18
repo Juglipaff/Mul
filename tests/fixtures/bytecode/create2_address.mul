@@ -1,0 +1,3 @@
+(bool ok, address deployed) = create2(bytes(callvalue()), 0, 0x60015ff3);
+if (!ok || extcodesize(deployed) != 1) { revert; }
+halt deployed;

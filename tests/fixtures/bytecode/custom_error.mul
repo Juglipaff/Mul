@@ -1,0 +1,7 @@
+import api from 'lib/ledger.json';
+
+bytes reason = api.Denied(address,uint256).encode(caller(), callvalue());
+if (callvalue() == 0) { reason = concat(0x00000000, slice(reason, 4, 64)); }
+(address who, uint amount) = api.Denied(address,uint256).decode(reason);
+if (who != caller() || amount != callvalue()) { revert 'decoded'; }
+revert reason;

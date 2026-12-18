@@ -1,0 +1,12 @@
+fn addOdd(uint n) -> uint {
+    if (n == 0) { return 0; }
+    return n + addEven(n - 1);
+}
+
+fn addEven(uint n) -> uint {
+    if (n == 0) { return 0; }
+    return 2 * n + addOdd(n - 1);
+}
+
+if (callvalue() > 12) { revert 'depth'; }
+halt addOdd(callvalue());

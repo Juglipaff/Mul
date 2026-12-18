@@ -1,0 +1,3 @@
+(bool ok, address deployed) = create(callvalue(), 0x60015ff3);
+if (!ok) { revert; }
+halt (uint256,uint256,uint256).encode(extcodesize(deployed), balance(deployed), balance(self()));

@@ -1,0 +1,5 @@
+import types from './types.mul';
+
+export fn total(types.Order order) -> uint {
+    return order.quantity * order.price;
+}

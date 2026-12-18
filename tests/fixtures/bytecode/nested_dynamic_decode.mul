@@ -1,0 +1,10 @@
+uint[][] rows = [uint[](), [callvalue(), 42], [9]];
+bytes input = (uint256[][],bytes).encode(rows, 'tail');
+if (callvalue() == 0) { input = concat(input, 0x00); }
+(bool ok, bytes reply) = call(0x4444444444444444444444444444444444444444, 0, input);
+if (!ok) { revert; }
+(uint[][] decoded, bytes suffix) = (uint256[][],bytes).decode(reply);
+if (len(decoded) != 3 || len(decoded[0]) != 0 || decoded[2][0] != 9 || suffix != 'tail') {
+    revert 'layout';
+}
+halt decoded[1];

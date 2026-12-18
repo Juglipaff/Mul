@@ -152,6 +152,8 @@ The [example tests](tests/examples.rs) compare CLI and library output with [byte
 
 ## Continuous integration
 
-[Mul CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main` and manual dispatch. It uses Ubuntu 24.04, Rust 1.97.1, Python 3.12.12, Node.js 24.13.0 and [Foundry v1.5.1](https://github.com/foundry-rs/foundry/releases/tag/v1.5.1). GitHub Actions are pinned by commit. Rust commands use the checked-in Cargo lockfile.
+[Mul CI](.github/workflows/ci.yml) runs on pull requests and manual dispatch. It installs the CLI, checks the quick-start snapshot, reproduces fixtures offline and runs the full test suite, including gas regression checks.
 
-CI installs the CLI, compares the quick-start binary with its snapshot, reproduces the fixture tree offline, runs the full suite and compares the benchmark workload list with the baseline. The benchmark checks execution equivalence across all three implementations. Gas regression budgets run as part of the test suite.
+Pushes to `main` run [Release Please](.github/workflows/release-please.yml). It collects releasable changes in a release PR. A maintainer can approve the [workflow runs for automated PRs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) in the PR merge box.
+
+Merging the release PR creates a version tag and GitHub Release. CI checks out that tag and runs the full suite, benchmark comparisons and [extended differential fuzzing](.github/workflows/fuzz.yml). The workflow attaches the Linux x86-64 CLI archive to the release only after all checks pass.

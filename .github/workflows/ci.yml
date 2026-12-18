@@ -1,17 +1,20 @@
 name: Mul CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: mul-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: mul-ci-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: ${{ !inputs.release_tag }}
 
 jobs:
   test:
@@ -23,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: ${{ inputs.release_tag }}
           persist-credentials: false
 
       - name: Install Rust
@@ -66,6 +70,7 @@ jobs:
         run: cargo test --locked --no-fail-fast
 
       - name: Run benchmark comparisons
+        if: inputs.release_tag != ''
         run: |
           cargo bench --locked --bench performance > "$RUNNER_TEMP/performance.json"
           python3 - "$RUNNER_TEMP/performance.json" <<'PY'

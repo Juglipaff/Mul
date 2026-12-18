@@ -1,0 +1,9 @@
+fn touch(uint marker) -> bool {
+    (bool ok, bytes reply) = call(0x6666666666666666666666666666666666666666, 0, bytes(marker));
+    if (!ok) { revert; }
+    return uint(reply) == marker;
+}
+
+bool first = callvalue() > 0 && touch(1);
+bool second = callvalue() == 1 || touch(2);
+halt (bool,bool).encode(first, second);

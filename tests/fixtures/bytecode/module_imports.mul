@@ -1,0 +1,5 @@
+import types from 'lib/types.mul';
+import pricing from 'lib/pricing.mul';
+
+types.Order order = types.Order(callvalue(), 3);
+halt pricing.total(order) + types.fee(order);
