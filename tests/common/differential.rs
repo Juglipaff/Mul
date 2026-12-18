@@ -50,19 +50,31 @@ fn worker() {
     }
 }
 
-#[cfg(unix)]
 fn limited(binary: &Path) -> Command {
     let mut cmd = Command::new("python3");
     cmd.args(["-I", "-c", include_str!("limits.py")]).arg(binary);
     cmd
 }
 
-#[cfg(not(unix))]
-fn limited(binary: &Path) -> Command {
-    let mut cmd = Command::new("python3");
-    cmd.args(["-I", "-c", "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=10).returncode)"])
-        .arg(binary);
-    cmd
+fn worker_slot() -> std::io::Result<fs::File> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let binary = env::current_exe()?;
+    let open = |index| {
+        fs::File::options().read(true).write(true).create(true).truncate(false)
+            .open(binary.with_file_name(format!(".mul-fuzz-{index}.lock")))
+    };
+    let index = NEXT.fetch_add(1, Ordering::Relaxed) % 2;
+    let first = open(index)?;
+    match first.try_lock() {
+        Ok(()) => return Ok(first),
+        Err(fs::TryLockError::WouldBlock) => (),
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+    }
+    let other = open(1 - index)?;
+    other.lock()?;
+    Ok(other)
 }
 
 pub fn check(case: &Json) {
@@ -88,9 +100,14 @@ pub fn check(case: &Json) {
             .env("MUL_FUZZ_INPUT", input).env("RUST_MIN_STACK", "4194304");
         cmd
     };
-    let run = cmd.env("RUST_BACKTRACE", "0").output().expect("launch fuzzing child with Python 3");
+    let run = {
+        let _slot = worker_slot().expect("reserve a differential worker slot");
+        cmd.env("RUST_BACKTRACE", "0").output().expect("launch fuzzing child with Python 3")
+    };
     let err = String::from_utf8_lossy(&run.stderr);
-    let summary: String = err.chars().take(2000).collect();
+    let (diagnostic, timing) = err.rsplit_once("\nworker: ")
+        .unwrap_or_else(|| panic!("missing worker status ({:?}): {err}", run.status));
+    let summary = format!("{}\nworker: {timing}", diagnostic.chars().take(2000).collect::<String>());
     if !cli {
         assert!(run.status.success(), "worker {:?}: {summary}", run.status);
         assert!(err.contains("pre-pass gas="), "worker did not execute: {summary}");
@@ -100,15 +117,15 @@ pub fn check(case: &Json) {
     let policy = case["expect"].as_str().unwrap();
     match run.status.code() {
         Some(0) => {
-            assert_ne!(policy, "reject", "invalid input accepted");
-            assert!(!output.is_empty() && output != b"previous");
+            assert_ne!(policy, "reject", "invalid input accepted: {summary}");
+            assert!(!output.is_empty() && output != b"previous", "{summary}");
             if let Some(n) = case["answer"].as_u64() {
-                assert_eq!(runtime::execute(&output, 7), runtime::Outcome::Returned(word(n.into())));
+                assert_eq!(runtime::execute(&output, 7), runtime::Outcome::Returned(word(n.into())), "{summary}");
             }
         }
         Some(1) => {
             assert_ne!(policy, "accept", "valid input rejected: {summary}");
-            assert_eq!(output, b"previous", "failed compile published output");
+            assert_eq!(output, b"previous", "failed compile published output: {summary}");
             assert!(err.contains("main.mul") || err.contains(".mul:"), "{summary}");
             assert!(!err.contains("panicked at") && !err.contains("Traceback"), "{summary}");
             if policy == "limit" {

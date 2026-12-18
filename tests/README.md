@@ -81,15 +81,19 @@ run has a 25 million gas ceiling.
 
 ## Isolation
 
-Each generated case runs in a child process with a 10-second timeout. Unix
-children have CPU, core dump, open-file and file-size limits. Linux also caps
+The differential and compiler analysis suites share two worker slots per build
+directory. Each child has a six-second CPU budget on Unix. Workers have no
+wall-clock deadline. Diagnostics include the exit reason, elapsed time and
+CPU time where available.
+
+Unix children also have core dump, open-file and file-size limits. Linux caps
 address space at 512 MiB and stack at 8 MiB. macOS checks the inherited stack
 and reports peak RSS above 256 MiB after exit. This RSS check cannot enforce
-a hard memory ceiling. Other platforms use the timeout only.
+a hard memory ceiling.
 
 CLI cases run in a temporary import root with synthetic dependencies and an
 existing output sentinel. Invalid fixtures require ordinary diagnostics and
 unchanged output. Arbitrary bytes and token streams may also be valid programs.
 Only inputs with explicit expected results are executed. Deep valid fixtures
-allow a resource diagnostic or the correct output. A panic, signal, timeout,
-or VM halt fails the case.
+allow a resource diagnostic or the correct output. A panic, signal, resource
+limit violation or VM halt fails the case.
