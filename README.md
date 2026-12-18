@@ -2,7 +2,7 @@
 
 Mul compiles typed programs into bytecode for [Multicall4V1](https://github.com/Juglipaff/multicall4). A program can read balances, call contracts, decode replies, branch on results and revert a whole batch. The `mulc` CLI writes a binary file. Execution happens when a Multicall4V1 interpreter receives that file's contents.
 
-[Language reference](LANGUAGE.md) · [Examples](examples/) · [Local tests](#local-tests) · [Benchmarks](benches/m13/README.md) · [Report a security issue](SECURITY.md)
+[Language reference](LANGUAGE.md) · [Examples](examples/) · [Local tests](#local-tests) · [Benchmarks](benches/performance/README.md) · [Report a security issue](SECURITY.md)
 
 ## Install and compile
 
@@ -20,7 +20,7 @@ If your shell cannot find `mulc`, add Cargo's binary directory (usually `$HOME/.
 cargo run --locked -- examples/answer.mul answer.bin
 ```
 
-[answer.mul](examples/answer.mul) contains `halt 42;`. Compiling it produces a 51-byte V1 program. Executing it returns 42 as a 32-byte big-endian integer. To inspect the compiled bytes, compare `od -An -v -tx1 answer.bin` with the [hex snapshot](tests/m20_1/snapshots/answer.hex).
+[answer.mul](examples/answer.mul) contains `halt 42;`. Compiling it produces a 51-byte V1 program. Executing it returns 42 as a 32-byte big-endian integer. To inspect the compiled bytes, compare `od -An -v -tx1 answer.bin` with the [hex snapshot](tests/snapshots/answer.hex).
 
 ## CLI
 
@@ -126,7 +126,7 @@ MUL_MULTICALL4_ROOT="$(python3 scripts/setup-fixtures.py)" && export MUL_MULTICA
 
 Continue only if setup succeeds. The [setup script](scripts/setup-fixtures.py) prints the absolute fixture path on stdout and sends progress to stderr. It downloads Multicall4 1.0.1, OpenZeppelin Contracts 5.6.1 and solc-js 0.8.36 from the npm registry. It checks each archive against the SHA-512 digest in [fixtures.lock.json](scripts/fixtures.lock.json) before extracting the required files. No package installation scripts run.
 
-The runtime builder compiles the interpreter for Prague with optimization disabled. M12 and M13 compile their own Cancun fixtures with optimization enabled. Generated files and cached archives stay under `target/mul-fixtures/`. Repeated setup reuses the archives and checks the existing fixture tree against the newly built contents. A different dependency set or runtime produces a separate directory.
+The runtime builder compiles the interpreter for Prague with optimization disabled. Local chain tests and benchmarks compile their own Cancun fixtures with optimization enabled. Generated files and cached archives stay under `target/mul-fixtures/`. Repeated setup reuses the archives and checks the existing fixture tree against the newly built contents. A different dependency set or runtime produces a separate directory.
 
 After the initial download, use `python3 scripts/setup-fixtures.py --offline` to rebuild from cached archives. This option covers Solidity fixtures only. Cargo still needs its own dependencies. A missing or corrupt archive requires an online setup run.
 
@@ -143,15 +143,15 @@ To test local Multicall4 edits, set `MUL_MULTICALL4_ROOT` to the absolute checko
 ### Run tests and benchmarks
 
 ```sh
-cargo test --locked --test m20_1
+cargo test --locked --test examples
 cargo test --locked --no-fail-fast
-cargo bench --locked --bench m13 > m13.json
+cargo bench --locked --bench performance > performance.json
 ```
 
-The [example tests](tests/m20_1.rs) compare CLI and library output with [bytecode snapshots](tests/m20_1/snapshots/), then check behavior against independent expectations. The [differential tests](tests/m16/README.md) support seeded replay. The [benchmark](benches/m13/README.md) compares Mul, handwritten V1 and Solidity in local REVM and writes a JSON report to stdout.
+The [example tests](tests/examples.rs) compare CLI and library output with [bytecode snapshots](tests/snapshots/), then check behavior against independent expectations. The [differential tests](tests/README.md) support seeded replay. The [benchmark](benches/performance/README.md) compares Mul, handwritten V1 and Solidity in local REVM and writes a JSON report to stdout.
 
 ## Continuous integration
 
 [Mul CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main` and manual dispatch. It uses Ubuntu 24.04, Rust 1.97.1, Python 3.12.12, Node.js 24.13.0 and [Foundry v1.5.1](https://github.com/foundry-rs/foundry/releases/tag/v1.5.1). GitHub Actions are pinned by commit. Rust commands use the checked-in Cargo lockfile.
 
-CI installs the CLI, compares the quick-start binary with its snapshot, reproduces the fixture tree offline, runs the full suite and compares the M13 workload list with the baseline. The benchmark checks execution equivalence across all three implementations. Gas regression budgets run as part of the test suite.
+CI installs the CLI, compares the quick-start binary with its snapshot, reproduces the fixture tree offline, runs the full suite and compares the benchmark workload list with the baseline. The benchmark checks execution equivalence across all three implementations. Gas regression budgets run as part of the test suite.

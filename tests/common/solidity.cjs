@@ -6,10 +6,10 @@ const sources = {};
 
 function load(name) {
     if (sources[name]) return;
-    const file = name === 'Runner.sol' ? path.resolve(__dirname, '../../benches/m13/Runner.sol')
+    const file = name === 'Runner.sol' ? path.resolve(__dirname, '../../benches/performance/Runner.sol')
         : name.startsWith('oz/')
         ? path.join(root, 'lib/openzeppelin-contracts/contracts', name.slice(3))
-        : name === 'Fixtures.sol' ? path.join(__dirname, '../m12', name) : path.join(root, name);
+        : name === 'Fixtures.sol' ? path.join(__dirname, '../fixtures', name) : path.join(root, name);
     const content = fs.readFileSync(file, 'utf8');
     sources[name] = { content };
     for (const [, dep] of content.matchAll(/^\s*import\s+[^;]*?["']([^"']+)["']\s*;/gm)) {

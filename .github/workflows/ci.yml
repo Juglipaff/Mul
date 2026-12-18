@@ -50,7 +50,7 @@ jobs:
           import os
           from pathlib import Path
           actual = (Path(os.environ["RUNNER_TEMP"]) / "answer.bin").read_bytes()
-          expected = bytes.fromhex(Path("tests/m20_1/snapshots/answer.hex").read_text())
+          expected = bytes.fromhex(Path("tests/snapshots/answer.hex").read_text())
           if actual != expected:
               raise SystemExit("Installed mulc output differs from answer.hex")
           PY
@@ -65,16 +65,16 @@ jobs:
       - name: Run full suite
         run: cargo test --locked --no-fail-fast
 
-      - name: Run M13 benchmark comparisons
+      - name: Run benchmark comparisons
         run: |
-          cargo bench --locked --bench m13 > "$RUNNER_TEMP/m13.json"
-          python3 - "$RUNNER_TEMP/m13.json" <<'PY'
+          cargo bench --locked --bench performance > "$RUNNER_TEMP/performance.json"
+          python3 - "$RUNNER_TEMP/performance.json" <<'PY'
           import json, sys
           from pathlib import Path
           report = json.loads(Path(sys.argv[1]).read_text())
-          baseline = Path("tests/m14_1/m13.txt").read_text().splitlines()[1:]
+          baseline = Path("tests/fixtures/benchmark_baseline.txt").read_text().splitlines()[1:]
           expected = {line.split()[0] for line in baseline}
           if not expected or set(report["cases"]) != expected or report["count"] != len(expected):
-              raise SystemExit("M13 report differs from workload manifest")
+              raise SystemExit("Benchmark report differs from workload manifest")
           print(f"Compared {len(expected)} workloads against handwritten V1 and Solidity")
           PY

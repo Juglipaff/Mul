@@ -1,12 +1,8 @@
 /target
 
-# Local planning and audit documents
-/AUDIT.md
-/M14-AUDIT.md
-/POST-M20-AUDIT.md
-/PLAN.md
-/RELEASING.md
-/SPEC.md
+/*.md
+!/README.md
+!/LANGUAGE.md
+!/SECURITY.md
 
-# Local assistant settings
-/.claude/settings.local.json
+/.*/settings.local.json

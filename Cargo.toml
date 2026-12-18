@@ -23,6 +23,6 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 revm = { version = "19.7", default-features = false, features = ["std"] }
 
 [[bench]]
-name = "m13"
-path = "benches/m13/main.rs"
+name = "performance"
+path = "benches/performance/main.rs"
 harness = false
