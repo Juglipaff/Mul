@@ -4,5 +4,6 @@
 !/README.md
 !/LANGUAGE.md
 !/SECURITY.md
+!/BENCHMARKS.md
 
 /.*/settings.local.json

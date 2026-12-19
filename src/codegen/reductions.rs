@@ -1,0 +1,220 @@
+use super::*;
+
+fn simple(value: &Value) -> bool {
+    mutation::scalar(value) && expressions::stackable(value)
+}
+
+fn reduction<'a>(steps: &'a [Stmt], condition: &Value) -> Option<(Local, Local, u8, &'a Value)> {
+    let [Stmt::Assign { target, value }, Stmt::Assign { target: cursor, value: next }] = steps
+        else { return None };
+    let acc = analysis::local(target)?;
+    let index = analysis::local(cursor)?;
+    if acc == index || !matches!(target.ty, Ty::Uint | Ty::Sint) || target.ty != cursor.ty
+        || analysis::references(condition, acc) || analysis::references(next, acc) || !simple(next) {
+        return None;
+    }
+    let Expr::Binary { op, left, right, .. } = &value.value else { return None };
+    if analysis::local(left) != Some(acc) || analysis::local(right) != Some(index) {
+        return None;
+    }
+    let opcode = match op {
+        Token::Plus => ADD,
+        Token::Star => MUL,
+        Token::BitAnd => AND,
+        Token::BitOr => OR,
+        Token::BitXor => XOR,
+        _ => return None,
+    };
+    Some((acc, index, opcode, next))
+}
+
+fn simultaneous<'a>(scope: &Scope, steps: &'a [Stmt]) -> Option<Vec<(Reg, &'a Value)>> {
+    let (saved, steps) = match steps {
+        [Stmt::Decl { binding, value }, rest @ ..] if simple(value) => (Some((*binding, value)), rest),
+        _ => (None, steps),
+    };
+    if !(2..=16).contains(&steps.len()) { return None; }
+    let mut writes = Vec::new();
+    let mut group = Vec::new();
+    let mut used = false;
+    for step in steps {
+        let Stmt::Assign { target, value } = step else { return None };
+        let id = analysis::local(target)?;
+        if writes.contains(&id) || !simple(value) { return None; }
+        let rhs = if let Some((temp, original)) = saved && analysis::local(value) == Some(temp) {
+            if used { return None; }
+            used = true;
+            original
+        } else {
+            if saved.is_some_and(|(temp, _)| analysis::references(value, temp))
+                || writes.iter().any(|&prior| analysis::references(value, prior)) {
+                return None;
+            }
+            value
+        };
+        writes.push(id);
+        group.push((*scope.vars.get(&id)?, rhs));
+    }
+    if saved.is_some() && !used { return None; }
+    group.sort_unstable_by_key(|&(reg, _)| reg);
+    group.windows(2).all(|pair| pair[0].0 + 32 == pair[1].0).then_some(group)
+}
+
+fn literal(value: &Value, n: u8) -> bool {
+    matches!(&value.value, Expr::Constant(data) if data.len() == 32
+        && data[..31] == [0;31] && data[31] == n)
+}
+
+fn zero_guard(scope: &Scope, condition: &Value) -> Option<Reg> {
+    let (left, right) = match &condition.value {
+        Expr::Binary { op: Token::EqEq | Token::Le, left, right, .. } => (left, right),
+        Expr::Unary { op: Token::Not, operand } => match &operand.value {
+            Expr::Binary { op: Token::Gt, left, right, .. } => (left, right),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if left.ty != Ty::Uint || !literal(right, 0) { return None; }
+    Some(scope.vars[&analysis::local(left)?])
+}
+
+fn sum_powers(scope: &Scope, index: Reg, group: &[(Reg, &Value)]) -> Option<Vec<(Reg, u32)>> {
+    if group.len() < 3 || group.len() > 5 { return None; }
+    let local = |v: &Value| analysis::local(v).and_then(|id| scope.vars.get(&id).copied());
+    let mut sums = Vec::new();
+    for &(reg, value) in group {
+        if value.ty != Ty::Uint { return None; }
+        let Expr::Binary { op, left, right, .. } = &value.value else { return None };
+        if local(left) != Some(reg) { return None; }
+        if reg == index {
+            if *op != Token::Minus || !literal(right,1) { return None; }
+        } else if *op != Token::Plus {
+            return None;
+        } else if local(right) == Some(index) {
+            sums.push((reg,1));
+        } else if let Expr::Binary { op: Token::Star, left, right, .. } = &right.value
+            && local(left) == Some(index) && local(right) == Some(index)
+        {
+            sums.push((reg,2));
+        } else {
+            return None;
+        }
+    }
+    (sums.len()+1 == group.len()).then_some(sums)
+}
+
+impl Generator<'_> {
+    fn grouped_value(&self, scope: &Scope, value: &Value, depth: u32) -> Result<()> {
+        if let Expr::Binary { op: op @ (Token::Plus | Token::Minus | Token::Star), left, right, .. } = &value.value
+            && matches!(value.ty, Ty::Uint | Ty::Sint)
+            && let (Some(x), Some(y)) = (analysis::local(left), analysis::local(right))
+            && scope.vars[&x]+32 == scope.vars[&y]
+        {
+            self.a.pair(scope.vars[&x], 64, DUP);
+            self.a.op(opcode::binary(op, &value.ty)?);
+            return Ok(());
+        }
+        self.stack(scope, value, 32, depth)
+    }
+
+    fn finite_sums(&self, index: Reg, sums: &[(Reg,u32)], done: Label) {
+        let a = &self.a;
+        let fallback = a.label();
+        a.dup(index, 32);
+        a.push_word(80);
+        a.op(SHR);
+        a.push_word(0);
+        a.op(GT);
+        a.branch_top(fallback);
+        for &(reg, power) in sums {
+            a.dup(reg, 32);
+            a.dup(index, 32);
+            a.dup(index, 32);
+            a.push_word(1);
+            a.op(ADD);
+            a.op(MUL);
+            if power == 2 {
+                a.dup(index, 32);
+                a.push_word(2);
+                a.op(MUL);
+                a.push_word(1);
+                a.op(ADD);
+                a.op(MUL);
+            }
+            a.push_word(if power == 1 { 2 } else { 6 });
+            a.op(DIV);
+            a.op(ADD);
+            a.store(reg);
+        }
+        a.push_word(0);
+        a.store(index);
+        a.jump(done);
+        a.mark(fallback);
+    }
+
+    pub(super) fn scalar_updates(&self, scope: &Scope, body: &Block) -> Result<bool> {
+        let [Stmt::If { condition, then_body, else_branch: None }, steps @ ..] = body.as_slice()
+            else { return Ok(false) };
+        if !matches!(then_body.as_slice(), [Stmt::Break]) || !simple(condition) {
+            return Ok(false);
+        }
+        let a = &self.a;
+        let head = a.label();
+        let done = a.label();
+        let guard = zero_guard(scope, condition);
+        if let Some((acc, index, op, next)) = reduction(steps, condition) {
+            if let Some(counter) = guard {
+                self.stack(scope, condition, 1, 0)?;
+                a.branch_top(done);
+                a.dup(scope.vars[&acc], 32);
+                a.mark(head);
+                self.stack(scope, next, 32, 32)?;
+                a.pair(scope.vars[&index], 32, SWAP);
+                a.op(op);
+                a.dup(counter, 32);
+                a.push_word(0);
+                a.op(GT);
+                a.branch_top(head);
+                a.store(scope.vars[&acc]);
+                a.mark(done);
+                return Ok(true);
+            }
+            a.dup(scope.vars[&acc], 32);
+            a.mark(head);
+            self.stack(scope, condition, 1, 32)?;
+            a.branch_top(done);
+            self.stack(scope, next, 32, 32)?;
+            a.pair(scope.vars[&index], 32, SWAP);
+            a.op(op);
+            a.jump(head);
+            a.mark(done);
+            a.store(scope.vars[&acc]);
+        } else if let Some(group) = simultaneous(scope, steps) {
+            if let Some(counter) = guard && let Some(sums) = sum_powers(scope, counter, &group) {
+                self.finite_sums(counter, &sums, done);
+            }
+            if guard.is_none() { a.mark(head); }
+            self.stack(scope, condition, 1, 0)?;
+            a.branch_top(done);
+            if guard.is_some() { a.mark(head); }
+            for (i, &(_, rhs)) in group.iter().enumerate() {
+                self.grouped_value(scope, rhs, i as u32 * 32)?;
+            }
+            let bytes = group.len() as u32 * 32;
+            a.pair(group[0].0, bytes, SWAP);
+            a.pop_top(bytes);
+            if let Some(counter) = guard {
+                a.dup(counter, 32);
+                a.push_word(0);
+                a.op(GT);
+                a.branch_top(head);
+            } else {
+                a.jump(head);
+            }
+            a.mark(done);
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}

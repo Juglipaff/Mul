@@ -35,6 +35,15 @@ fn trim_stmt(stmt: &mut Stmt) -> Flow {
         };
         return trim_stmt(stmt);
     }
+    if let Stmt::If { condition, then_body, else_branch: Some(other) } = stmt
+        && let Stmt::Block(no) = other.as_ref()
+        && let ([Stmt::Assign { target: a, value: x }], [Stmt::Assign { target: b, value: y }])
+            = (then_body.as_slice(), no.as_slice())
+        && analysis::local(a).is_some() && analysis::local(a) == analysis::local(b)
+        && same_scalar(x,y) && discardable(condition, &HashSet::new())
+    {
+        *stmt = then_body.pop().unwrap();
+    }
     let next = Flow { falls_through: true, breaks: false };
     match stmt {
         Stmt::Block(body) => trim(body),
@@ -43,11 +52,108 @@ fn trim_stmt(stmt: &mut Stmt) -> Flow {
             let no = else_branch.as_deref_mut().map(trim_stmt).unwrap_or(next);
             Flow { falls_through: yes.falls_through || no.falls_through, breaks: yes.breaks || no.breaks }
         }
-        Stmt::While(body) => Flow { falls_through: trim(body).breaks, breaks: false },
+        Stmt::While(body) => {
+            let flow = trim(body);
+            if matches!(body.last(), Some(Stmt::Break))
+                && body[..body.len()-1].iter().all(|s| matches!(s,
+                    Stmt::Decl { .. } | Stmt::TupleDecl { .. } | Stmt::Assign { .. } | Stmt::Expr(_)))
+            {
+                body.pop();
+                *stmt = Stmt::Block(std::mem::take(body));
+            }
+            Flow { falls_through: flow.breaks, breaks: false }
+        }
         Stmt::Break | Stmt::Continue | Stmt::Return(_) | Stmt::Halt(_) | Stmt::Revert(_) =>
             Flow { falls_through: false, breaks: matches!(stmt,Stmt::Break) },
         _ => next,
     }
+}
+
+fn same_scalar(a: &Value, b: &Value) -> bool {
+    if a.ty != b.ty { return false; }
+    match (&a.value, &b.value) {
+        (Expr::Local(x), Expr::Local(y)) => x == y,
+        (Expr::Constant(x), Expr::Constant(y)) => x == y,
+        (Expr::Binary { op, left, right, check_divisor },
+         Expr::Binary { op: other, left: x, right: y, check_divisor: check }) =>
+            op == other && check_divisor == check && same_scalar(left,x) && same_scalar(right,y),
+        _ => false,
+    }
+}
+
+fn forward_slice_width(push: &mut Value, id: Local, value: &Value) -> bool {
+    if value.ty != Ty::Uint || !expressions::stackable(value) || analysis::uses(push, id) != 1 {
+        return false;
+    }
+    let Expr::Call { target: Target::Builtin(Builtin::Push), args, .. } = &mut push.value else { return false };
+    if analysis::local(&args[0]).is_none() { return false; }
+    let Expr::Call { target: Target::Constructor, args: fields, .. } = &mut args[1].value else { return false };
+    let mut nodes = 0;
+    let mut movable = true;
+    for item in fields.iter().chain(std::iter::once(value)) {
+        analysis::visit(item, &mut |expr| {
+            nodes += 1;
+            if matches!(expr, Expr::Call { target: Target::Builtin(Builtin::Gas), .. }
+                | Expr::Binary { op: Token::And | Token::Or, .. }) {
+                movable = false;
+            }
+        });
+    }
+    if !movable || nodes > 64 { return false; }
+    for field in fields {
+        if expressions::stackable(field) { continue; }
+        let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &mut field.value else { return false };
+        if analysis::local(&args[0]).is_none() || !expressions::stackable(&args[1])
+            || !expressions::stackable(&args[2]) || !analysis::references(&args[2], id) {
+            return false;
+        }
+        inline::substitute(&mut args[2], &[id], std::slice::from_ref(value));
+        return true;
+    }
+    false
+}
+
+fn forward_scalar(stmt: &mut Stmt, id: Local, value: &Value) -> bool {
+    let consumer = match stmt {
+        Stmt::Expr(push) => return forward_slice_width(push, id, value),
+        Stmt::Decl { value, .. } | Stmt::Halt(Some(value)) | Stmt::Revert(Some(value)) => value,
+        Stmt::Return(values) if values.len() == 1 => &mut values[0],
+        _ => return false,
+    };
+    substitute_first(consumer, id, value)
+}
+
+pub(super) fn forward_returns(body: &mut Block) {
+    let Some(Stmt::Return(_)) = body.last() else { return };
+    let mut exit = body.pop().unwrap();
+    while let Some(Stmt::Assign { target, value }) = body.last()
+        && let Some(id) = analysis::local(target)
+        && forward_scalar(&mut exit, id, value)
+    {
+        body.pop();
+    }
+    body.push(exit);
+}
+
+fn substitute_first(consumer: &mut Value, id: Local, value: &Value) -> bool {
+    if !expressions::stackable(value) || !expressions::stackable(consumer)
+        || analysis::uses(consumer, id) != 1 { return false; }
+    let mut first = &*consumer;
+    loop {
+        first = match &first.value {
+            Expr::Unary { operand, .. } | Expr::Cast { value: operand, .. } => operand,
+            Expr::Binary { left, .. } => left,
+            Expr::Local(binding) if *binding == id => break,
+            _ => return false,
+        };
+    }
+    let mut size = 0;
+    for item in [value, &*consumer] {
+        analysis::visit(item, &mut |_| size += 1);
+    }
+    if size > 64 { return false; }
+    inline::substitute(consumer, &[id], std::slice::from_ref(value));
+    true
 }
 
 struct Loop {
@@ -74,8 +180,26 @@ impl Sweep<'_> {
             }
             return any;
         }
-        let mut pending = std::mem::take(body).into_iter().rev().peekable();
+        let mut compact = Vec::with_capacity(body.len());
+        for mut stmt in std::mem::take(body) {
+            if let Stmt::Assign { target, value } = &mut stmt
+                && let Some(Stmt::Decl { binding, value: init }) = compact.last_mut()
+                && analysis::local(target) == Some(*binding)
+                && substitute_first(value, *binding, init)
+            {
+                std::mem::swap(init, value);
+                continue;
+            }
+            compact.push(stmt);
+        }
+        let mut pending = compact.into_iter().rev().peekable();
         while let Some(mut stmt) = pending.next() {
+            while let Some(Stmt::Decl { binding, value }) = pending.peek()
+                && !live.contains(binding) && !self.stores.contains(binding)
+                && forward_scalar(&mut stmt, *binding, value)
+            {
+                pending.next();
+            }
             if let Some(Stmt::Decl {binding,value}) = pending.peek()
                 && !live.contains(binding) && !self.stores.contains(binding)
                 && let Stmt::TupleDecl {value:call,..} | Stmt::Expr(call) = &mut stmt
@@ -176,6 +300,11 @@ impl Sweep<'_> {
 }
 
 fn sweep(body: &mut Block, pure: &HashSet<FunctionId>) -> HashSet<FunctionId> {
+    sweep_once(body, pure);
+    sweep_once(body, pure)
+}
+
+fn sweep_once(body: &mut Block, pure: &HashSet<FunctionId>) -> HashSet<FunctionId> {
     let mut pass = Sweep {
         pure, calls: HashSet::new(), stores: Live::new(), headers: Vec::new(),
         cursor: 0, changed: false, rewrite: false,

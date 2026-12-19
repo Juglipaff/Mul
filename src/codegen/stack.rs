@@ -109,7 +109,7 @@ impl Generator<'_> {
 }
 
 impl Asm {
-    fn stack_element(&self, ptr: Reg, check_bounds: bool, depth: u32) {
+    pub(super) fn stack_element(&self, ptr: Reg, check_bounds: bool, depth: u32) {
         if check_bounds {
             self.pair(SCRATCH, 32, SWAP);
             self.dup(SCRATCH, 32);

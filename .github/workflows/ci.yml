@@ -19,7 +19,6 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: "1.97.1"
       CARGO_PROFILE_TEST_DEBUG: "0"

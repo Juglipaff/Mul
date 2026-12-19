@@ -29,17 +29,150 @@ impl Generator<'_> {
                 };
                 self.encode(slots, *selector, &self.args(scope, args)?, proven)
             }
+            Target::Builtin(Builtin::Keccak) => {
+                let digest = self.hash_bytes(scope, &args[0])?;
+                Ok(vec![self.a.wrap(digest, 32)])
+            }
             Target::Builtin(Builtin::Call) => self.external(scope, args),
             Target::Builtin(Builtin::Push | Builtin::Pop) => self.resize_array(scope, args, required),
             Target::Builtin(Builtin::Slice) if node.ty == Ty::Bytes
                 && matches!(args[0].value, Expr::Constant(_))
                 && matches!(&args[1].value, Expr::Constant(n) if n.iter().all(|&b| b == 0)) =>
                 self.literal_prefix(scope, args, required),
+            Target::Builtin(op @ (Builtin::Slice | Builtin::Concat))
+                if scope.jumps.is_some() && node.ty == Ty::Bytes =>
+                self.loop_bytes(scope, *op, args, required),
             Target::Builtin(name) => {
                 let regs = self.args(scope, args)?;
                 self.emit_builtin(*name, &regs, &node.ty, required)
             }
         }
+    }
+
+    pub(super) fn hash_bytes(&self, scope: &Scope, input: &Value) -> Result<Reg> {
+        let mark = self.a.checkpoint();
+        let (ptr, len) = self.hash_range(scope, input)?;
+        let digest = self.a.hash(ptr, len);
+        self.a.release(mark, &[digest]);
+        Ok(digest)
+    }
+
+    pub(super) fn hash_range(&self, scope: &Scope, input: &Value) -> Result<(Reg, Reg)> {
+        let a = &self.a;
+        match &input.value {
+            Expr::Cast { value, .. } if let Some(width) = values::width(&value.ty) => {
+                let reg = self.expr(scope, value)?;
+                Ok((a.num(reg + 32 - width), a.num(width)))
+            }
+            Expr::Call { target: Target::Builtin(Builtin::Slice), args, checks } => {
+                let (ptr, size) = self.hash_range(scope, &args[0])?;
+                if matches!(&args[1].value, Expr::Constant(bytes) if bytes.iter().all(|&b| b == 0)) {
+                    let len = self.expr(scope, &args[2])?;
+                    if !matches!(checks, Checks::Proven) {
+                        a.dup(len, 32);
+                        a.dup(size, 32);
+                        a.push_word(1);
+                        a.op(ADD);
+                        a.op(LT);
+                        a.require_top();
+                    }
+                    return Ok((ptr, len));
+                }
+                let offset = self.expr(scope, &args[1])?;
+                let len = self.expr(scope, &args[2])?;
+                if !matches!(checks, Checks::Proven) {
+                    self.slice_bounds(|| a.dup(size, 32), offset, len);
+                }
+                Ok((a.bin(ptr, ADD, offset), len))
+            }
+            Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } => {
+                let (left, x) = self.hash_range(scope, &args[0])?;
+                let (right, y) = self.hash_range(scope, &args[1])?;
+                let start = a.copy(HP);
+                let len = a.bin(x, ADD, y);
+                for (ptr, len) in [(left, x), (right, y)] {
+                    a.dup(ptr, 4);
+                    a.dup(len, 4);
+                    a.op(DUP);
+                }
+                a.advance(len);
+                Ok((start, len))
+            }
+            _ => {
+                let ptr = match input.value {
+                    Expr::Local(id) => scope.vars[&id],
+                    _ => self.expr(scope, input)?,
+                };
+                Ok((a.add(ptr, 32), a.length(ptr)))
+            }
+        }
+    }
+
+    fn slice_bounds(&self, size: impl Fn(), offset: Reg, len: Reg) {
+        let a = &self.a;
+        let fail = a.label();
+        let valid = a.label();
+        size();
+        a.dup(offset, 32);
+        a.op(LT);
+        a.branch_top(fail);
+        size();
+        a.dup(offset, 32);
+        a.op(SUB);
+        a.dup(len, 32);
+        a.op(LT);
+        a.branch_top(fail);
+        a.jump(valid);
+        a.mark(fail);
+        a.pair(0, 0, REVERT);
+        a.mark(valid);
+    }
+
+    fn loop_bytes(&self, scope: &Scope, op: Builtin, args: &[Value], required: bool) -> Result<Vec<Reg>> {
+        let a = &self.a;
+        let operand = |v: &Value| match v.value {
+            Expr::Local(id) => Ok(scope.vars[&id]),
+            _ => self.expr(scope, v),
+        };
+        let x = operand(&args[0])?;
+        let y = operand(&args[1])?;
+        let mut parts = Vec::with_capacity(2);
+        if op == Builtin::Slice {
+            let len = operand(&args[2])?;
+            if required {
+                self.slice_bounds(|| a.load_word(x), y, len);
+            }
+            a.dup(x, 32);
+            a.dup(y, 32);
+            a.op(ADD);
+            a.push_word(32);
+            a.op(ADD);
+            parts.push((a.take(), len));
+        } else {
+            for ptr in [x, y] {
+                parts.push((a.add(ptr, 32), a.length(ptr)));
+            }
+        }
+        let result = a.copy(HP);
+        a.dup(parts[0].1, 32);
+        if let Some(&(_, len)) = parts.get(1) {
+            a.dup(len, 32);
+            a.op(ADD);
+        }
+        for &(ptr, len) in &parts {
+            a.dup(ptr, 4);
+            a.dup(len, 4);
+            a.op(DUP);
+        }
+        a.dup(HP, 32);
+        a.push_word(32);
+        a.op(ADD);
+        for (_, len) in parts {
+            a.dup(len, 32);
+            a.op(ADD);
+        }
+        a.store(HP);
+        Ok(vec![result])
     }
 
     fn emit_layout(&self, scope: &Scope, plan: abi_fold::Layout<'_>) -> Result<Vec<Reg>> {
@@ -92,7 +225,6 @@ impl Generator<'_> {
             Len => a.length(regs[0]),
             Concat => a.concat(regs[0], regs[1], *ty != Ty::Bytes),
             Slice => a.slice(regs[0], regs[1], regs[2], *ty != Ty::Bytes, required),
-            Keccak => a.wrap(a.result(|| a.hash(a.add(regs[0], 32), a.length(regs[0]))), 32),
             Create | Create2 => return Ok(self.deploy(regs, required)),
             ExtCodeCopy => a.copy_code(regs[0], regs[1], regs[2]),
             _ => {

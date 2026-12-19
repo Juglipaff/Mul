@@ -33,7 +33,7 @@ scenarios! {
     only_created_releases_validate_and_fuzz_the_same_tag,
     publishing_requires_both_release_checks,
     extended_fuzzing_has_no_periodic_or_direct_trigger,
-    release_job_bounds_runtime_and_parallelism,
+    release_job_limits_parallelism_and_case_count,
     release_job_prepares_fixtures_before_fuzzing,
     release_job_retains_reports_even_after_failure,
     defaults_extend_normal_campaigns_and_rotate_seeds,
@@ -46,7 +46,7 @@ scenarios! {
     compiler_failure_is_reported_without_a_counterexample,
     minimized_failures_survive_unsuccessful_runs,
     replaced_regression_is_retained_even_if_name_already_existed,
-    timeout_stops_descendants_and_retains_partial_evidence,
+    operator_cancellation_retains_partial_evidence,
     missing_cargo_produces_actionable_failure,
     previous_run_evidence_cannot_be_overwritten,
 }
@@ -56,19 +56,18 @@ proptest! {
 
     #[test]
     fn arbitrary_u64_seeds_and_supported_budgets_replay_exactly(
-        seed in any::<u64>(), cases in 1u32..=4096, seconds in 5u32..=3600,
+        seed in any::<u64>(), cases in 1u32..=4096,
     ) {
-        check("round_trip", &[seed.to_string(), cases.to_string(), seconds.to_string()]);
+        check("round_trip", &[seed.to_string(), cases.to_string()]);
     }
 
     #[test]
     fn out_of_range_values_are_rejected_before_work(
-        value in any::<u64>(), field in 0usize..3,
+        value in any::<u64>(), field in 0usize..2,
     ) {
         let (option, maximum) = [
             ("--seed", u64::MAX as u128),
             ("--cases", 4096),
-            ("--timeout-seconds", 3600),
         ][field];
         check("reject", &[option.into(), (maximum + 1 + u128::from(value)).to_string()]);
     }

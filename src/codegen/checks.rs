@@ -117,6 +117,10 @@ impl State {
 
     fn refine(&mut self, condition: &Value, truth: bool) {
         use Token::*;
+        if let Expr::Unary { op: Not, operand } = &condition.value {
+            self.refine(operand, !truth);
+            return;
+        }
         let Expr::Binary { op,left,right,.. } = &condition.value else { return };
         if matches!((op,truth),(And,true)|(Or,false)) {
             self.refine(left,truth);
@@ -148,9 +152,10 @@ impl State {
                 }
             }
         }
-        if less && left.ty==Ty::Uint
-            && let Expr::Call { target:Target::Builtin(Builtin::Len),args,.. } = &right.value
-            && let (Some(id),Some(i)) = (local(&args[0]),key(left))
+        let (index, limit) = if greater { (right, left) } else { (left, right) };
+        if (less || greater) && index.ty==Ty::Uint
+            && let Expr::Call { target:Target::Builtin(Builtin::Len),args,.. } = &limit.value
+            && let (Some(id),Some(i)) = (local(&args[0]),key(index))
         {
             self.indices.insert((id,i));
         }
@@ -158,6 +163,13 @@ impl State {
 
     fn value(&mut self, v: &mut Value) -> Fact {
         use Token::*;
+        if let Expr::Cast { value, .. } = &v.value
+            && value.ty == Ty::Bytes
+            && let Expr::Cast { value: original, .. } = &value.value
+            && original.ty == v.ty && values::width(&v.ty).is_some()
+        {
+            *v = original.as_ref().clone();
+        }
         let mut fact = match &mut v.value {
             Expr::Constant(data) => Fact::literal(&v.ty,data),
             Expr::Local(id) => self.facts.get(id).cloned().unwrap_or_default(),

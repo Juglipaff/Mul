@@ -47,6 +47,43 @@ pub(super) fn discardable(value: &Value, pure: &HashSet<FunctionId>) -> bool {
     safe
 }
 
+fn unsigned_constant(value: &Value, n: u8) -> bool {
+    value.ty == Ty::Uint && matches!(&value.value, Expr::Constant(bytes)
+        if bytes.len() == 32 && bytes[..31].iter().all(|b| *b == 0) && bytes[31] == n)
+}
+
+fn bounded_loop(previous: Option<&Stmt>, body: &[Stmt], pure: &HashSet<FunctionId>) -> bool {
+    let [Stmt::If { condition, then_body, else_branch: None }, steps @ ..,
+        Stmt::Assign { target, value }] = body else { return false };
+    if !matches!(then_body.as_slice(), [Stmt::Break]) { return false; }
+    let Expr::Binary { op, left, right, .. } = &condition.value else { return false };
+    let Some(index) = local(left) else { return false };
+    if left.ty != Ty::Uint || right.ty != Ty::Uint || !stable(right) || references(right, index) {
+        return false;
+    }
+    match op {
+        Token::Ge => (),
+        Token::EqEq if matches!(previous, Some(Stmt::Decl { binding, value })
+            if *binding == index && unsigned_constant(value, 0)) => (),
+        _ => return false,
+    }
+    let Expr::Binary { op: Token::Plus, left: current, right: increment, .. } = &value.value
+        else { return false };
+    if local(target) != Some(index) || local(current) != Some(index) || !unsigned_constant(increment, 1) {
+        return false;
+    }
+    steps.iter().all(|stmt| harmless(stmt, pure)) &&
+        !any_value(steps, &|v, write| write && root(v).is_some_and(|id|
+            id == index || references(right, id)))
+}
+
+fn harmless_block(body: &[Stmt], pure: &HashSet<FunctionId>) -> bool {
+    body.iter().enumerate().all(|(i, stmt)| match stmt {
+        Stmt::While(steps) => bounded_loop(body[..i].last(), steps, pure),
+        _ => harmless(stmt, pure),
+    })
+}
+
 fn harmless(stmt: &Stmt, pure: &HashSet<FunctionId>) -> bool {
     match stmt {
         Stmt::Reserve(_) => true,
@@ -54,9 +91,9 @@ fn harmless(stmt: &Stmt, pure: &HashSet<FunctionId>) -> bool {
             discardable(value,pure),
         Stmt::Assign { target,value } => discardable(target,pure) && discardable(value,pure),
         Stmt::Return(values) => values.iter().all(|v| discardable(v,pure)),
-        Stmt::Block(body) => body.iter().all(|s| harmless(s,pure)),
+        Stmt::Block(body) => harmless_block(body, pure),
         Stmt::If { condition,then_body,else_branch } =>
-            discardable(condition,pure) && then_body.iter().all(|s| harmless(s,pure))
+            discardable(condition,pure) && harmless_block(then_body, pure)
             && else_branch.as_deref().is_none_or(|s| harmless(s,pure)),
         Stmt::While(_) | Stmt::Halt(_) | Stmt::Revert(_) | Stmt::Break | Stmt::Continue => false,
     }
@@ -67,7 +104,7 @@ pub(super) fn pure_functions(program: &Program) -> HashSet<FunctionId> {
     loop {
         let before = pure.len();
         for f in &program.functions {
-            if !pure.contains(&f.id) && f.body.iter().all(|s| harmless(s,&pure)) {
+            if !pure.contains(&f.id) && harmless_block(&f.body, &pure) {
                 pure.insert(f.id);
             }
         }
@@ -158,15 +195,19 @@ pub(super) fn alias(stmt: Option<&Stmt>, source: Local) -> Option<Local> {
 }
 
 pub(super) fn escapes(body: &[Stmt], roots: &[Local]) -> bool {
-    let used = |v: &Value| roots.iter().any(|&id| references(v, id));
+    any_value(body, &|v, _| roots.iter().any(|&id| references(v, id)))
+}
+
+pub(super) fn any_value(body: &[Stmt], check: &impl Fn(&Value, bool) -> bool) -> bool {
+    let used = |v: &Value| check(v, false);
     body.iter().any(|stmt| match stmt {
         Stmt::Decl { value, .. } | Stmt::TupleDecl { value, .. } | Stmt::Expr(value)
         | Stmt::Halt(Some(value)) | Stmt::Revert(Some(value)) => used(value),
-        Stmt::Assign { target, value } => used(target) || used(value),
-        Stmt::Block(inner) | Stmt::While(inner) => escapes(inner, roots),
+        Stmt::Assign { target, value } => check(target, true) || used(value),
+        Stmt::Block(inner) | Stmt::While(inner) => any_value(inner, check),
         Stmt::If { condition, then_body, else_branch } => used(condition)
-            || escapes(then_body, roots)
-            || else_branch.as_deref().is_some_and(|s| escapes(std::slice::from_ref(s), roots)),
+            || any_value(then_body, check)
+            || else_branch.as_deref().is_some_and(|s| any_value(std::slice::from_ref(s), check)),
         Stmt::Return(values) => values.iter().any(used),
         Stmt::Reserve(_) | Stmt::Break | Stmt::Continue | Stmt::Halt(None) | Stmt::Revert(None) => false,
     })

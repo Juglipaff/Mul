@@ -33,11 +33,18 @@ impl Generator<'_> {
                 ptr
             }
             Expr::Array(items) => a.sequence(&self.args(scope,items)?),
+            Expr::Field { base, .. } if let Some(address) = self.record_address(scope, node, false)? => {
+                let wire = analysis::root(base).is_some_and(|id| scope.record_views.contains_key(&id));
+                if wire && *ty == Ty::Bytes { address } else { a.length(address) }
+            }
             Expr::Field { base,.. } | Expr::Index { base,.. } => {
                 let ptr = self.expr(scope,base)?;
                 let i = self.index(scope,node,ptr)?;
                 a.read(a.element(ptr,i),32)
             }
+            Expr::Cast { value, .. } if values::width(ty) == Some(32)
+                && let Expr::Call { target: Target::Builtin(crate::ir::Builtin::Keccak), args, .. } = &value.value =>
+                self.hash_bytes(scope, &args[0])?,
             Expr::Cast { value,check_width } => {
                 let r = self.expr(scope,value)?;
                 let from = &value.ty;

@@ -414,6 +414,15 @@ fn resolve(v: &mut Value, known: &HashMap<Local,Value>) {
 
 fn specialize_value(v: &mut Value, known: &HashMap<Local,Value>) {
     match &mut v.value {
+        Expr::Call { target: Target::Builtin(Builtin::Keccak), args, .. } => {
+            use sha3::{Digest, Keccak256};
+            specialize_value(&mut args[0], known);
+            let input = &args[0];
+            let source = analysis::local(input).and_then(|id| known.get(&id)).unwrap_or(input);
+            if let Some(bytes) = literal(source) {
+                v.value = Expr::Constant(Keccak256::digest(bytes).to_vec());
+            }
+        }
         Expr::Call {target:Target::Encode {slots,..},..} => {
             if !slots.iter().any(|s|matches!(s,Slot::Array(..)|Slot::Tuple(_))) {return;}
             let mut candidate=v.clone();
@@ -427,7 +436,15 @@ fn specialize_value(v: &mut Value, known: &HashMap<Local,Value>) {
         Expr::Call {args,..} | Expr::Array(args) => {
             for arg in args {specialize_value(arg,known);}
         }
-        Expr::Cast {value,..} | Expr::Unary {operand:value,..} => specialize_value(value,known),
+        Expr::Cast { value, .. } => {
+            specialize_value(value, known);
+            if value.ty == Ty::Bytes && values::width(&v.ty) == Some(32)
+                && let Expr::Constant(bytes) = &value.value && bytes.len() == 32
+            {
+                v.value = Expr::Constant(bytes.clone());
+            }
+        }
+        Expr::Unary {operand,..} => specialize_value(operand,known),
         Expr::Binary {left,right,..} => {
             specialize_value(left,known);
             specialize_value(right,known);

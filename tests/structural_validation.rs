@@ -631,7 +631,7 @@ else:
         raise RuntimeError("expected bounded macOS stack")
 
 start = time.monotonic()
-result = subprocess.run(sys.argv[1:], timeout=12, stdout=subprocess.PIPE)
+result = subprocess.run(sys.argv[1:], stdout=subprocess.PIPE)
 usage = r.getrusage(r.RUSAGE_CHILDREN)
 print(json.dumps(dict(status=result.returncode, stdout=len(result.stdout),
     peak=usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024),

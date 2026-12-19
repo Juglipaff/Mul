@@ -3,6 +3,7 @@ use analysis::{children, stable};
 use crate::ir::{Builtin, Function, FunctionId};
 
 const MAX_COST: usize = 32;
+const SINGLE_SITE_COST: usize = 64;
 
 pub(super) fn substitute(v: &mut Value, params: &[Local], args: &[Value]) {
     if let Expr::Local(id) = v.value {
@@ -12,6 +13,14 @@ pub(super) fn substitute(v: &mut Value, params: &[Local], args: &[Value]) {
     } else {
         children(v,|child| substitute(child,params,args));
     }
+}
+
+fn contains_gas(value: &Value) -> bool {
+    let mut found = false;
+    analysis::visit(value, &mut |expr| {
+        found |= matches!(expr, Expr::Call { target: Target::Builtin(Builtin::Gas), .. });
+    });
+    found
 }
 
 fn first_operand(v: &Value) -> Option<Local> {
@@ -69,21 +78,32 @@ impl Template {
         Some(Self {params:f.params.clone(),values,conditional})
     }
 
-    fn dependencies(&self) -> Option<Vec<FunctionId>> {
+    fn dependencies(&self, single_site: bool) -> Option<Vec<FunctionId>> {
         let mut total=0;
+        let mut simple = single_site && !self.conditional && self.values.len()==1;
         let mut calls=Vec::new();
         for value in &self.values {
             analysis::visit(value,&mut |expr| {
                 total+=cost(expr);
+                simple &= match expr {
+                    Expr::Constant(data) => data.len()<=32,
+                    Expr::Local(_) | Expr::Unary {..} | Expr::Binary {..} | Expr::Cast {..} => true,
+                    Expr::Call {target:Target::Builtin(Builtin::Len),..} => true,
+                    _ => false,
+                };
                 if let Expr::Call {target:Target::Function(id),..} = expr { calls.push(*id); }
             });
         }
-        (total<=MAX_COST).then_some(calls)
+        (total<=MAX_COST || (simple && total<=SINGLE_SITE_COST)).then_some(calls)
     }
 
     fn instantiate(&self,args: &[Value]) -> Option<Vec<Value>> {
         for (&param,arg) in self.params.iter().zip(args) {
-            if !stable(arg) && !eager_once(&self.values,param) { return None; }
+            let constructor_arg = matches!(self.values.as_slice(), [Value { value: Expr::Call { target: Target::Constructor, .. }, .. }])
+                && expressions::stackable(arg) && analysis::discardable(arg, &Default::default())
+                && analysis::uses(&self.values[0], param) == 1
+                && !contains_gas(arg);
+            if !stable(arg) && !constructor_arg && !eager_once(&self.values,param) { return None; }
         }
         let mut values=self.values.clone();
         for value in &mut values { substitute(value,&self.params,args); }
@@ -95,14 +115,14 @@ impl Template {
 struct Inliner(HashMap<FunctionId,Template>);
 
 impl Inliner {
-    fn collect(functions: &[Function]) -> Self {
+    fn collect(functions: &[Function], sites: &HashMap<FunctionId,usize>) -> Self {
         let mut pass=Self::default();
         let mut pending=HashMap::new();
         let mut callers: HashMap<FunctionId,Vec<FunctionId>>=HashMap::new();
         let mut ready=Vec::new();
         for f in functions {
             let Some(template)=Template::from_function(f) else { continue };
-            let Some(calls)=template.dependencies() else { continue };
+            let Some(calls)=template.dependencies(sites.get(&f.id)==Some(&1)) else { continue };
             if calls.is_empty() { ready.push(f.id); }
             pending.insert(f.id,(template,calls.len()));
             for dep in calls { callers.entry(dep).or_default().push(f.id); }
@@ -110,7 +130,7 @@ impl Inliner {
         while let Some(id)=ready.pop() {
             let (mut template,_)=pending.remove(&id).unwrap();
             for v in &mut template.values { pass.value(v); }
-            if !template.dependencies().is_some_and(|calls| calls.is_empty()) { continue; }
+            if !template.dependencies(sites.get(&id)==Some(&1)).is_some_and(|calls| calls.is_empty()) { continue; }
             pass.0.insert(id,template);
             for parent in callers.remove(&id).unwrap_or_default() {
                 let (_,remaining)=pending.get_mut(&parent).unwrap();
@@ -181,7 +201,9 @@ impl Inliner {
 }
 
 pub(super) fn expand(program: &mut Program) {
-    let pass=Inliner::collect(&program.functions);
+    if program.functions.is_empty() { return; }
+    let sites=frames::call_sites(program);
+    let pass=Inliner::collect(&program.functions,&sites);
     if pass.0.is_empty() { return; }
     pass.block(&mut program.body);
     for f in &mut program.functions { pass.block(&mut f.body); }

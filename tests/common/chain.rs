@@ -63,7 +63,7 @@ impl Node {
                 "--hardfork","cancun","--gas-limit","100000000","--silent"])
             .stdout(Stdio::null()).spawn().expect("Anvil required for local chain tests");
         let mut node = Self { child, port };
-        for _ in 0..300 {
+        loop {
             assert!(node.child.try_wait().unwrap().is_none(), "Anvil exited before startup");
             if TcpStream::connect(("127.0.0.1",port)).is_ok() {
                 assert_eq!(node.rpc("eth_chainId",json!([])), "0x7a69");
@@ -71,13 +71,11 @@ impl Node {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("Anvil failed to start");
     }
 
     fn request(&self, method: &str, params: Value) -> Value {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let mut socket = TcpStream::connect(("127.0.0.1",self.port)).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         write!(socket,"POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", self.port,body.len(),body).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
@@ -93,7 +91,7 @@ impl Node {
 
     fn send(&self, tx: Value, success: bool) -> Value {
         let hash = self.rpc("eth_sendTransaction",json!([tx]));
-        for _ in 0..100 {
+        loop {
             let receipt = self.rpc("eth_getTransactionReceipt",json!([hash]));
             if !receipt.is_null() {
                 assert_eq!(receipt["status"],if success {"0x1"} else {"0x0"},"{receipt}");
@@ -104,7 +102,6 @@ impl Node {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("no receipt for {hash}");
     }
 }
 

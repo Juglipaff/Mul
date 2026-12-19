@@ -1,6 +1,9 @@
 use super::*;
 use crate::ir::Builtin;
 
+#[path = "reductions.rs"]
+mod reductions;
+
 #[derive(Clone, Copy)]
 enum Escape {
     Bytes,
@@ -12,6 +15,8 @@ enum Escape {
 struct Region {
     allocates: bool,
     roots: BTreeMap<Reg, Escape>,
+    layouts: BTreeMap<Reg, Ty>,
+    resizes: bool,
     exit_allocates: bool,
     can_continue: bool,
     always_pinned: bool,
@@ -19,6 +24,37 @@ struct Region {
 
 pub(super) fn heap_neutral(scope: &Scope, body: &Block) -> bool {
     !Region::analyze(scope,body).allocates
+}
+
+fn private_table(scope: &Scope, body: &Block) -> Option<Local> {
+    let id = body.iter().find_map(|stmt| {
+        let Stmt::Assign { target, .. } = stmt else { return None };
+        let Expr::Index { base, .. } = &target.value else { return None };
+        if !matches!(target.ty, Ty::Struct { .. }) { return None; }
+        analysis::local(base)
+    })?;
+    if !scope.vars.contains_key(&id) || scope.record_views.contains_key(&id)
+        || scope.reserved.contains(&id) || scope.owned_records.contains_key(&id) {
+        return None;
+    }
+    for stmt in body {
+        let direct = matches!(stmt, Stmt::Assign { target, .. }
+            if matches!(&target.value, Expr::Index { base, .. } if analysis::local(base) == Some(id)));
+        if analysis::any_value(std::slice::from_ref(stmt), &|value, write| {
+            if write && analysis::root(value) == Some(id) && !direct { return true; }
+            let mut reads = 0;
+            let mut supported = 0;
+            analysis::visit(value, &mut |expr| match expr {
+                Expr::Local(k) if *k == id => reads += 1,
+                Expr::Index { base, .. } if analysis::local(base) == Some(id) => supported += 1,
+                Expr::Call { target: Target::Builtin(Builtin::Len), args, .. }
+                    if analysis::local(&args[0]) == Some(id) => supported += 1,
+                _ => (),
+            });
+            reads != supported
+        }) { return None; }
+    }
+    Some(id)
 }
 
 impl Region {
@@ -48,6 +84,13 @@ impl Region {
         if values::width(&target.ty).is_some() { return; }
         self.allocates = true;
         let Some(&reg) = scope.vars.get(&id) else { return };
+        if let Some(&(_, latest)) = scope.owned_records.get(&id) {
+            self.roots.insert(latest, Escape::Pinned);
+            return;
+        }
+        if !scope.reserved.contains(&id) && !scope.record_views.contains_key(&id) {
+            self.layouts.entry(reg).or_insert_with(|| target.ty.clone());
+        }
         let escape = match &target.ty {
             _ if scope.reserved.contains(&id) => Escape::Pinned,
             Ty::Bytes => Escape::Bytes,
@@ -98,12 +141,17 @@ impl Region {
             }
             Stmt::Decl { value, .. } | Stmt::TupleDecl { value, .. } => self.inspect(value),
             Stmt::Assign { target, value } => {
+                if matches!(target.ty, Ty::Array(..)) && !matches!(value.value, Expr::Local(_)) {
+                    self.resizes = true;
+                }
                 self.write(scope, target);
                 self.inspect(value);
             }
             Stmt::Expr(value) => match &value.value {
-                Expr::Call { target: Target::Builtin(Builtin::Push | Builtin::Pop), args, .. } =>
-                    self.write(scope, &args[0]),
+                Expr::Call { target: Target::Builtin(Builtin::Push | Builtin::Pop), args, .. } => {
+                    self.resizes = true;
+                    self.write(scope, &args[0]);
+                }
                 Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } => self.inspect_inputs(args),
                 _ => self.inspect(value),
             },
@@ -240,10 +288,146 @@ impl Generator<'_> {
         Ok(())
     }
 
+    fn movable_roots<'a>(&self, region: &'a Region) -> Option<&'a BTreeMap<Reg, Ty>> {
+        if region.resizes || region.layouts.len() != region.roots.len()
+            || !region.roots.values().any(|kind| matches!(kind, Escape::Pinned)) { return None; }
+        for ty in region.layouts.values() {
+            let row = match ty {
+                Ty::Bytes => continue,
+                Ty::Array(elem, _) if values::width(elem).is_some() => continue,
+                Ty::Array(elem, _) => elem.as_ref(),
+                _ => ty,
+            };
+            let fields = self.fields.get(row)?;
+            if fields.len() > 16 || fields.iter().any(|t| *t != Ty::Bytes && values::width(t).is_none()) {
+                return None;
+            }
+        }
+        Some(&region.layouts)
+    }
+
+    fn copy_record(&self, ptr: Reg, ty: &Ty, discard: Reg, base: Reg) {
+        let a = &self.a;
+        let fields = &self.fields[ty];
+        let size = (fields.len() as u32 + 1) * 32;
+        let copy = a.copy(HP);
+        a.dup(ptr, 4);
+        a.push(&size.to_be_bytes());
+        a.op(DUP);
+        a.bump(size);
+        for (index, field) in fields.iter().enumerate() {
+            if *field != Ty::Bytes { continue; }
+            a.temporaries(|| {
+                let slot = a.add(copy, (index as u32 + 1) * 32);
+                let bytes = a.length(slot);
+                let stable = a.label();
+                a.dup(bytes, 32);
+                a.dup(base, 32);
+                a.op(LT);
+                a.branch_top(stable);
+                a.dup(HP, 32);
+                a.dup(discard, 32);
+                a.op(SUB);
+                a.store_at(slot);
+                a.load_word(bytes);
+                a.push_word(32);
+                a.op(ADD);
+                a.append_mem(bytes, a.take());
+                a.mark(stable);
+            });
+        }
+    }
+
+    fn compact_roots(&self, roots: &BTreeMap<Reg, Ty>, base: Reg, progress: Reg, by_size: bool) -> Result<()> {
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let skip = a.label();
+        if by_size {
+            a.dup(HP, 32);
+            a.dup(progress, 32);
+            a.op(SUB);
+            a.push_word(4096);
+            a.op(LT);
+            a.branch_top(skip);
+        } else {
+            a.dup(progress, 32);
+            a.push_word(1);
+            a.op(ADD);
+            a.store(progress);
+            a.dup(progress, 32);
+            a.push_word(8);
+            a.op(LT);
+            a.branch_top(skip);
+            a.push_word(0);
+            a.store(progress);
+        }
+        let discard = a.bin(HP, SUB, base);
+        for (&ptr, ty) in roots {
+            let temp = a.checkpoint();
+            let stable = a.label();
+            a.dup(ptr, 32);
+            a.dup(base, 32);
+            a.op(LT);
+            a.branch_top(stable);
+            let copy = a.copy(HP);
+            let dest = a.bin(copy, SUB, discard);
+            match ty {
+                Ty::Bytes => a.append_mem(ptr, a.add(a.length(ptr), 32)),
+                Ty::Array(elem, _) => {
+                    let count = a.length(ptr);
+                    a.dup(count, 32);
+                    a.push_word(32);
+                    a.op(MUL);
+                    a.push_word(32);
+                    a.op(ADD);
+                    a.append_mem(ptr, a.take());
+                    if values::width(elem).is_none() {
+                        a.each_slot(copy, count, |slot| {
+                            let row = a.length(slot);
+                            let keep = a.label();
+                            a.dup(row, 32);
+                            a.dup(base, 32);
+                            a.op(LT);
+                            a.branch_top(keep);
+                            a.dup(HP, 32);
+                            a.dup(discard, 32);
+                            a.op(SUB);
+                            a.store_at(slot);
+                            self.copy_record(row, elem, discard, base);
+                            a.mark(keep);
+                            Ok(())
+                        })?;
+                    }
+                }
+                _ => self.copy_record(ptr, ty, discard, base),
+            }
+            a.set(ptr, dest);
+            a.mark(stable);
+            a.release(temp, &[]);
+        }
+        a.dup(base, 4);
+        a.dup(discard, 4);
+        a.op(POP);
+        a.dup(HP, 32);
+        a.dup(discard, 32);
+        a.op(SUB);
+        a.store(HP);
+        if by_size { a.set(progress, HP); }
+        a.mark(skip);
+        a.release(mark, &[]);
+        Ok(())
+    }
+
     pub(super) fn emit_loop(&self, scope: &Scope, body: &Block) -> Result<()> {
+        if self.scalar_updates(scope, body)? { return Ok(()); }
         let a = &self.a;
         let region = Region::analyze(scope,body);
         let base = (region.allocates && !region.always_pinned).then(|| a.copy(HP));
+        let roots = self.movable_roots(&region);
+        let private = roots.and_then(|_| private_table(scope, body));
+        if let Some(id) = private { a.detach(scope.vars[&id], false); }
+        let movable = base.and_then(|start| roots
+            .map(|roots| (roots, start, if private.is_some() { a.copy(HP) } else { a.num(0) })));
         let reset = base.filter(|_| region.roots.is_empty()).map(|start| (start,a.pop_bias(start)));
         let head = a.label();
         let next = a.label();
@@ -251,10 +435,27 @@ impl Generator<'_> {
         let mut inner = scope.clone();
         inner.jumps = Some((if base.is_some() { next } else { head },end));
         a.mark(head);
-        self.block(&inner,body)?;
+        if let Some(id) = private {
+            let mark = a.checkpoint();
+            for stmt in body {
+                if let Stmt::Assign { target, value } = stmt
+                    && analysis::root(target) == Some(id)
+                    && self.replace_child(&inner, &[], target, value, Some(id))? {
+                    continue;
+                }
+                if !self.projected_statement(&mut inner, stmt)? {
+                    self.statement(&mut inner, stmt)?;
+                }
+            }
+            a.release(mark, &[]);
+        } else {
+            self.block(&inner,body)?;
+        }
         a.mark(next);
         if let Some((start,bias)) = reset {
             a.rewind_loop(start,bias);
+        } else if let Some((roots, start, rounds)) = movable {
+            self.compact_roots(roots, start, rounds, private.is_some())?;
         } else if let Some(start) = base {
             region.reclaim(a,start);
         }

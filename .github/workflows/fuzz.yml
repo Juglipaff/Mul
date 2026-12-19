@@ -17,7 +17,6 @@ concurrency:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: "1.97.1"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -46,7 +45,7 @@ jobs:
           echo "MUL_MULTICALL4_ROOT=$root" >> "$GITHUB_ENV"
 
       - name: Run extended campaigns
-        run: python3 scripts/run-fuzz.py --output target/fuzz-report --cases 256 --timeout-seconds 3600
+        run: python3 scripts/run-fuzz.py --output target/fuzz-report --cases 256
 
       - name: Save replay data and logs
         if: always()

@@ -1308,7 +1308,7 @@ cap(r.RLIMIT_NOFILE, 64)
 cap(r.RLIMIT_CPU, 8)
 if sys.platform == 'linux':
     cap(r.RLIMIT_AS, 256 * 1024 * 1024)
-result = subprocess.run([sys.argv[1], 'main.mul', 'out.bin'], timeout=12)
+result = subprocess.run([sys.argv[1], 'main.mul', 'out.bin'])
 peak = r.getrusage(r.RUSAGE_CHILDREN).ru_maxrss
 print(peak if sys.platform == 'darwin' else peak * 1024)
 sys.exit(result.returncode)

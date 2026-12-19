@@ -658,6 +658,20 @@ mod bytecode {
     }
 
     #[test]
+    fn unconditional_transfers_fit_one_literal_and_one_jump() {
+        let a = Asm::default();
+        let end = a.label();
+        a.jump(end);
+        a.pair(0, 0, 3);
+        a.mark(end);
+        a.pair(0, 0, 2);
+        let code = a.finish().unwrap();
+        boundaries(&code);
+        assert_eq!(runtime::execute(&code, 0), runtime::Outcome::Returned(vec![]));
+        assert!(code.len() <= 2 * 14 + 11, "transfer used {} bytes", code.len() - 28);
+    }
+
+    #[test]
     fn unresolved_label_is_diagnostic() {
         let a = Asm::default();
         a.jump(a.label());
@@ -706,6 +720,179 @@ mod bytecode {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn branch_relocation_keeps_backward_edges_and_zero_trip_exits(
+            n in 0u128..21, first in any::<[u8; 8]>(), last in any::<[u8; 8]>()
+        ) {
+            let a = Asm::default();
+            let head = a.label();
+            let done = a.label();
+            a.op(22);
+            a.mark(head);
+            a.pair(0, 32, 8);
+            a.push(&word(0));
+            a.op(40);
+            a.branch_top(done);
+            a.push(&word(1));
+            a.op(31);
+            a.jump(head);
+            a.mark(done);
+            a.push(&first);
+            a.push(&last);
+            a.pair(32, 16, 2);
+            let code = a.finish().unwrap();
+            boundaries(&code);
+            prop_assert_eq!(runtime::execute(&code, n), runtime::Outcome::Returned([first,last].concat()));
+        }
+
+        #[test]
+        fn position_reads_preserve_the_final_program_offset(
+            left in prop::collection::vec(any::<u8>(), 1..48),
+            right in prop::collection::vec(any::<u8>(), 1..48)
+        ) {
+            let a = Asm::default();
+            a.push(&left);
+            a.push(&right);
+            a.op(4);
+            a.pair((left.len()+right.len()) as u32, 4, 2);
+            let code = a.finish().unwrap();
+            boundaries(&code);
+            let mut pc = 0;
+            while code[pc] == 0 {
+                pc += 5 + u32::from_be_bytes(code[pc+1..pc+5].try_into().unwrap()) as usize;
+            }
+            prop_assert_eq!(code[pc], 4);
+            prop_assert_eq!(runtime::execute(&code, 0), runtime::Outcome::Returned((pc as u32).to_be_bytes().to_vec()));
+        }
+
+        #[test]
+        fn inverse_swaps_preserve_live_bytes_across_unequal_gaps(
+            left in any::<[u8;32]>(), right in any::<[u8;32]>(),
+            gap in prop::collection::vec(any::<u8>(), 0..65)
+        ) {
+            let data = [left.to_vec(), gap, right.to_vec()].concat();
+            let emit = |count: usize| {
+                let a = Asm::default();
+                a.push(&data);
+                for _ in 0..count { a.pair(0,32,9); }
+                a.pair(0,data.len() as u32,2);
+                a.finish().unwrap()
+            };
+            let mut changed = data.clone();
+            changed[..32].copy_from_slice(&right);
+            changed[data.len()-32..].copy_from_slice(&left);
+            prop_assert_eq!(runtime::execute(&emit(1),0), runtime::Outcome::Returned(changed));
+            let (actual, gas) = runtime::execute_measured(&emit(2),0,20_000_000);
+            let (_, base) = runtime::execute_measured(&emit(0),0,20_000_000);
+            prop_assert_eq!(actual, runtime::Outcome::Returned(data));
+            prop_assert!(gas <= base, "inverse swaps cost {} vs {}",gas,base);
+        }
+
+        #[test]
+        fn redundant_copy_and_drop_cannot_increase_run_cost(
+            data in prop::collection::vec(any::<u8>(), 1..128),
+            index in any::<usize>(), count in 1usize..9,
+        ) {
+            let start = index % data.len();
+            let size = (data.len() - start) as u32;
+            let emit = |copies: usize| {
+                let a = Asm::default();
+                a.push(&data);
+                for _ in 0..copies {
+                    a.pair(start as u32, size, 8);
+                    a.pair(data.len() as u32, size, 10);
+                }
+                a.pair(0, data.len() as u32, 2);
+                a.finish().unwrap()
+            };
+            let control = emit(0);
+            let candidate = emit(count);
+            boundaries(&candidate);
+            let (actual, gas) = runtime::execute_measured(&candidate, 0, 20_000_000);
+            let (expected, base) = runtime::execute_measured(&control, 0, 20_000_000);
+            prop_assert_eq!(&actual, &runtime::Outcome::Returned(data));
+            prop_assert_eq!(actual, expected);
+            prop_assert!(gas <= base, "copy/drop gas {} vs {}", gas, base);
+        }
+
+        #[test]
+        fn repeated_constant_payloads_preserve_every_byte_and_exit_kind(
+            word in any::<[u8;32]>(), count in 2usize..16, revert in any::<bool>(),
+        ) {
+            let data = word.repeat(count);
+            let a = Asm::default();
+            for _ in 0..count { a.push(&word); }
+            a.pair(0, data.len() as u32, if revert { 3 } else { 2 });
+            let code = a.finish().unwrap();
+            boundaries(&code);
+            prop_assert!(code.len() <= data.len()+5+14, "excess literal headers");
+            let expected = if revert { runtime::Outcome::Reverted(data) } else { runtime::Outcome::Returned(data) };
+            prop_assert_eq!(runtime::execute(&code, 0), expected);
+        }
+
+        #[test]
+        fn adjacent_literal_fragments_cost_no_more_than_one_payload(
+            fragments in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..48), 2..10)
+        ) {
+            let data = fragments.concat();
+            let emit = |parts: &[Vec<u8>]| {
+                let a = Asm::default();
+                for part in parts { a.push(part); }
+                a.pair(0, data.len() as u32, 2);
+                a.finish().unwrap()
+            };
+            let reference = emit(std::slice::from_ref(&data));
+            let candidate = emit(&fragments);
+            boundaries(&candidate);
+            let expected = runtime::Outcome::Returned(data);
+            let (actual, gas) = runtime::execute_measured(&candidate, 0, 20_000_000);
+            let (control, budget) = runtime::execute_measured(&reference, 0, 20_000_000);
+            prop_assert_eq!(&actual, &expected);
+            prop_assert_eq!(&control, &expected);
+            prop_assert!(candidate.len() <= reference.len());
+            prop_assert!(gas <= budget);
+        }
+
+        #[test]
+        fn jumping_to_the_next_instruction_costs_no_more_than_fallthrough(
+            data in prop::collection::vec(any::<u8>(), 1..65), revert in any::<bool>()
+        ) {
+            let emit = |jump| {
+                let a = Asm::default();
+                a.push(&data);
+                if jump {
+                    let next = a.label();
+                    a.jump(next);
+                    a.mark(next);
+                }
+                a.pair(0, data.len() as u32, if revert { 3 } else { 2 });
+                a.finish().unwrap()
+            };
+            let candidate = emit(true);
+            let reference = emit(false);
+            boundaries(&candidate);
+            let expected = if revert { runtime::Outcome::Reverted(data) } else { runtime::Outcome::Returned(data) };
+            prop_assert_eq!(runtime::execute(&candidate, 0), expected);
+            prop_assert!(candidate.len() <= reference.len());
+        }
+
+        #[test]
+        fn branch_target_between_literals_preserves_the_entry_offset(
+            skipped in prop::collection::vec(any::<u8>(), 1..33),
+            payload in prop::collection::vec(any::<u8>(), 1..65)
+        ) {
+            let a = Asm::default();
+            let target = a.label();
+            a.jump(target);
+            a.push(&skipped);
+            a.mark(target);
+            a.push(&payload);
+            a.pair(0, payload.len() as u32, 2);
+            let program = a.finish().unwrap();
+            boundaries(&program);
+            prop_assert_eq!(runtime::execute(&program, 0), runtime::Outcome::Returned(payload));
+        }
 
         #[test]
         fn unknown_v1_opcode(op in 0x34u8..=255) {

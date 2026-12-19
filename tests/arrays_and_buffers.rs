@@ -773,6 +773,134 @@ mod performance {
             "bytes b=bytes(callvalue());halt slice(b,24,8);",123,bytes(&word(123)[24..]),IDENTITY);
     }
 
+    fn hash_pool() -> Vec<u8> {
+        (0..544).map(|i| (i*73+17) as u8).collect()
+    }
+
+    fn chunk_overhead(width: usize, split: usize) -> [i128;6] {
+        static PROGRAMS: OnceLock<(Vec<u8>,Vec<u8>)> = OnceLock::new();
+        let (chunks,flat)=PROGRAMS.get_or_init(|| {
+            let prefix=format!("bytes pool={};uint n=callvalue()/1024;uint k=callvalue()%1024;",
+                literal(&hash_pool()));
+            (compile(&format!("{prefix}halt uint(keccak(concat(slice(pool,0,k),slice(pool,k,n-k))));")),
+             compile(&format!("{prefix}halt uint(keccak(slice(pool,0,n)));")))
+        });
+        let case=Case {name:format!("hash split {split}/{width}"),source:String::new(),
+            value:(width*1024+split) as u128,expected:Keccak256::digest(&hash_pool()[..width]).to_vec(),
+            hand:vec![],native:vec![],revert:false,calls:0};
+        let (actual,effects)=fixture().env.measure(&case,"joined",Some(chunks));
+        let (control,reference)=fixture().env.measure(&case,"flat",Some(flat));
+        assert_eq!(effects,reference);
+        let (a,b)=(Cost::read(&actual),Cost::read(&control));
+        std::array::from_fn(|i|i128::from(a.0[i])-i128::from(b.0[i]))
+    }
+
+    fn chunk_growth(width: usize, split: usize) {
+        static FIXED: OnceLock<[i128;6]> = OnceLock::new();
+        let fixed=FIXED.get_or_init(||chunk_overhead(0,0));
+        let delta=chunk_overhead(width,split);
+        let words=width.div_ceil(32) as i128;
+        let bounds=[2048+256*words,2048+256*words,0,0,768+96*words,96+64*words];
+        for i in 0..6 {
+            assert!(delta[i]-fixed[i]<=bounds[i],
+                "split {split}/{width} {}: signed delta {delta:?}, fixed {fixed:?}",FIELDS[i]);
+        }
+    }
+
+    #[test]
+    fn marginal_hash_cost_excludes_fixed_chunk_preparation() {
+        for width in [0,1,31,32,33,63,64,65,128,256,512] {
+            for split in [0,width/2,width] {
+                chunk_growth(width,split);
+            }
+        }
+    }
+
+    struct HashPrograms {
+        flat: Vec<u8>,
+        nested: Vec<u8>,
+        retained: Vec<u8>,
+        framed: Vec<u8>,
+        wrapped: Vec<u8>,
+    }
+
+    impl HashPrograms {
+        fn new() -> Self {
+            let prefix=format!("bytes pool={};uint start=callvalue()%16;uint n=(callvalue()/16)%1024;",
+                literal(&hash_pool()));
+            let nested="slice(slice(pool,start,n+7),7,n)";
+            Self {
+                flat:compile(&format!("{prefix}halt uint(keccak(slice(pool,start+7,n)));")),
+                nested:compile(&format!("{prefix}halt uint(keccak({nested}));")),
+                retained:compile(&format!("{prefix}bytes saved={nested};uint digest=uint(keccak(saved));
+                    if(callvalue()>=16384){{halt concat(bytes(digest),saved);}}halt digest;")),
+                framed:compile(&format!("{prefix}halt keccak({nested});")),
+                wrapped:compile(&format!("{prefix}halt bytes(uint(keccak({nested})));")),
+            }
+        }
+
+        fn compare(&self, start: usize, n: usize) {
+            let pool=hash_pool();
+            let window=&pool[start+7..start+7+n];
+            let digest=Keccak256::digest(window).to_vec();
+            let value=(n*16+start) as u128;
+            let run=|name:&str,code:&[u8],value:u128,expected:Vec<u8>| {
+                let case=Case {name:format!("{name} {start}/{n}"),source:String::new(),value,expected,
+                    native:vec![],hand:vec![],revert:false,calls:0};
+                let (metrics,effects)=fixture().env.measure(&case,"Mul",Some(code));
+                (Cost::read(&metrics),effects)
+            };
+            let (flat,reference)=run("flat",&self.flat,value,digest.clone());
+            let (nested,effects)=run("nested",&self.nested,value,digest.clone());
+            assert_eq!(effects,reference);
+            let (retained,effects)=run("retained",&self.retained,value,digest.clone());
+            assert_eq!(effects,reference);
+            run("saved window",&self.retained,value+16384,
+                bytes(&[digest.as_slice(),window].concat()));
+            let (framed,effects)=run("framed",&self.framed,value,bytes(&digest));
+            assert_eq!(effects,reference);
+            let (wrapped,effects)=run("wrapped",&self.wrapped,value,bytes(&digest));
+            assert_eq!(effects,reference);
+            within("nested range",nested,flat,[60_000,50_000,800,10_000,15_000,256]);
+            within("digest wrapping",wrapped,framed,[35_000,30_000,400,5_000,9_000,192]);
+            assert!(nested.0[1]<=retained.0[1] && nested.0[5]<=retained.0[5],
+                "window {start}/{n}: hash-only {nested:?} vs retained {retained:?}");
+        }
+    }
+
+    #[test]
+    fn runtime_hashes_at_padding_boundaries() {
+        let programs=HashPrograms::new();
+        for n in [0,1,31,32,33,63,64,65,127,128,129,256,512] {
+            for start in [0,15] {
+                programs.compare(start,n);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_runtime_hash_ranges_revert_after_transfer() {
+        let env=&fixture().env;
+        let prefix=format!("address token={:#x};
+            (bool ok,bytes reply)=call(token,0,concat(0xa9059cbb,(address,uint256).encode(caller(),7)));
+            if(!ok){{revert 'failed';}}
+            bytes pool={};uint n=callvalue();",env.asset,literal(&hash_pool()));
+        for (expression,invalid) in [
+            ("slice(slice(pool,0,n),4,2)",[5,545]),
+            ("slice(slice(pool,1,5),0,n)",[6,544]),
+        ] {
+            let source=format!("{prefix}halt uint(keccak({expression}));");
+            let code=compile(&source);
+            for value in invalid.into_iter().chain([1u128<<64]) {
+                let case=Case {name:expression.into(),source:source.clone(),value,expected:vec![],
+                    native:vec![],hand:vec![],revert:true,calls:1};
+                let (metrics,_)=env.measure(&case,"Mul",Some(&code));
+                assert_eq!(metrics["logs"],0);
+                assert_eq!(metrics["storage_changes"],0);
+            }
+        }
+    }
+
     #[test]
     fn late_bounds_failure_rolls_back_transfer() {
         let env = &fixture().env;
@@ -791,6 +919,17 @@ mod performance {
 
     proptest! {
         #![proptest_config(ProptestConfig { cases:16, max_shrink_iters:12, failure_persistence:None, ..Default::default() })]
+
+        #[test]
+        fn arbitrary_chunk_overhead(width in 0usize..=544, split in 0usize..=544) {
+            chunk_growth(width,split%(width+1));
+        }
+
+        #[test]
+        fn arbitrary_runtime_hash_windows(start in 0usize..16, n in 0usize..=512) {
+            static PROGRAMS: OnceLock<HashPrograms> = OnceLock::new();
+            PROGRAMS.get_or_init(HashPrograms::new).compare(start,n);
+        }
 
         #[test]
         fn arbitrary_growth(n in 1u128..65) {

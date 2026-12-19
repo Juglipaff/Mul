@@ -54,14 +54,110 @@ pub struct Asm {
     registers: RefCell<Registers>,
 }
 
+type Fixup = (usize, Label);
+type Assembly = (Vec<u8>, Vec<Option<usize>>, Vec<Fixup>);
+
+fn read_u32(bytes: &[u8]) -> usize {
+    u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize
+}
+
+fn cancels(bytes: &[u8], height: usize) -> bool {
+    if bytes.len() < 28 || bytes[..5] != [PUSH,0,0,0,8] || bytes[14..19] != bytes[..5] {
+        return false;
+    }
+    let start = read_u32(&bytes[5..]);
+    let size = read_u32(&bytes[9..]);
+    let other = read_u32(&bytes[19..]);
+    if size != read_u32(&bytes[23..]) { return false; }
+    match (bytes[13],bytes[27]) {
+        (SWAP,SWAP) => start == other && start + 2*size <= height,
+        (DUP,POP) => start + size <= height && other == height,
+        _ => false,
+    }
+}
+
+fn compact(code: &[u8], labels: &[Option<usize>], patches: &[Fixup], size: Reg) -> Option<Assembly> {
+    let mut entries: Vec<_> = labels.iter().enumerate()
+        .filter_map(|(id, pos)| pos.map(|p| (p,id))).collect();
+    entries.sort_unstable();
+    let mut entries = entries.into_iter().peekable();
+    let mut relocated = vec![None; labels.len()];
+    let mut fixups = Vec::with_capacity(patches.len());
+    let mut pending = patches.iter().copied().peekable();
+    let mut out = Vec::with_capacity(code.len());
+    let mut pc = 0;
+    let mut literal: Option<usize> = None;
+    let mut height = Some(size as usize);
+    while pc < code.len() {
+        while let Some((_, id)) = entries.next_if(|&(at,_)| at == pc) {
+            relocated[id] = Some(out.len());
+            literal = None;
+            height = None;
+        }
+        let next = entries.peek().map_or(code.len(), |e| e.0);
+        if next >= pc + 28 && height.is_some_and(|h| cancels(&code[pc..],h)) {
+            pc += 28;
+            continue;
+        }
+        let op = code[pc];
+        if op != PUSH {
+            if op == JUMPI && literal.is_some() && fixups.last().is_none_or(|&(at,_)| at+4 != out.len()) {
+                return None;
+            }
+            literal = None;
+            height = None;
+            out.push(op);
+            pc += 1;
+            continue;
+        }
+        let len = read_u32(code.get(pc+1..pc+5)?);
+        let end = pc + 5 + len;
+        let payload = code.get(pc+5..end)?;
+        let patch = pending.next_if(|&(at,_)| at >= pc+5 && at+4 == end);
+        if let Some((_,id)) = patch && len == 5 && payload[0] == 1
+            && code.get(end) == Some(&JUMPI) && next > end
+            && labels.get(id) == Some(&Some(end+1))
+        {
+            pc = end + 1;
+            continue;
+        }
+        if len == 8 && matches!(code.get(end).copied(), Some(RETURN | REVERT)) {
+            literal = None;
+        }
+        if let Some(header) = literal {
+            let total = (out.len() - header - 5 + len) as u32;
+            out[header+1..header+5].copy_from_slice(&total.to_be_bytes());
+        } else {
+            literal = Some(out.len());
+            out.extend_from_slice(&code[pc..pc+5]);
+        }
+        out.extend_from_slice(payload);
+        if let Some((_,id)) = patch { fixups.push((out.len()-4,id)); }
+        height = height.map(|h| h + len);
+        pc = end;
+    }
+    for (at, id) in entries {
+        if at != code.len() { return None; }
+        relocated[id] = Some(out.len());
+    }
+    if pending.next().is_some() || out.len() == code.len() { return None; }
+    Some((out, relocated, fixups))
+}
+
 impl Asm {
     pub fn finish(self) -> Result<Vec<u8>> {
         let size = self.registers.into_inner().peak;
         let mut code = self.code.into_inner();
-        let labels = self.labels.into_inner();
+        let mut labels = self.labels.into_inner();
+        let mut patches = self.patches.into_inner();
         let prefix = if size == 0 { 0 } else { size as usize + 5 };
         ensure!(code.len() + prefix <= u32::MAX as usize, "program exceeds V1 limit");
-        for (index,label) in self.patches.into_inner() {
+        if let Some((shorter, relocated, fixups)) = compact(&code, &labels, &patches, size) {
+            code = shorter;
+            labels = relocated;
+            patches = fixups;
+        }
+        for (index,label) in patches {
             let pos = labels.get(label).context("unknown jump label")?.context("unresolved jump")?;
             ensure!(pos < code.len(), "jump label {label} outside program");
             code[index..index+4].copy_from_slice(&((pos + prefix) as u32).to_be_bytes());
@@ -109,6 +205,19 @@ impl Asm {
 
     pub fn release(&self, mark: usize, keep: &[Reg]) {
         self.registers.borrow_mut().release(mark,keep);
+    }
+
+    pub(super) fn retire(&self, mark: usize, reg: Reg) {
+        let mut regs = self.registers.borrow_mut();
+        if let Some(index) = regs.live[mark..].iter().rposition(|&r| r == reg) {
+            regs.live.swap_remove(mark + index);
+            regs.free.insert(reg);
+            while regs.top >= 32 {
+                let next = regs.top - 32;
+                if !regs.free.remove(&next) { break; }
+                regs.top = next;
+            }
+        }
     }
 
     pub fn temporaries(&self, body: impl FnOnce()) {
@@ -271,20 +380,18 @@ impl Asm {
         self.labels.borrow_mut()[label] = Some(self.code.borrow().len());
     }
 
-    fn address(&self, label: Label) {
-        self.push(&[0;4]);
+    fn address(&self, prefix: &[u8], label: Label) {
+        self.push_parts(prefix, &[0;4]);
         self.patches.borrow_mut().push((self.code.borrow().len()-4,label));
     }
 
     pub fn link(&self, label: Label) {
-        self.push(&[0;28]);
-        self.address(label);
+        self.address(&[0;28], label);
         self.store(LINK);
     }
 
     pub fn jump(&self, label: Label) {
-        self.push(&[1]);
-        self.address(label);
+        self.address(&[1], label);
         self.op(JUMPI);
     }
 
@@ -294,7 +401,7 @@ impl Asm {
     }
 
     pub fn branch_top(&self, label: Label) {
-        self.address(label);
+        self.address(&[], label);
         self.op(JUMPI);
     }
 

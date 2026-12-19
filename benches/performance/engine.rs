@@ -13,6 +13,7 @@ fn user() -> Address {
 struct Trace {
     steps: u64,
     peak: usize,
+    copies: BTreeMap<usize, (u64, u64)>,
     calls: Vec<(Address,Address,U256,Vec<u8>)>,
 }
 
@@ -20,6 +21,12 @@ impl<DB: Database> Inspector<DB> for Trace {
     fn step(&mut self, interp: &mut Interpreter, _: &mut EvmContext<DB>) {
         self.steps += 1;
         self.peak = self.peak.max(interp.shared_memory.len());
+        if interp.current_opcode() == 0x5e && interp.contract.caller == user() {
+            let bytes = interp.stack.peek(2).expect("MCOPY length").to::<u64>();
+            let entry = self.copies.entry(interp.program_counter()).or_default();
+            entry.0 += bytes;
+            entry.1 += 1;
+        }
     }
 
     fn call(&mut self, _: &mut EvmContext<DB>, input: &mut CallInputs) -> Option<CallOutcome> {
@@ -76,7 +83,23 @@ fn deploy(db: &mut InMemoryDB, artifacts: &Value, name: &str, args: &[Token]) ->
         "runtime_keccak":hex::encode(Keccak256::digest(&runtime))}))
 }
 
+fn duplicate_site(vm: &InMemoryDB, executor: Address) -> usize {
+    let mut probe = vec![0,0,0,0,37];
+    probe.extend([0x5e;37]);
+    probe.extend([0,0,0,0,8,0,0,0,0,0,0,0,37,8]);
+    probe.extend([0,0,0,0,8,0,0,0,0,0,0,0,0,2]);
+    let input = abi("multicall(bytes)", &[Token::Bytes(probe)]);
+    let mut trace = Trace::default();
+    let run = transact(&mut vm.clone(), TxKind::Call(executor), &input, 0, &mut trace);
+    assert!(run.result.is_success(), "V1 copy calibration failed");
+    let mut sites = trace.copies.into_iter().filter(|(_, stats)| *stats == (37, 1));
+    let (site, _) = sites.next().expect("missing V1 DUP copy site");
+    assert!(sites.next().is_none(), "ambiguous V1 DUP copy site");
+    site
+}
+
 pub struct Env {
+    duplicate_site: usize,
     pub asset: Address,
     pub out: Address,
     pub router: Address,
@@ -88,6 +111,11 @@ pub struct Env {
 }
 
 impl Env {
+    pub(super) fn comparison_fixture() -> Self {
+        let artifacts = solidity::compile("benches/performance/compile-comparisons.cjs", &["Runner"]);
+        Self::new(&artifacts)
+    }
+
     pub fn fixture() -> (Self, std::collections::BTreeMap<String, String>) {
         let artifacts = solidity::compile("benches/performance/compile.cjs", &["Runner"]);
         let imports = ["Asset", "Router", "Book"].into_iter()
@@ -114,7 +142,8 @@ impl Env {
                 setup(db,TxKind::Call(token),&mint);
             }
         }
-        Self {asset,out,router,book,executor,vm,native,deployment:json!({"multicall4":v1,"solidity":sol})}
+        let duplicate_site = duplicate_site(&vm, executor);
+        Self {asset,out,router,book,executor,duplicate_site,vm,native,deployment:json!({"multicall4":v1,"solidity":sol})}
     }
 
     pub fn measure(&self, case: &Case, label: &str, program: Option<&[u8]>) -> (Value,Effects) {
@@ -155,13 +184,19 @@ impl Env {
         }
         let zero = input.iter().filter(|b| **b==0).count();
         let calldata_gas = (4*zero + 16*(input.len()-zero)) as u64;
-        let metrics = json!({
+        let mut metrics = json!({
+            "root_mcopy_bytes":trace.copies.values().map(|v| v.0).sum::<u64>(),
             "tx_gas":gas,"execution_gas":gas+refund-21000-calldata_gas,"refund":refund,
             "calldata_bytes":input.len(),"calldata_gas":calldata_gas,"zero_bytes":zero,
             "steps":trace.steps,"peak_frame_bytes":trace.peak,
             "direct_calls":count,"all_calls":trace.calls.len(),"storage_changes":storage.len(),
             "logs":run.result.logs().len(),"program":program.map(program_stats)
         });
+        if program.is_some() {
+            let (bytes, count) = trace.copies.get(&self.duplicate_site).copied().unwrap_or_default();
+            metrics["copied_bytes"] = json!(bytes);
+            metrics["dup_count"] = json!(count);
+        }
         (metrics,Effects {calls:trace.calls,storage,balances,logs:run.result.logs().to_vec()})
     }
 }

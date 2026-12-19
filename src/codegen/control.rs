@@ -1,13 +1,39 @@
 use super::*;
 use crate::ir::Builtin;
 
+fn scalar_lifetimes(body: &[Stmt]) -> HashMap<usize, Vec<Local>> {
+    let mut last = HashMap::new();
+    for (index, stmt) in body.iter().enumerate() {
+        if let Stmt::Decl { binding, value } = stmt && expressions::stackable(value) {
+            last.insert(*binding, std::cell::Cell::new(index));
+        }
+        analysis::any_value(std::slice::from_ref(stmt), &|value, _| {
+            analysis::visit(value, &mut |expr| {
+                if let Expr::Local(id) = expr && let Some(end) = last.get(id) {
+                    end.set(index);
+                }
+            });
+            false
+        });
+    }
+    let mut ends = HashMap::<usize, Vec<Local>>::new();
+    for (id, index) in last { ends.entry(index.get()).or_default().push(id); }
+    ends
+}
+
 impl Generator<'_> {
     pub(super) fn block(&self, parent: &Scope, body: &Block) -> Result<()> {
         let mark = self.a.checkpoint();
         let mut scope = parent.clone();
+        let lifetimes = scalar_lifetimes(body);
         let mut index = 0;
         while let Some(stmt) = body.get(index) {
             let tail = &body[index..];
+            let consumed = self.record_view(&mut scope, tail)?;
+            if consumed != 0 {
+                index += consumed;
+                continue;
+            }
             if let Some(count) = self.replacements(&mut scope, tail)? {
                 index += count;
                 continue;
@@ -24,12 +50,22 @@ impl Generator<'_> {
             if let Stmt::While(inner) = stmt {
                 let prefix = &body[..index];
                 if self.pack_loop(&scope, prefix, inner, &tail[1..])? { break; }
-                if self.mutation_loop(&scope, prefix, inner)? || self.buffer_loop(&scope, prefix, inner)? {
+                if self.record_loop(&scope, inner)? || self.mutation_loop(&scope, prefix, inner)? || self.buffer_loop(&scope, prefix, inner)?
+                    || self.capacity_loop(&scope, inner)? {
                     index += 1;
                     continue;
                 }
             }
-            self.statement(&mut scope, stmt)?;
+            if !self.edit_inserted(&scope, &body[..index], stmt)? {
+                self.statement(&mut scope, stmt)?;
+            }
+            if let Some(expired) = lifetimes.get(&index) {
+                for id in expired {
+                    if let Some(reg) = scope.vars.remove(id) {
+                        self.a.retire(mark, reg);
+                    }
+                }
+            }
             index += 1;
         }
         self.a.release(mark, &[]);
@@ -88,6 +124,9 @@ impl Generator<'_> {
     }
 
     fn assign(&self, scope: &Scope, target: &Value, value: &Value) -> Result<()> {
+        if let Some(address) = self.record_address(scope, target, true)? {
+            return self.write_record_field(scope, address, target, value);
+        }
         let place = self.place(scope, target)?;
         if place.path.is_empty() && expressions::stackable(value) {
             self.stack(scope, value, 32, 0)?;
@@ -101,6 +140,37 @@ impl Generator<'_> {
     fn conditional(&self, scope: &Scope, condition: &Value, yes: &Block, no: Option<&Stmt>) -> Result<()> {
         let a = &self.a;
         let mark = a.checkpoint();
+        if no.is_none() && let Expr::Unary { op: Token::Not, operand } = &condition.value
+            && expressions::stackable(operand)
+        {
+            let end = a.label();
+            self.stack(scope, operand, 1, 0)?;
+            a.branch_top(end);
+            self.block(scope, yes)?;
+            a.mark(end);
+            return Ok(());
+        }
+        if no.is_none() && let Expr::Binary { op, left, right, .. } = &condition.value
+            && matches!(op, Token::Ge | Token::Le | Token::NotEq)
+            && expressions::stackable(condition)
+        {
+            let end = a.label();
+            self.stack(scope, left, 32, 0)?;
+            self.stack(scope, right, 32, 32)?;
+            a.op(opcode::binary(op, &left.ty)?);
+            a.branch_top(end);
+            self.block(scope, yes)?;
+            a.mark(end);
+            return Ok(());
+        }
+        if no.is_none() && let Some((next, end)) = scope.jumps
+            && matches!(yes.as_slice(), [Stmt::Break] | [Stmt::Continue])
+            && expressions::stackable(condition)
+        {
+            self.stack(scope, condition, 1, 0)?;
+            a.branch_top(if matches!(yes[0], Stmt::Break) { end } else { next });
+            return Ok(());
+        }
         if no.is_none() && let Some((index, sequence)) = buffers::length_guard(condition) {
             let end = a.label();
             self.stack(scope, index, 32, 0)?;

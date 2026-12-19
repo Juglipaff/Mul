@@ -42,9 +42,8 @@ fn eager(v: &Value) -> Option<(Local,Projection)> {
     match &v.value {
         Expr::Unary { operand, .. } | Expr::Cast { value:operand, .. } => eager(operand),
         Expr::Binary { left, right, op, .. } => {
-            if !matches!(op,Token::And | Token::Or) && matches!(left.value,
-                Expr::Local(_) | Expr::Constant(_) |
-                Expr::Call {target:Target::Builtin(Builtin::CallValue),..})
+            if !matches!(op,Token::And | Token::Or)
+                && analysis::discardable(left,&Default::default())
             {
                 eager(right)
             } else {
@@ -68,21 +67,23 @@ fn first(stmt: &Stmt) -> Option<(Local,Projection)> {
 struct Uses {
     status: Local,
     data: Local,
-    alias: Option<Local>,
+    aliases: std::collections::HashSet<Local>,
     plan: Plan,
     escapes: bool,
 }
 
 impl Uses {
     fn matches(&self, id: Local) -> bool {
-        id==self.data || Some(id)==self.alias
+        id==self.data || self.aliases.contains(&id)
     }
 
     fn inspect(&mut self, v: &mut Value) {
         if let Some((id,kind)) = projection(v) && self.matches(id) {
             if kind==Projection::Length {
                 self.plan.projection.get_or_insert(kind);
-            } else if self.plan.projection!=Some(kind) {
+            } else if self.plan.projection!=Some(kind)
+                && !(kind==Projection::Word && self.plan.projection==Some(Projection::Boolean))
+            {
                 self.escapes = true;
             }
             return;
@@ -107,6 +108,30 @@ impl Uses {
             analysis::children(v,|child| self.lower(child));
         }
     }
+}
+
+fn forward_lengths(uses: &Uses, tail: &mut [Stmt]) -> Vec<Local> {
+    let mut removed = Vec::new();
+    for i in 0..tail.len() {
+        let (head,rest) = tail.split_at_mut(i+1);
+        let Stmt::Decl {binding,value} = &mut head[i] else { continue };
+        let Some((id,Projection::Length)) = projection(value) else { continue };
+        if !uses.matches(id) { continue; }
+        let mut count = 0;
+        let assigned = analysis::any_value(rest,&|v,target| target && analysis::local(v)==Some(*binding));
+        if assigned { continue; }
+        for stmt in rest.iter_mut() {
+            analysis::values_mut(stmt,&mut |v| count += analysis::uses(v,*binding));
+            if count>1 { break; }
+        }
+        if count!=1 { continue; }
+        uses.lower(value);
+        for stmt in rest {
+            analysis::values_mut(stmt,&mut |v| inline::substitute(v,&[*binding],std::slice::from_ref(value)));
+        }
+        removed.push(*binding);
+    }
+    removed
 }
 
 fn accumulation(tail: &mut [Stmt], data: Local) -> Option<(Local,u8,usize)> {
@@ -150,20 +175,39 @@ fn analyze_block(body: &mut Block, plans: &mut HashMap<Local,Plan>) {
         let guard = rest.first().is_some_and(|s| external::failure_guard(s,status));
         let tail = &mut rest[usize::from(guard)..];
         if let [stmt] = tail && external::direct(stmt,status,data) { continue; }
-        let alias = analysis::alias(tail.first(), data);
-        let tail = &mut tail[usize::from(alias.is_some())..];
-        let mut uses = Uses {status,data,alias,escapes:false,
+        let mut uses = Uses {status,data,aliases:Default::default(),escapes:false,
             plan:Plan {guard,status:false,projection:None,accumulate:None}};
-        if let Some((id,kind)) = tail.first().and_then(first) && uses.matches(id) {
-            uses.plan.projection = Some(kind);
-        }
+        let mut eager_path = true;
         for stmt in tail.iter_mut() {
+            if let Some(binding) = analysis::alias(Some(stmt),data).or_else(|| match stmt {
+                Stmt::Decl {binding,value} if analysis::local(value).is_some_and(|id| uses.aliases.contains(&id)) => Some(*binding),
+                _ => None,
+            }) {
+                uses.aliases.insert(binding);
+                continue;
+            }
+            if eager_path && let Some((id,kind)) = first(stmt) && uses.matches(id)
+                && kind!=Projection::Length
+            {
+                uses.plan.projection = Some(kind);
+                eager_path = false;
+            }
+            eager_path = eager_path && matches!(stmt, Stmt::Decl {value,..}
+                if analysis::discardable(value,&Default::default()));
             analysis::values_mut(stmt,&mut |v| uses.inspect(v));
             if uses.escapes { break; }
         }
         if uses.escapes { continue; }
+        let lengths = if matches!(uses.plan.projection,Some(Projection::Word | Projection::Boolean)) {
+            forward_lengths(&uses,tail)
+        } else { Vec::new() };
+        if !uses.aliases.is_empty() || !lengths.is_empty() {
+            body.retain(|stmt| !matches!(stmt,Stmt::Decl {binding,..}
+                if uses.aliases.contains(binding) || lengths.contains(binding)));
+        }
+        let mut removed = usize::from(guard);
+        let tail = &mut body[i+removed..];
         for stmt in tail.iter_mut() { analysis::values_mut(stmt,&mut |v| uses.lower(v)); }
-        let mut removed = usize::from(guard)+usize::from(alias.is_some());
         if guard && !uses.plan.status && uses.plan.projection==Some(Projection::Word)
             && let Some((dst,op,n)) = accumulation(tail,data)
         {

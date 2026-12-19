@@ -45,6 +45,25 @@ impl Generator<'_> {
             a.pair(0, 0, op);
             return Ok(());
         };
+        let framed = value.ty == Ty::Bytes;
+        let digest = match &value.value {
+            Expr::Cast { value: inner, .. } if values::width(&value.ty) == Some(32) => inner.as_ref(),
+            Expr::Cast { value: word, .. } if framed && values::width(&word.ty) == Some(32) => {
+                if let Expr::Cast { value: inner, .. } = &word.value { inner.as_ref() } else { value }
+            }
+            _ => value,
+        };
+        if let Expr::Call { target: Target::Builtin(crate::ir::Builtin::Keccak), args, .. } = &digest.value {
+            let (ptr, len) = self.hash_range(scope, &args[0])?;
+            if framed { a.push(&32u32.to_le_bytes()); }
+            a.dup(ptr, 4);
+            a.dup(len, 4);
+            a.op(SHA3);
+            a.dup(HP, 4);
+            a.push(&(if framed { 36u32 } else { 32u32 }).to_be_bytes());
+            a.op(op);
+            return Ok(());
+        }
         if let Some(width) = values::width(&value.ty) {
             return self.scalar_exit(scope, value, width, op);
         }
@@ -85,6 +104,10 @@ impl Generator<'_> {
 impl Asm {
     fn sequence_range(&self, result: Reg, words: bool) -> (Reg, Reg) {
         let count = self.length(result);
+        self.framed_range(result, count, words)
+    }
+
+    pub(super) fn framed_range(&self, result: Reg, count: Reg, words: bool) -> (Reg, Reg) {
         let start = self.add(result, 28);
         for i in 0..4 { self.pair(count + 31 - i, 1, DUP); }
         self.dup(start, 4);

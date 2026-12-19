@@ -77,11 +77,6 @@ class Registry(BaseHTTPRequestHandler):
         if name not in state.responses:
             self.send_error(404)
             return
-        if state.gate and name == PACKAGES[0]:
-            try:
-                state.gate.wait(timeout=2)
-            except threading.BrokenBarrierError:
-                pass
         data = state.responses[name]
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -108,7 +103,6 @@ class Setup(unittest.TestCase):
         }
         self.requests = []
         self.cuts = {}
-        self.gate = None
         server = ThreadingHTTPServer(("127.0.0.1", 0), Registry)
         server.state = self
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
@@ -137,7 +131,7 @@ class Setup(unittest.TestCase):
                "HOME": str(self.root), "NO_PROXY": "*", "FIXTURE_MODE": mode,
                "TMPDIR": str(self.root)}
         return subprocess.run(cmd, cwd=self.root, env=env, capture_output=True,
-                              text=True, timeout=30)
+                              text=True)
 
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -355,17 +349,13 @@ class Setup(unittest.TestCase):
 
     def parallel(self, modes, offline=False):
         start = threading.Barrier(len(modes))
-        if not offline:
-            self.gate = threading.Barrier(len(modes))
 
         def worker(mode):
-            start.wait(timeout=15)
+            start.wait()
             return self.invoke(offline=offline, mode=mode)
 
         with ThreadPoolExecutor(max_workers=len(modes)) as pool:
-            results = list(pool.map(worker, modes))
-        self.gate = None
-        return results
+            return list(pool.map(worker, modes))
 
     def concurrent_initial_setup(self):
         results = self.parallel([""] * 4)

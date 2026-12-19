@@ -383,3 +383,252 @@ impl Generator<'_> {
         Ok(true)
     }
 }
+
+fn record_field(target: &Value) -> Option<(Local, &Value, bool, usize)> {
+    let Expr::Field { base, index: field } = &target.value else { return None };
+    let Expr::Index { base, index, check_bounds } = &base.value else { return None };
+    Some((local(base)?, index, *check_bounds, *field))
+}
+
+impl Generator<'_> {
+    pub(super) fn record_loop(&self, scope: &Scope, body: &Block) -> Result<bool> {
+        for stmt in body {
+            let Stmt::Assign { target, .. } = stmt else { continue };
+            let Some((id, _, _, _)) = record_field(target) else { continue };
+            if !scope.vars.contains_key(&id) || scope.record_views.contains_key(&id)
+                || scope.owned_records.contains_key(&id) || !abi::record_access(body, id, Some(&[]))
+            {
+                continue;
+            }
+            if body.iter().any(|stmt| matches!(stmt, Stmt::If { .. } | Stmt::While(_) | Stmt::Block(_))
+                && analysis::any_value(std::slice::from_ref(stmt), &|v, write| write && analysis::root(v) == Some(id)))
+            {
+                continue;
+            }
+            let mut inner = scope.clone();
+            let mark = self.a.checkpoint();
+            inner.owned_records.insert(id, (self.a.copy(HP), self.a.num(0)));
+            self.emit_loop(&inner, body)?;
+            self.a.release(mark, &[]);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn write_record_field(&self, scope: &Scope, address: Reg, target: &Value, value: &Value) -> Result<()> {
+        let a = &self.a;
+        if let Expr::Binary { op: op @ (Token::Plus | Token::Minus | Token::Star), left, right, .. } = &value.value
+            && let Some((dst, i, _, field)) = record_field(target)
+            && let Some((src, j, _, other)) = record_field(left)
+            && dst == src && field == other && local(i).is_some() && local(i) == local(j)
+            && expressions::stackable(right)
+        {
+            a.load_word(address);
+            self.stack(scope, right, 32, 32)?;
+            a.op(opcode::binary(op, &left.ty)?);
+            a.store_at(address);
+        } else {
+            let rhs = self.expr(scope, value)?;
+            a.write(address, rhs, 32);
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_address(&self, scope: &Scope, node: &Value, write: bool) -> Result<Option<Reg>> {
+        let Some((id, index, checked, field)) = record_field(node) else { return Ok(None) };
+        let wire = scope.record_views.get(&id);
+        let owner = scope.owned_records.get(&id);
+        if wire.is_none() && owner.is_none() { return Ok(None); }
+        let a = &self.a;
+        let ptr = scope.vars[&id];
+        if expressions::stackable(index) {
+            self.stack(scope, index, 32, 0)?;
+        } else {
+            a.dup(self.expr(scope, index)?, 32);
+        }
+        let mut offset = field as u32 * 32;
+        if let Some(&(limit, latest)) = owner.filter(|_| write) {
+            let i = a.take();
+            if checked {
+                a.dup(i, 32);
+                a.load_word(ptr);
+                a.op(LT);
+                a.require_top();
+            }
+            a.ensure_private(ptr, limit);
+            a.dup(i, 32);
+            a.word_address(ptr);
+            let slot = a.take();
+            let row = a.length(slot);
+            let ready = a.label();
+            a.dup(row, 32);
+            a.dup(limit, 32);
+            a.op(LT);
+            let copy = a.label();
+            a.branch_top(copy);
+            a.jump(ready);
+            a.mark(copy);
+            let Expr::Field { base, .. } = &node.value else { unreachable!() };
+            let size = 32 * (self.fields[&base.ty].len() as u32 + 1);
+            a.set(latest, HP);
+            a.dup(row, 4);
+            a.push(&size.to_be_bytes());
+            a.op(DUP);
+            a.bump(size);
+            a.set(row, latest);
+            a.write(slot, row, 32);
+            a.mark(ready);
+            a.dup(row, 32);
+        } else {
+            a.stack_element(ptr, checked, 0);
+            if let Some(&width) = wire {
+                a.dup(ptr, 32);
+                a.op(ADD);
+                if node.ty == Ty::Bytes { offset = width; }
+            }
+        }
+        a.push_word(32 + offset);
+        a.op(ADD);
+        Ok(Some(a.take()))
+    }
+
+    fn replacement_value(&self, scope: &Scope, value: &Value) -> Result<Reg> {
+        let Expr::Call { target: Target::Constructor, args, .. } = &value.value
+            else { return self.expr(scope, value) };
+        if args.len() > 16 || !args.iter().all(|v| scalar(v) || (v.ty == Ty::Bytes
+            && matches!(&v.value, Expr::Cast { value, .. } if scalar(value)))) {
+            return self.expr(scope, value);
+        }
+        let a = &self.a;
+        let row = a.copy(HP);
+        let mut size = (args.len() as u32 + 1)*32;
+        a.push_word(args.len() as u32);
+        for (i, arg) in args.iter().enumerate() {
+            if let Expr::Cast { value, .. } = &arg.value {
+                a.dup(row, 32);
+                a.push_word(size);
+                a.op(ADD);
+                size += 32 + values::width(&value.ty).context("missing scalar width")?;
+            } else {
+                self.stack(scope, arg, 32, (i as u32+1)*32)?;
+            }
+        }
+        let mut depth = (args.len() as u32 + 1)*32;
+        for arg in args {
+            if let Expr::Cast { value, .. } = &arg.value {
+                let width = values::width(&value.ty).context("missing scalar width")?;
+                a.push_word(width);
+                self.stack(scope, value, width, depth+32)?;
+                depth += 32+width;
+            }
+        }
+        a.bump(size);
+        Ok(row)
+    }
+
+    pub(super) fn replace_child(&self, scope: &Scope, prefix: &[Stmt], target: &Value, value: &Value,
+        private: Option<Local>) -> Result<bool> {
+        let base = match &target.value {
+            Expr::Index { base, .. } | Expr::Field { base, .. } => base,
+            _ => return Ok(false),
+        };
+        let Some(id) = local(base) else { return Ok(false) };
+        if scope.record_views.contains_key(&id) || scope.reserved.contains(&id)
+            || scope.owned_records.contains_key(&id) {
+            return Ok(false);
+        }
+        let fresh = private == Some(id) || prefix.iter().rev().find_map(|stmt| match stmt {
+            Stmt::Decl { binding, value } if *binding == id =>
+                Some(matches!(value.value, Expr::Array(_) | Expr::Call { target: Target::Constructor, .. })),
+            _ if analysis::escapes(std::slice::from_ref(stmt), &[id]) => Some(false),
+            _ => None,
+        }).unwrap_or(false);
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let ptr = scope.vars[&id];
+        let index = if let Expr::Index { index, check_bounds, .. } = &target.value {
+            let i = self.expr(scope, index)?;
+            if *check_bounds {
+                a.dup(i, 32);
+                a.load_word(ptr);
+                a.op(LT);
+                a.require_top();
+            }
+            Some(i)
+        } else {
+            None
+        };
+        let rhs = if private == Some(id) { self.replacement_value(scope, value)? }
+            else { self.expr(scope, value)? };
+        let address = if let Some(i) = index {
+            if !fresh { a.detach(ptr, false); }
+            a.dup(i, 32);
+            a.word_address(ptr);
+            a.take()
+        } else {
+            let Expr::Field { index, .. } = &target.value else { unreachable!() };
+            if !fresh {
+                let size = 32 * (self.fields[&base.ty].len() as u32 + 1);
+                let copy = a.copy(HP);
+                a.dup(ptr, 4);
+                a.push(&size.to_be_bytes());
+                a.op(DUP);
+                a.bump(size);
+                a.set(ptr, copy);
+            }
+            a.add(ptr, 32 * (*index as u32 + 1))
+        };
+        a.write(address, rhs, 32);
+        a.release(mark, &[]);
+        Ok(true)
+    }
+
+    pub(super) fn edit_inserted(&self, scope: &Scope, prefix: &[Stmt], stmt: &Stmt) -> Result<bool> {
+        let Stmt::Assign { target, value } = stmt else { return Ok(false) };
+        if values::width(&target.ty).is_none() && self.replace_child(scope, prefix, target, value, None)? {
+            return Ok(true);
+        }
+        let Some((id, index, _, field)) = record_field(target) else { return Ok(false) };
+        let Expr::Binary { op: Token::Minus, left, right, .. } = &index.value else { return Ok(false) };
+        if integer(right) != Some(1) || values::width(&target.ty).is_none()
+            || !matches!(&left.value, Expr::Call { target: Target::Builtin(Builtin::Len), args, .. }
+                if local(&args[0]) == Some(id)) { return Ok(false); }
+        let Some(previous) = prefix.iter().rev().find(|s| analysis::escapes(std::slice::from_ref(*s), &[id]))
+            else { return Ok(false) };
+        if !matches!(push(previous), Some((dst, item)) if dst == id && matches!(item.value, Expr::Call { target: Target::Constructor, .. })) {
+            return Ok(false);
+        }
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let ptr = scope.vars[&id];
+        a.load_word(ptr);
+        a.push_word(32);
+        a.op(MUL);
+        a.dup(ptr, 32);
+        a.op(ADD);
+        a.store(SCRATCH);
+        a.load_word(SCRATCH);
+        a.push_word(32 * (field as u32 + 1));
+        a.op(ADD);
+        let addr = a.take();
+        let rhs = self.expr(scope, value)?;
+        a.write(addr, rhs, 32);
+        a.release(mark, &[]);
+        Ok(true)
+    }
+}
+
+impl Asm {
+    fn ensure_private(&self, ptr: Reg, limit: Reg) {
+        let ready = self.label();
+        self.dup(ptr, 32);
+        self.dup(limit, 32);
+        self.op(LT);
+        let copy = self.label();
+        self.branch_top(copy);
+        self.jump(ready);
+        self.mark(copy);
+        self.detach(ptr, false);
+        self.mark(ready);
+    }
+}

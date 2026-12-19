@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 
@@ -21,9 +20,8 @@ CARGO = r"""
 import json
 import os
 from pathlib import Path
-import subprocess
+import signal
 import sys
-import time
 
 root = Path(os.environ["TEST_ROOT"])
 out = Path(os.environ["TEST_OUTPUT"])
@@ -42,18 +40,15 @@ with (root / "calls").open("a") as stream:
 print("campaign stdout marker", flush=True)
 print("campaign stderr marker", file=sys.stderr, flush=True)
 mode = os.getenv("TEST_MODE")
-if mode in ("failure", "timeout"):
+if mode in ("failure", "cancel"):
     case = {"campaign": "grammar-functions", "seed": int(record["seed"]),
             "case": {"source": "halt 7;", "imports": {}, "calls": [], "value": 0,
                      "revert": False, "payload": "00" * 31 + "07"}}
     path = root / "tests/regressions" / os.environ["TEST_REGRESSION"]
     path.write_text(json.dumps(case))
-if mode == "timeout":
-    child = subprocess.Popen([sys.executable, "-c",
-        "import pathlib,time;time.sleep(3);pathlib.Path('escaped').touch()"],
-        cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    (root / "child-started").touch()
-    time.sleep(15)
+if mode == "cancel":
+    os.kill(os.getppid(), signal.SIGINT)
+    signal.pause()
 code = int(os.environ["TEST_EXIT"])
 if code:
     print("error: campaign failed", file=sys.stderr)
@@ -179,7 +174,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("||", self.args)
         self.assertNotIn(";", self.args)
 
-    def release_job_bounds_runtime_and_parallelism(self):
+    def release_job_limits_parallelism_and_case_count(self):
         concurrency = self.job.get("concurrency", self.workflow.get("concurrency"))
         self.assertTrue(concurrency)
         group = concurrency if isinstance(concurrency, str) else concurrency["group"]
@@ -187,11 +182,8 @@ class Workflow(unittest.TestCase):
         self.assertNotRegex(group, r"github\.(run_id|run_number|run_attempt)")
         if isinstance(concurrency, dict):
             self.assertFalse(concurrency.get("cancel-in-progress", False))
-        minutes = self.job["timeout-minutes"]
-        self.assertIn(minutes, range(1, 121))
-        seconds = int(self.args[self.args.index("--timeout-seconds") + 1])
-        self.assertIn(seconds, range(1, 3601))
-        self.assertGreater(minutes * 60, seconds, "Leave time to publish timeout evidence")
+        self.assertNotIn("timeout-minutes", self.job)
+        self.assertNotIn("--timeout-seconds", self.args)
         if "--cases" in self.args:
             self.assertIn(int(self.args[self.args.index("--cases") + 1]), range(21, 4097))
 
@@ -257,7 +249,7 @@ class Campaign(unittest.TestCase):
         env.update(extra or {})
         return subprocess.run(
             [sys.executable, RUNNER, "--output", str(self.output), *map(str, args)],
-            env=env, cwd=self.root, text=True, capture_output=True, timeout=12,
+            env=env, cwd=self.root, text=True, capture_output=True,
         )
 
     def calls(self):
@@ -269,7 +261,6 @@ class Campaign(unittest.TestCase):
         self.assertEqual(data["status"], status)
         self.assertIn(int(data["seed"]), range(MAX_SEED + 1))
         self.assertIn(data["cases"], range(1, 4097))
-        self.assertIn(data["timeout_seconds"], range(1, 3601))
         return data
 
     def finished(self, result, status="passed"):
@@ -324,31 +315,28 @@ class Campaign(unittest.TestCase):
         before = self.calls()[0]["before"]
         self.assertIsNotNone(before, "A cancelled job must leave replay information")
         self.assertEqual(before["status"], "running")
-        for key in ("seed", "cases", "timeout_seconds"):
+        for key in ("seed", "cases"):
             self.assertEqual(before[key], data[key])
 
     def replay_uses_same_seed_and_case_count(self):
         first = self.finished(self.invoke("--cases", 128, code=101, mode="failure"), "failed")
         self.output = self.root / "replay"
-        second = self.finished(self.invoke("--seed", first["seed"], "--cases", first["cases"],
-                                           "--timeout-seconds", first["timeout_seconds"]))
-        for key in ("seed", "cases", "timeout_seconds"):
+        second = self.finished(self.invoke("--seed", first["seed"], "--cases", first["cases"]))
+        for key in ("seed", "cases"):
             self.assertEqual(first[key], second[key])
         self.assertEqual(len(self.calls()), 2)
 
-    def round_trip(self, seed, cases, seconds):
-        data = self.finished(self.invoke("--seed", seed, "--cases", cases,
-                                         "--timeout-seconds", seconds))
+    def round_trip(self, seed, cases):
+        data = self.finished(self.invoke("--seed", seed, "--cases", cases))
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(str(data["seed"]), str(seed))
         self.assertEqual(data["cases"], int(cases))
-        self.assertEqual(data["timeout_seconds"], int(seconds))
 
     def lower_bounds_are_valid(self):
-        self.round_trip(0, 1, 1)
+        self.round_trip(0, 1)
 
     def upper_bounds_are_valid(self):
-        self.round_trip(MAX_SEED, 4096, 3600)
+        self.round_trip(MAX_SEED, 4096)
 
     def reject(self, option, value):
         result = self.invoke(option, value)
@@ -361,7 +349,6 @@ class Campaign(unittest.TestCase):
         for field, values in [
             ("--seed", ["", "-1", "0x10", "1.2", MAX_SEED + 1]),
             ("--cases", [0, -1, 4097, "many"]),
-            ("--timeout-seconds", [0, -1, 3601, "nan"]),
         ]:
             for value in values:
                 with self.subTest(field=field, value=value):
@@ -403,14 +390,9 @@ class Campaign(unittest.TestCase):
         (self.corpus / REGRESSION).write_text('{"campaign":"grammar-functions","seed":1,"case":{}}')
         self.retained(self.finished(self.invoke("--seed", 2, code=101, mode="failure"), "failed"))
 
-    def timeout_stops_descendants_and_retains_partial_evidence(self):
-        started = time.monotonic()
-        result = self.invoke("--timeout-seconds", 1, mode="timeout")
-        self.assertLess(time.monotonic() - started, 8)
-        self.assertTrue((self.root / "child-started").exists())
-        self.retained(self.finished(result, "timed_out"))
-        time.sleep(3.2)
-        self.assertFalse((self.root / "escaped").exists(), "Worker survived campaign timeout")
+    def operator_cancellation_retains_partial_evidence(self):
+        result = self.invoke(mode="cancel")
+        self.retained(self.finished(result, "cancelled"))
 
     def missing_cargo_produces_actionable_failure(self):
         (self.bin / "cargo").unlink()

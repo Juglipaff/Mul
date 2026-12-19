@@ -12,6 +12,28 @@ import {
  * @dev Native counterparts with the same external byte results as Multicall4V1.
  */
 contract Runner {
+    // ============ Types ============
+
+    /**
+     * @dev Nested input with two dynamic tails.
+     * @param orders Runtime order array.
+     * @param note Batch memo.
+     */
+    struct Packet {
+        Book.Order[] orders;
+        bytes note;
+    }
+
+    /**
+     * @dev Record with a variable length field.
+     * @param id Runtime identifier.
+     * @param memo Selected memo.
+     */
+    struct Row {
+        uint256 id;
+        bytes memo;
+    }
+
     // ============ Storage ============
 
     ///@dev Input token.
@@ -201,6 +223,158 @@ contract Runner {
         return abi.encode(_book.submitBatch(orders));
     }
 
+    /**
+     * @dev Fetches a frame through the identity precompile and checks canonical encoding.
+     * @param input ABI frame.
+     * @param nested Selects packet layout.
+     * @param mode Forward, validate, project, re-encode or mutate.
+     * @return Framed result or selected word.
+     */
+    function decodeRecords(bytes calldata input, bool nested, uint256 mode) external payable returns (bytes memory) {
+        (bool ok, bytes memory raw) = address(4).call(input);
+        require(ok);
+        if (mode == 0) return _frame(raw);
+        Book.Order[] memory orders;
+        bytes memory note;
+        if (nested) {
+            Packet memory packet = abi.decode(raw, (Packet));
+            orders = packet.orders;
+            note = packet.note;
+        } else {
+            orders = abi.decode(raw, (Book.Order[]));
+        }
+        bytes memory canonical = nested ? abi.encode(Packet(orders, note)) : abi.encode(orders);
+        require(keccak256(raw) == keccak256(canonical));
+        if (mode == 1) return _frame(raw);
+        if (mode == 2) return abi.encode(orders[msg.value >> 8].amount);
+        if (mode == 3) return _frame(canonical);
+        if (mode == 5) return abi.encode((msg.value >> 8) + 2);
+        for (uint256 i; i < orders.length; ++i) ++orders[i].amount;
+        return _frame(nested ? abi.encode(Packet(orders, note)) : abi.encode(orders));
+    }
+
+    /**
+     * @dev Builds runtime orders or consumes the matched prebuilt request.
+     * @param pool Source bytes for memo slices.
+     * @param prepared Prebuilt control, empty for runtime construction.
+     * @param mode Selects return, revert, hash or submission.
+     * @param filtered Keeps only selected orders.
+     * @return Framed request, digest or Book reply.
+     */
+    function records(bytes calldata pool, bytes calldata prepared, uint256 mode, bool filtered)
+        external payable returns (bytes memory)
+    {
+        bytes memory data;
+        if (prepared.length == 0 || msg.value >> 48 != 0) {
+            Book.Order[] memory orders = _orders(pool, filtered);
+            if (msg.value >> 48 == 1) return _frame(prepared);
+            data = abi.encodeCall(Book.submitBatch, (orders));
+        } else {
+            data = prepared;
+        }
+        if (mode == 0) return _frame(data);
+        if (mode == 1) _fail(data);
+        if (mode == 2) return abi.encode(keccak256(data));
+        (bool ok, bytes memory result) = address(_book).call(data);
+        if (!ok) _fail(result);
+        return result;
+    }
+
+    /**
+     * @dev Selects ragged rows by runtime rotation.
+     * @param bank Memo table.
+     * @param prepared Optional prebuilt encoding.
+     * @param hash Returns a digest instead of the frame.
+     * @return Encoded rows or digest.
+     */
+    function rotated(bytes[] calldata bank, bytes calldata prepared, bool hash) external payable returns (bytes memory) {
+        bytes memory data;
+        if (prepared.length == 0) {
+            Row[] memory rows = new Row[](uint8(msg.value));
+            for (uint256 i; i < rows.length; ++i) {
+                uint256 id = (msg.value >> 8) + i;
+                rows[i] = Row(id, bank[id % bank.length]);
+            }
+            data = abi.encode(rows);
+        } else {
+            data = prepared;
+        }
+        return hash ? abi.encode(keccak256(data)) : _frame(data);
+    }
+
+    /// @dev Builds selected records, their midpoint snapshot and the memo stream.
+    function growth(bytes calldata pool, bool echo) external payable returns (bytes memory) {
+        uint256 n = uint8(msg.value);
+        uint256 period = uint8(msg.value >> 40);
+        uint256 width = uint8(msg.value >> 8);
+        uint256 start = uint8(msg.value >> 16);
+        Book.Order[] memory rows = new Book.Order[](n / period);
+        bytes memory stream;
+        for (uint256 i = period; i <= n; i += period) {
+            uint256 len = width - uint8(msg.value >> 24) * i % (width + 1);
+            bytes memory memo = pool[start:start + len];
+            if (echo) {
+                (bool ok, bytes memory reply) = address(4).call(memo);
+                require(ok);
+                memo = reply;
+            }
+            rows[i / period - 1] = Book.Order(address(this), uint8(msg.value >> 32) + i + memo.length, memo);
+            stream = bytes.concat(stream, memo);
+        }
+        uint256 saved = n / 2 / period;
+        if (msg.value >> 48 != 0) return abi.encode(rows.length + saved + stream.length);
+        return _frame(bytes.concat(_rows(rows, rows.length), _rows(rows, saved), _frame(stream)));
+    }
+
+    /// @dev Keeps previous and current generations live across scratch allocations.
+    function scratch(bytes calldata pool, bool hashOnly) external payable returns (bytes memory) {
+        Book.Order[] memory live = new Book.Order[](2);
+        live[0] = Book.Order(address(this), 0, "");
+        live[1] = live[0];
+        bytes memory saved = _rows(live, 2);
+        Book.Order memory other = live[0];
+        bytes memory digest;
+        uint256 width = msg.value >> 16;
+        for (uint256 i = 1; i <= uint8(msg.value); ++i) {
+            digest = abi.encode(keccak256(abi.encodePacked(digest, i, pool[:width])));
+            if (hashOnly) continue;
+            bytes memory memo = pool[:i * 17 % (width + 1)];
+            live[i % 2] = Book.Order(address(this), i, memo);
+            if (i == uint8(msg.value >> 8)) saved = _rows(live, 2);
+            if (i % 3 != 0) other = Book.Order(address(this), i, bytes.concat(memo, hex"ff"));
+        }
+        return _frame(bytes.concat(_rows(live, 2), saved, _row(other), _frame(digest)));
+    }
+
+    /// @dev Validates a reply before reading, editing or removing records.
+    function editRecords(bytes calldata input, uint256 mode) external payable returns (bytes memory) {
+        (bool ok, bytes memory raw) = address(4).call(input);
+        require(ok);
+        Book.Order[] memory rows = abi.decode(raw, (Book.Order[]));
+        require(keccak256(raw) == keccak256(abi.encode(rows)));
+        uint256 n = rows.length;
+        if (mode == 0) return abi.encode(msg.value);
+        if (mode == 1) return abi.encode(n);
+        uint256 sum;
+        if (mode == 2) {
+            for (uint256 i; i < n; ++i) sum += rows[i].amount + rows[i].memo.length;
+            return abi.encode(sum);
+        }
+        if (mode == 3) return _frame(raw);
+        if (mode == 4) {
+            ++rows[msg.value].amount;
+            return _frame(abi.encode(rows));
+        }
+        bytes memory saved = _body(rows, n);
+        if (mode == 5) {
+            for (uint256 i; i < msg.value; ++i) rows[i % n].amount += i;
+            return bytes.concat(_little(2 * n), saved, _body(rows, n));
+        }
+        for (uint256 i; i < msg.value; ++i) sum += rows[--n].amount;
+        Book.Order memory last = Book.Order(address(this), sum, abi.encode(msg.value));
+        return _frame(bytes.concat(_little(rows.length), saved, _little(n + 1), _body(rows, n), _row(last)));
+    }
+
     // ============ External Pure Functions ============
 
     /**
@@ -230,7 +404,56 @@ contract Runner {
         return _frame(data[start:start+data.length/2]);
     }
 
+    // ============ Private View Functions ============
+
+    /**
+     * @dev Unpacks the benchmark input and constructs selected records.
+     * @param pool Memo source.
+     * @param filtered Enables conditional insertion.
+     * @return orders Runtime records.
+     */
+    function _orders(bytes calldata pool, bool filtered) private view returns (Book.Order[] memory orders) {
+        uint256 count = uint8(msg.value);
+        uint256 width = uint8(msg.value >> 8);
+        uint256 start = uint8(msg.value >> 16);
+        uint256 trim = uint8(msg.value >> 24);
+        uint256 seed = uint8(msg.value >> 32);
+        orders = new Book.Order[](filtered ? count - (count + 2) / 3 : count);
+        uint256 j;
+        for (uint256 i = 1; i <= count; ++i) {
+            if (filtered && i % 3 == 1) continue;
+            uint256 amount = i == msg.value >> 40 ? 0 : seed + i;
+            uint256 size = width - trim * i % (width + 1);
+            orders[j++] = Book.Order(address(this), amount, pool[start:start + size]);
+        }
+    }
+
     // ============ Private Pure Functions ============
+
+    function _little(uint256 n) private pure returns (bytes memory) {
+        return abi.encodePacked(uint8(n), uint8(n >> 8), uint8(n >> 16), uint8(n >> 24));
+    }
+
+    function _row(Book.Order memory row) private pure returns (bytes memory) {
+        return _frame(abi.encodePacked(row.maker, row.amount, _frame(row.memo)));
+    }
+
+    function _body(Book.Order[] memory rows, uint256 n) private pure returns (bytes memory data) {
+        for (uint256 i; i < n; ++i) data = bytes.concat(data, _row(rows[i]));
+    }
+
+    function _rows(Book.Order[] memory rows, uint256 n) private pure returns (bytes memory) {
+        return bytes.concat(_little(n), _body(rows, n));
+    }
+
+    /**
+     * @dev Reverts with a Mul byte sequence.
+     * @param data Raw payload.
+     */
+    function _fail(bytes memory data) private pure {
+        bytes memory framed = _frame(data);
+        assembly { revert(add(framed, 32), mload(framed)) }
+    }
 
     /**
      * @dev Recursively sums integers.

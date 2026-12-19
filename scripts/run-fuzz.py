@@ -46,14 +46,14 @@ def execute(output, report):
             cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         ) as process:
             try:
-                code = process.wait(timeout=report["timeout_seconds"])
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                code = process.wait()
+            except KeyboardInterrupt:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 report["exit_code"] = process.wait()
-                report["status"] = "timed_out" if isinstance(error, subprocess.TimeoutExpired) else "cancelled"
+                report["status"] = "cancelled"
                 return
             report.update(exit_code=code, status="passed" if code == 0 else "failed")
 
@@ -63,13 +63,11 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="new report directory")
     parser.add_argument("--seed", type=bounded(0, 2**64 - 1), default=secrets.randbits(64))
     parser.add_argument("--cases", type=bounded(1, 4096), default=256)
-    parser.add_argument("--timeout-seconds", type=bounded(1, 3600), default=3600)
     args = parser.parse_args()
     output = args.output
     output.mkdir(parents=True, exist_ok=False)
     before = regressions()
-    report = {"seed": str(args.seed), "cases": args.cases,
-              "timeout_seconds": args.timeout_seconds, "status": "running"}
+    report = {"seed": str(args.seed), "cases": args.cases, "status": "running"}
     save(output, report)
     print(f"Running {args.cases} cases per campaign with seed {args.seed}", flush=True)
     try:

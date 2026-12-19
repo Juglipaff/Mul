@@ -316,3 +316,197 @@ impl Generator<'_> {
         Ok(true)
     }
 }
+
+fn resize(stmt: &Stmt, op: Builtin) -> Option<&[Value]> {
+    let Stmt::Expr(Value { value: Expr::Call { target: Target::Builtin(name), args, .. }, .. }) = stmt
+        else { return None };
+    (*name == op).then_some(args)
+}
+
+fn reads_elements(v: &Value, id: Local) -> bool {
+    let mut accesses = 0;
+    let mut allocates = false;
+    analysis::visit(v, &mut |e| match e {
+        Expr::Index { base, .. } if local(base) == Some(id) => accesses += 1,
+        Expr::Call { target: Target::Builtin(Builtin::Len), args, .. }
+            if local(&args[0]) == Some(id) => accesses += 1,
+        Expr::Call { target: Target::Builtin(Builtin::Len), .. } => (),
+        Expr::Call { .. } | Expr::Array(_) | Expr::Cast { .. } => allocates = true,
+        _ => (),
+    });
+    !allocates && accesses == analysis::uses(v, id)
+}
+
+impl Asm {
+    fn append_chunk(&self, dst: Reg, capacity: Reg, chunk: Reg) {
+        let len = self.length(dst);
+        let size = self.length(chunk);
+        let total = self.bin(len, ADD, size);
+        let ready = self.label();
+        self.dup(capacity, 32);
+        self.dup(total, 32);
+        self.op(GT);
+        self.branch_top(ready);
+        self.temporaries(|| {
+            let extra = self.add(total, 64);
+            self.set(capacity, self.bin(total, ADD, extra));
+            let copy = self.copy(HP);
+            self.append_mem(dst, self.add(len, 32));
+            self.reserve(self.bin(capacity, SUB, len));
+            self.set(dst, copy);
+        });
+        self.mark(ready);
+        let data = self.add(chunk, 32);
+        let end = self.add(self.bin(dst, ADD, len), 32);
+        self.dup(data, 4);
+        self.dup(size, 4);
+        self.op(DUP);
+        self.dup(end, 4);
+        self.dup(size, 4);
+        self.op(SWAP);
+        self.dup(HP, 4);
+        self.dup(size, 4);
+        self.op(POP);
+        self.write(dst, total, 32);
+    }
+}
+
+impl Generator<'_> {
+    fn shrink_loop(&self, scope: &Scope, condition: &Value, steps: &[Stmt]) -> Result<bool> {
+        let Some(args) = steps.iter().find_map(|s| resize(s, Builtin::Pop)) else { return Ok(false) };
+        let Some(id) = local(&args[0]) else { return Ok(false) };
+        if !scope.vars.contains_key(&id) || !stackable(condition)
+            || !steps.iter().all(|s| match s {
+                Stmt::Assign { target, value } => local(target).is_some() && values::width(&target.ty).is_some()
+                    && reads_elements(value, id),
+                _ => resize(s, Builtin::Pop).is_some_and(|args| local(&args[0]) == Some(id)),
+            }) { return Ok(false); }
+        let a = &self.a;
+        let ptr = scope.vars[&id];
+        let head = a.label();
+        let end = a.label();
+        a.detach(ptr, false);
+        a.mark(head);
+        self.stack(scope, condition, 1, 0)?;
+        a.branch_top(end);
+        for stmt in steps {
+            if resize(stmt, Builtin::Pop).is_some() {
+                a.push_word(0);
+                a.load_word(ptr);
+                a.op(LT);
+                a.require_top();
+                a.adjust_length(ptr, SUB, 1);
+            } else {
+                self.statement(&mut scope.clone(), stmt)?;
+            }
+        }
+        a.jump(head);
+        a.mark(end);
+        Ok(true)
+    }
+
+    pub(super) fn capacity_loop(&self, scope: &Scope, body: &Block) -> Result<bool> {
+        let [Stmt::If { condition, then_body, else_branch: None }, steps @ ..] = body.as_slice()
+            else { return Ok(false) };
+        if !matches!(then_body.as_slice(), [Stmt::Break]) || !stackable(condition) { return Ok(false); }
+        if self.shrink_loop(scope, condition, steps)? { return Ok(true); }
+        let (snapshot, steps) = match steps {
+            [s @ Stmt::If { then_body, else_branch: None, .. }, rest @ ..]
+                if matches!(then_body.as_slice(), [Stmt::Assign { .. }]) => (Some(s), rest),
+            _ => (None, steps),
+        };
+        let [advance @ Stmt::Assign { target, value }, rest @ ..] = steps else { return Ok(false) };
+        if local(target).is_none() || !mutation::scalar(value) { return Ok(false); }
+        let (filter, selected, invert) = match rest {
+            [Stmt::If { condition, then_body, else_branch: None }] => (condition, then_body.as_slice(), false),
+            [Stmt::If { condition, then_body, else_branch: None }, items @ ..]
+                if matches!(then_body.as_slice(), [Stmt::Continue]) => (condition, items, true),
+            _ => return Ok(false),
+        };
+        if !stackable(filter) { return Ok(false); }
+        let Some(pos) = selected.iter().position(|s| resize(s, Builtin::Push).is_some()) else { return Ok(false) };
+        let (setup, actions) = selected.split_at(pos);
+        let Some((insert, rest)) = actions.split_first() else { return Ok(false) };
+        let count = rest.iter().take_while(|stmt| matches!(stmt, Stmt::Decl { .. })).count();
+        let (between, rest) = rest.split_at(count);
+        let [append @ Stmt::Assign { target: stream, value: concat }, edits @ ..] = rest
+            else { return Ok(false) };
+        let Some([array, item]) = resize(insert, Builtin::Push) else { return Ok(false) };
+        let (Some(id), Some(bytes)) = (local(array), local(stream)) else { return Ok(false) };
+        let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &concat.value else { return Ok(false) };
+        if stream.ty != Ty::Bytes || local(&args[0]) != Some(bytes) || local(&args[1]).is_none()
+            || !scope.vars.contains_key(&id) || !scope.vars.contains_key(&bytes)
+            || analysis::escapes(setup, &[id, bytes]) || analysis::escapes(between, &[id, bytes])
+            || analysis::references(item, id)
+            || analysis::references(item, bytes) || local(&args[1]) == Some(bytes)
+            || !setup.iter().all(|s| matches!(s, Stmt::Decl { .. } | Stmt::TupleDecl { .. } | Stmt::Assign { .. })
+                || matches!(s, Stmt::If { then_body, else_branch: None, .. } if matches!(then_body.as_slice(), [Stmt::Revert(_)])))
+            || !matches!(edits, [] | [Stmt::Assign { .. }]) || analysis::escapes(edits, &[bytes])
+            || !abi::record_access(edits, id, Some(&[]))
+        { return Ok(false); }
+        if let Some(Stmt::If { condition, then_body, .. }) = snapshot {
+            let Stmt::Assign { target, value } = &then_body[0] else { return Ok(false) };
+            if !mutation::scalar(condition) || local(target).is_none() || local(target) == Some(id)
+                || local(value) != Some(id) { return Ok(false); }
+        }
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let ptr = scope.vars[&id];
+        let dst = scope.vars[&bytes];
+        let capacity = a.length(ptr);
+        let available = a.length(dst);
+        let head = a.label();
+        let end = a.label();
+        let mut inner = scope.clone();
+        a.mark(head);
+        self.stack(scope, condition, 1, 0)?;
+        a.branch_top(end);
+        if let Some(Stmt::If { condition, then_body, .. }) = snapshot {
+            let save = a.label();
+            let next = a.label();
+            self.stack(scope, condition, 1, 0)?;
+            a.branch_top(save);
+            a.jump(next);
+            a.mark(save);
+            self.statement(&mut inner, &then_body[0])?;
+            a.load_word(ptr);
+            a.store(capacity);
+            a.mark(next);
+        }
+        self.statement(&mut inner, advance)?;
+        self.stack(scope, filter, 1, 0)?;
+        if invert {
+            a.branch_top(head);
+        } else {
+            let enter = a.label();
+            a.branch_top(enter);
+            a.jump(head);
+            a.mark(enter);
+        }
+        for stmt in setup {
+            if !self.projected_statement(&mut inner, stmt)? { self.statement(&mut inner, stmt)?; }
+        }
+        let row = self.expr(&inner, item)?;
+        a.ensure_space(ptr, capacity);
+        a.load_word(ptr);
+        a.word_address(ptr);
+        let slot = a.take();
+        a.write(slot, row, 32);
+        a.adjust_length(ptr, ADD, 1);
+        for stmt in between {
+            self.statement(&mut inner, stmt)?;
+        }
+        a.append_chunk(dst, available, inner.vars[&local(&args[1]).unwrap()]);
+        if let [edit] = edits {
+            if !self.edit_inserted(&inner, &[insert.clone(), append.clone()], edit)? {
+                self.statement(&mut inner, edit)?;
+                a.load_word(ptr);
+                a.store(capacity);
+            }
+        }
+        a.jump(head);
+        a.mark(end);
+        a.release(mark, &[]);
+        Ok(true)
+    }
+}

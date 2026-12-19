@@ -5,6 +5,7 @@ use crate::ir::{Function, FunctionId};
 pub(super) struct Plans {
     pub(super) inline: HashMap<FunctionId,Function>,
     pub(super) loops: HashMap<FunctionId,ScalarLoop>,
+    leaves: std::collections::HashSet<FunctionId>,
 }
 
 pub(super) struct ScalarLoop {
@@ -50,12 +51,14 @@ impl ScalarLoop {
 
 fn inline_cost(body: &Block, known: &HashMap<FunctionId,usize>) -> Option<usize> {
     let mut cost = 0;
+    let mut limit = 80;
     for stmt in body {
         let value = match stmt {
             Stmt::Decl { value,.. } => value,
             Stmt::Assign { target,value } if matches!(target.value,Expr::Local(_)) => value,
             Stmt::Return(v) if v.len()==1 && expressions::stackable(&v[0]) => &v[0],
             Stmt::If { condition,then_body,else_branch:None } if expressions::stackable(condition) => {
+                limit = 48;
                 cost += inline_cost(then_body,known)?;
                 condition
             }
@@ -64,32 +67,48 @@ fn inline_cost(body: &Block, known: &HashMap<FunctionId,usize>) -> Option<usize>
         if !expressions::stackable(value) {
             let Expr::Call { target:Target::Function(id),args,.. } = &value.value else { return None };
             if !args.iter().all(expressions::stackable) { return None; }
+            limit = 48;
             cost += *known.get(id)?;
         }
         cost += 1;
         analysis::visit(value,&mut |_| cost+=1);
-        if cost>48 { return None; }
+        if cost>limit { return None; }
     }
     Some(cost)
+}
+
+pub(super) fn call_sites(program: &mut Program) -> HashMap<FunctionId,usize> {
+    let mut sites = HashMap::new();
+    for body in std::iter::once(&mut program.body).chain(program.functions.iter_mut().map(|f| &mut f.body)) {
+        for stmt in body {
+            analysis::values_mut(stmt,&mut |value| analysis::visit(value,&mut |expr| {
+                if let Expr::Call { target:Target::Function(id),.. } = expr {
+                    *sites.entry(*id).or_insert(0usize)+=1;
+                }
+            }));
+        }
+    }
+    sites
+}
+
+fn stack_leaf(f: &Function) -> bool {
+    let Some((Stmt::Return(values),body)) = f.body.split_last() else { return false };
+    matches!(values.as_slice(),[result] if expressions::stackable(result))
+        && body.iter().all(|stmt| matches!(stmt, Stmt::Assign {target,value}
+            if matches!(target.value,Expr::Local(id) if f.params.contains(&id))
+                && expressions::stackable(value)))
 }
 
 impl Plans {
     pub(super) fn new(program: &mut Program) -> Self {
         let mut plans = Self::default();
-        let mut sites = HashMap::new();
-        for body in std::iter::once(&mut program.body).chain(program.functions.iter_mut().map(|f| &mut f.body)) {
-            for stmt in body {
-                analysis::values_mut(stmt,&mut |value| analysis::visit(value,&mut |expr| {
-                    if let Expr::Call { target:Target::Function(id),.. } = expr {
-                        *sites.entry(*id).or_insert(0usize)+=1;
-                    }
-                }));
-            }
-        }
+        let sites = call_sites(program);
         let mut costs = HashMap::new();
         for f in &program.functions {
             if let Some(plan) = ScalarLoop::analyze(f) {
                 plans.loops.insert(f.id,plan);
+            } else if stack_leaf(f) {
+                plans.leaves.insert(f.id);
             }
         }
         loop {
@@ -180,12 +199,38 @@ impl Generator<'_> {
         Ok(())
     }
 
-    pub(super) fn scalar_loop(&self, f: &Function, plan: &ScalarLoop) -> Result<()> {
-        let a = &self.a;
+    fn argument_scope(f: &Function) -> Scope {
         let mut scope = Scope::default();
         for (i,param) in f.params.iter().enumerate() {
             scope.vars.insert(*param,ARGS+i as u32*32);
         }
+        scope
+    }
+
+    fn return_scalar(&self) {
+        self.a.store(ARGS);
+        self.a.push(&[1]);
+        self.a.dup(LINK,4);
+        self.a.op(JUMPI);
+    }
+
+    fn emit_leaf(&self, f: &Function) -> Result<()> {
+        let scope = Self::argument_scope(f);
+        let Some((Stmt::Return(values),body)) = f.body.split_last() else { unreachable!() };
+        for stmt in body {
+            let Stmt::Assign {target,value} = stmt else { unreachable!() };
+            let Expr::Local(id) = target.value else { unreachable!() };
+            self.stack(&scope,value,32,0)?;
+            self.a.store(scope.vars[&id]);
+        }
+        self.stack(&scope,&values[0],32,0)?;
+        self.return_scalar();
+        Ok(())
+    }
+
+    pub(super) fn scalar_loop(&self, f: &Function, plan: &ScalarLoop) -> Result<()> {
+        let a = &self.a;
+        let scope = Self::argument_scope(f);
         let head = a.label();
         let done = a.label();
         let depth = if plan.reduction.is_some() {
@@ -205,10 +250,7 @@ impl Generator<'_> {
         a.jump(head);
         a.mark(done);
         if plan.reduction.is_none() { self.stack(&scope,&plan.seed,32,0)?; }
-        a.store(ARGS);
-        a.push(&[1]);
-        a.dup(LINK,4);
-        a.op(JUMPI);
+        self.return_scalar();
         Ok(())
     }
 
@@ -238,7 +280,7 @@ impl Generator<'_> {
             return Ok(vec![output]);
         }
         let resume = a.label();
-        let fast = self.plans.loops.contains_key(&id);
+        let fast = self.plans.loops.contains_key(&id) || self.plans.leaves.contains(&id);
         let base = args.iter().any(|v| !expressions::stackable(v) && !matches!(v.value,Expr::Local(_)))
             .then(|| a.copy(HP));
         let top = a.top();
@@ -271,6 +313,9 @@ impl Generator<'_> {
         let mark = a.checkpoint();
         a.mark(self.functions[&function.id]);
         if self.plans.inline.contains_key(&function.id) { return Ok(()); }
+        if self.plans.leaves.contains(&function.id) {
+            return self.emit_leaf(function);
+        }
         if let Some(plan) = self.plans.loops.get(&function.id) {
             return self.scalar_loop(function, plan);
         }
@@ -284,7 +329,9 @@ impl Generator<'_> {
             scope.vars.insert(*param, a.copy(ARGS + i as u32 * 32));
         }
         self.block(&scope, &function.body)?;
-        self.ret(&scope, &[])?;
+        if !matches!(function.body.last(), Some(Stmt::Return(_))) {
+            self.ret(&scope, &[])?;
+        }
         a.release(mark, &[]);
         Ok(())
     }

@@ -513,40 +513,28 @@ mod performance {
         slope("construction",construction(),"peak_frame_bytes",224,128);
     }
 
-    fn encoding_case(n: usize, memo: &[u8]) -> (String,Vec<u8>,Vec<u8>) {
-        let rows=(1..=n).map(|i|Order(runtime::VM,i as u128,memo.to_vec())).collect::<Vec<_>>();
-        let init=pushes(&rows);
-        let encoded=program(&format!("{init}halt b.submitBatch(Order[]).encode(orders);"));
-        (init,encoded,calldata(&rows))
+    fn record_builder(memo: &[u8], field: &str) -> String {
+        format!("
+            uint count = callvalue() & 255;
+            uint seed = (callvalue() >> 8) & 65535;
+            bytes memo = {};
+            Order[] orders = Order[]();
+            uint i = 0;
+            while {{
+                if (i == count) {{ break; }}
+                i = i + 1;
+                uint trim = (seed * i) % (len(memo) + 1);
+                push(orders, Order({}, seed + i, {field}));
+            }}
+        ", payload(memo), literal(&runtime::VM))
     }
 
-    #[test]
-    fn incremental_encoding_and_return_cost() {
-        for n in [1,2,4,8,16] {
-            let (init,encoded,raw)=encoding_case(n,&[]);
-            let control=program(&format!("{init}halt orders[callvalue()-1].amount;"));
-            let base=measure(&control,"prepared records",n,word(n as u128),false,vec![]);
-            let full=measure(&encoded,"encode prepared records",n,frame(&raw),false,vec![]);
-            let gas=metric(&full,"execution_gas").saturating_sub(metric(&base,"execution_gas"));
-            let limit=65_000+15_000*n as u64;
-            assert!(gas<=limit,"{n} prepared records: encoding and return added {gas} gas, limit {limit}");
-        }
+    fn variable_records(memo: &[u8]) -> String {
+        record_builder(memo, "slice(memo, 0, len(memo) - trim)")
     }
 
-    #[test]
-    fn incremental_encoding_workspace() {
-        const SCRATCH_LIMIT: u64=1024;
-        for width in [0,1,32,33,129] {
-            let (_,encoded,raw)=encoding_case(8,&pattern(width));
-            let control=program(&format!("halt {};",literal(&raw)));
-            let expected=frame(&raw);
-            let base=measure(&control,"pre-encoded batch",8,expected.clone(),false,vec![]);
-            let full=measure(&encoded,"encode prepared records",8,expected,false,vec![]);
-            let baseline=metric(&base,"peak_frame_bytes");
-            let peak=metric(&full,"peak_frame_bytes");
-            assert!(peak<=baseline+SCRATCH_LIMIT,
-                "memo width {width}: peak {peak} B, literal baseline {baseline} B, extra allowance {SCRATCH_LIMIT} B");
-        }
+    fn submit_program(init: &str) -> Vec<u8> {
+        program(&format!("{init}halt b.submitBatch(Order[]).encode(orders);"))
     }
 
     #[test]
@@ -742,6 +730,602 @@ mod performance {
         }
     }
 
+
+    mod runtime_encoding {
+        use super::*;
+        use ethabi::ParamType;
+
+        const PATH_SHIFT: usize = 24;
+        const RETURN_ONLY: usize = 0;
+        const BUILD_ONLY: usize = 1;
+        const ENCODE: usize = 2;
+        const NATIVE: usize = 3;
+
+        fn input(count: u8, seed: u16) -> usize {
+            (usize::from(seed) << 8) | usize::from(count)
+        }
+
+        fn rows(count: u8, seed: u16, memo: &[u8]) -> Vec<Order> {
+            (1..=count).map(|index| {
+                let trim = usize::from(seed) * usize::from(index) % (memo.len() + 1);
+                let amount = u128::from(seed) + u128::from(index);
+                Order(runtime::VM, amount, memo[..memo.len() - trim].to_vec())
+            }).collect()
+        }
+
+        fn expected(orders: &[Order]) -> Vec<u8> {
+            let tuple = ParamType::Tuple(vec![
+                ParamType::Address, ParamType::Uint(256), ParamType::Bytes,
+            ]);
+            let signature = ethabi::short_signature("submitBatch", &[ParamType::Array(Box::new(tuple))]);
+            let mut bytes = signature.to_vec();
+            bytes.extend(wire(orders));
+            let tails: usize = orders.iter().map(|row| row.2.len().div_ceil(32) * 32).sum();
+            assert_eq!(bytes.len(), 4 + 64 + 160 * orders.len() + tails);
+            frame(&bytes)
+        }
+
+        fn native(orders: &[Order]) -> Vec<u8> {
+            let mut result = (orders.len() as u32).to_le_bytes().to_vec();
+            for Order(maker, amount, memo) in orders {
+                let mut record = maker.to_vec();
+                record.extend(word(*amount));
+                record.extend(frame(memo));
+                result.extend(frame(&record));
+            }
+            result
+        }
+
+        fn run(code: &[u8], label: &str, value: usize, output: Vec<u8>) -> Value {
+            let cost = measure(code, label, value, output, false, vec![]);
+            let tx = abi("multicall(bytes)", &[Token::Bytes(code.to_vec())]);
+            let zeros = tx.iter().filter(|&&b| b == 0).count();
+            let intrinsic = 4 * zeros + 16 * (tx.len() - zeros);
+            assert_eq!(cost["program"]["bytes"], code.len());
+            assert_eq!(cost["program"]["keccak"], hex::encode(Keccak256::digest(code)));
+            assert_eq!(cost["calldata_bytes"], tx.len());
+            assert_eq!(cost["zero_bytes"], zeros);
+            assert_eq!(cost["calldata_gas"], intrinsic);
+            assert_eq!(metric(&cost, "tx_gas") + metric(&cost, "refund"),
+                       21_000 + intrinsic as u64 + metric(&cost, "execution_gas"));
+            for key in ["direct_calls", "all_calls", "storage_changes", "logs", "refund"] {
+                assert_eq!(metric(&cost, key), 0, "{label} value={value}: {key}");
+            }
+            assert!(metric(&cost, "steps") > 0);
+            let peak = metric(&cost, "peak_frame_bytes");
+            assert!(peak > 0 && peak % 32 == 0);
+            cost
+        }
+
+        fn check_replay(code: &[u8], count: u8, seed: u16, memo: &[u8]) -> Value {
+            run(code, "runtime batch", input(count, seed), expected(&rows(count, seed, memo)))
+        }
+
+        fn matched_program(init: &str, raw: &[u8]) -> Vec<u8> {
+            program(&format!("
+                uint path = callvalue() >> {PATH_SHIFT};
+                if (path != 0) {{
+                    {init}
+                    if (path == 2) {{ halt b.submitBatch(Order[]).encode(orders); }}
+                    if (path == 3) {{ halt orders; }}
+                }}
+                halt {};", literal(raw)))
+        }
+
+        #[derive(Debug)]
+        struct Incremental {
+            returned: Value,
+            built: Value,
+            encoded: Value,
+        }
+
+        fn delta(full: &Value, base: &Value, key: &str) -> i128 {
+            i128::from(metric(full, key)) - i128::from(metric(base, key))
+        }
+
+        fn incremental(count: u8, seed: u16, memo: &[u8]) -> Incremental {
+            let init = variable_records(memo);
+            let orders = rows(count, seed, memo);
+            let output = expected(&orders);
+            let code = matched_program(&init, &output[4..]);
+            let value = |path: usize| (path << PATH_SHIFT) | input(count, seed);
+            run(&code, "native records", value(NATIVE), native(&orders));
+            let returned = run(&code, "return only", value(RETURN_ONLY), output.clone());
+            let built = run(&code, "construct and return", value(BUILD_ONLY), output.clone());
+            let encoded = run(&code, "construct and encode", value(ENCODE), output);
+            for key in ["program", "calldata_bytes", "calldata_gas", "zero_bytes"] {
+                assert_eq!(returned[key], built[key], "{key}");
+                assert_eq!(built[key], encoded[key], "{key}");
+            }
+            for key in ["execution_gas", "steps", "peak_frame_bytes"] {
+                let construction = delta(&built, &returned, key);
+                let encoding = delta(&encoded, &built, key);
+                eprintln!("incremental orders={count} seed={seed} width={} {key}: return={} build={} full={} construction_delta={construction:+} encoding_delta={encoding:+}",
+                    memo.len(), returned[key], built[key], encoded[key]);
+            }
+            Incremental { returned, built, encoded }
+        }
+
+        #[test]
+        fn original_batch_inputs_preserve_exact_records_and_submit_payload() {
+            for count in [1, 2, 4, 8, 16] {
+                let memo = pattern(33);
+                let init = variable_records(&memo);
+                let code = submit_program(&init);
+                let orders = rows(count, 0, &memo);
+                assert_eq!(frame(&calldata(&orders)), expected(&orders));
+                let constructed = program(&format!("{init}halt orders;"));
+                run(&constructed, "original records", input(count, 0), native(&orders));
+                check_replay(&code, count, 0, &memo);
+            }
+        }
+
+        #[test]
+        fn same_bytecode_handles_empty_single_and_growing_batches() {
+            let memo = pattern(33);
+            let code = submit_program(&variable_records(&memo));
+            let first = check_replay(&code, 8, 0, &memo);
+            for count in [0, 1, 2, 4, 16, 32] {
+                let next = check_replay(&code, count, 0, &memo);
+                assert_eq!(next["program"], first["program"]);
+                assert_eq!(next["calldata_gas"], first["calldata_gas"]);
+            }
+            assert_eq!(check_replay(&code, 8, 0, &memo), first);
+        }
+
+        #[test]
+        fn amount_changes_even_with_empty_memos() {
+            let code = submit_program(&variable_records(&[]));
+            for seed in [0, 1, 255, 256, u16::MAX] {
+                check_replay(&code, 8, seed, &[]);
+            }
+        }
+
+        #[test]
+        fn same_shape_can_change_amounts_without_changing_memo_bytes() {
+            let memo = pattern(32);
+            let code = submit_program(&variable_records(&memo));
+            let first = check_replay(&code, 4, 0, &memo);
+            let second = check_replay(&code, 4, 33, &memo);
+            assert_eq!(first["program"], second["program"]);
+            assert_eq!(first["calldata_bytes"], second["calldata_bytes"]);
+        }
+
+        #[test]
+        fn native_records_and_selector_payloads_agree_at_padding_boundaries() {
+            for width in [0, 1, 19, 20, 21, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+                let memo = pattern(width);
+                let init = variable_records(&memo);
+                let code = submit_program(&init);
+                let built = program(&format!("{init}halt orders;"));
+                assert_eq!(frame(&calldata(&rows(8, 0, &memo))), expected(&rows(8, 0, &memo)));
+                for seed in [0, 1, width as u16] {
+                    run(&built, "construction", input(8, seed), native(&rows(8, seed, &memo)));
+                    check_replay(&code, 8, seed, &memo);
+                }
+            }
+        }
+
+        #[test]
+        fn dynamically_shortened_memos_clear_prior_tail_bytes() {
+            let memo = vec![0xff; 65];
+            let code = submit_program(&variable_records(&memo));
+            for seed in [0, 1, 32, 33, 34, 64, 65, 0] {
+                check_replay(&code, 8, seed, &memo);
+            }
+        }
+
+        #[test]
+        fn construction_and_encoding_execute_distinct_work() {
+            let empty = incremental(0, 0, &[]);
+            let full = incremental(8, 1, &pattern(65));
+            for key in ["execution_gas", "steps"] {
+                let construction = |m: &Incremental| delta(&m.built, &m.returned, key);
+                let encoding = |m: &Incremental| delta(&m.encoded, &m.built, key);
+                assert!(construction(&full) > construction(&empty), "{key}: {full:?}");
+                assert!(encoding(&full) > encoding(&empty), "{key}: {full:?}");
+            }
+        }
+
+        #[test]
+        fn incremental_encoding_and_return_cost() {
+            let mut failures = Vec::new();
+            for (count, seed) in [1, 2, 4, 8, 16].into_iter().flat_map(|n| [(n, 7), (n, 0)]) {
+                let m = incremental(count, seed, &[]);
+                let extra = delta(&m.encoded, &m.built, "execution_gas");
+                let limit = 65_000 + 15_000 * i128::from(count);
+                if !(1..=limit).contains(&extra) {
+                    failures.push(format!("{count} orders, seed={seed}: {extra} gas, limit {limit}"));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        #[test]
+        fn incremental_encoding_workspace() {
+            for (width, seed) in [0, 1, 32, 33, 129].into_iter().flat_map(|w| [(w, 1), (w, 0)]) {
+                let m = incremental(8, seed, &pattern(width));
+                let extra = delta(&m.encoded, &m.built, "peak_frame_bytes");
+                assert!(extra <= 1024, "width={width}: encoding increased peak by {extra} bytes");
+            }
+        }
+
+        fn standalone(code: &[u8], count: u8, seed: u16, memo: &[u8]) -> Value {
+            let result = check_replay(code, count, seed, memo);
+            eprintln!("standalone orders={count} seed={seed} width={} execution_gas={} steps={} peak_frame_bytes={} program_bytes={} calldata_gas={}",
+                memo.len(), result["execution_gas"], result["steps"], result["peak_frame_bytes"],
+                result["program"]["bytes"], result["calldata_gas"]);
+            result
+        }
+
+        #[test]
+        fn standalone_and_incremental_paths_preserve_the_same_result() {
+            for width in [0, 33, 129] {
+                let memo = pattern(width);
+                let code = submit_program(&variable_records(&memo));
+                for (count, seed) in [(0, 0), (1, 7), (8, 1), (8, 0)] {
+                    let direct = standalone(&code, count, seed, &memo);
+                    let controls = incremental(count, seed, &memo);
+                    assert_ne!(direct["program"]["keccak"], controls.encoded["program"]["keccak"]);
+                    assert_eq!(direct, check_replay(&code, count, seed, &memo));
+                }
+            }
+        }
+
+        fn compare_fixed(count: u8, memo: &[u8]) {
+            let seed = (memo.len() + 1) as u16;
+            let fixed = submit_program(&record_builder(memo, &payload(memo)));
+            let variable = submit_program(&variable_records(memo));
+            let orders = rows(count, seed, memo);
+            assert!(orders.iter().all(|order| order.2.as_slice() == memo));
+            let reference = run(&fixed, "fixed width", input(count, seed), expected(&orders));
+            let actual = standalone(&variable, count, seed, memo);
+            for key in ["execution_gas", "steps"] {
+                let limit = 2 * metric(&reference, key);
+                ceiling("runtime width vs fixed width", &actual, key, limit);
+            }
+            ceiling("runtime width vs fixed width", &actual, "peak_frame_bytes",
+                    metric(&reference, "peak_frame_bytes") + 1024);
+        }
+
+        #[test]
+        fn runtime_width_stays_within_twice_fixed_width_work_for_equal_payloads() {
+            for width in [0, 1, 20, 31, 32, 33, 65, 129] {
+                for count in [1, 8] {
+                    compare_fixed(count, &pattern(width));
+                }
+            }
+        }
+
+        fn packed_budget(count: u8, seed: u16, memo: &[u8]) {
+            let code = submit_program(&variable_records(memo));
+            let actual = standalone(&code, count, seed, memo);
+            let n = u64::from(count);
+            let bytes: u64 = rows(count, seed, memo).iter()
+                .map(|row| row.2.len().div_ceil(32) as u64 * 32).sum();
+            ceiling("standalone variable records", &actual, "execution_gas",
+                    200_000 + 300_000 * n + 20 * bytes);
+            ceiling("standalone variable records", &actual, "steps",
+                    65_000 + 90_000 * n + 6 * bytes);
+        }
+
+        #[test]
+        fn standalone_work_is_bounded_for_mixed_lengths() {
+            for count in [1, 2, 4, 8, 16, 32] {
+                packed_budget(count, 17, &pattern(129));
+            }
+        }
+
+        #[test]
+        fn standalone_workspace_scales_with_live_records_and_padded_tails() {
+            for width in [1, 33, 129] {
+                let memo = pattern(width);
+                let code = submit_program(&variable_records(&memo));
+                let mut previous = standalone(&code, 0, 17, &memo);
+                for count in 1..=16 {
+                    let current = standalone(&code, count, 17, &memo);
+                    let last = rows(count, 17, &memo).pop().unwrap();
+                    let padded = last.2.len().div_ceil(32) as i128 * 32;
+                    let growth = delta(&current, &previous, "peak_frame_bytes");
+                    assert!(growth <= 384 + 2 * padded + 256,
+                            "order {count}, memo {} bytes: peak grew by {growth}", last.2.len());
+                    previous = current;
+                }
+            }
+        }
+
+        fn ragged_source(memos: &[Vec<u8>]) -> String {
+            let items = memos.iter().map(|m| payload(m)).collect::<Vec<_>>().join(",");
+            format!("bytes[] pool = [{items}];
+                Order[] orders = Order[]();
+                uint i = 0;
+                while {{
+                    if (i == len(pool)) {{ break; }}
+                    bytes item = pool[(i + callvalue()) % len(pool)];
+                    push(orders, Order(caller(), callvalue() + i + 1, item));
+                    i = i + 1;
+                }}")
+        }
+
+        fn ragged_orders(memos: &[Vec<u8>], shift: usize) -> Vec<Order> {
+            (0..memos.len()).map(|i| {
+                let memo = memos[(i + shift) % memos.len()].clone();
+                Order(runtime::USER, (shift + i + 1) as u128, memo)
+            }).collect()
+        }
+
+        fn ragged_round_trip(memos: &[Vec<u8>], shifts: &[usize]) {
+            let init = ragged_source(memos);
+            let selected = submit_program(&init);
+            let plain = program(&format!("{init}halt (Order[]).encode(orders);"));
+            for &shift in shifts {
+                let orders = ragged_orders(memos, shift);
+                run(&selected, "rotated selector payload", shift, expected(&orders));
+                run(&plain, "rotated plain payload", shift, frame(&wire(&orders)));
+            }
+        }
+
+        #[test]
+        fn offsets_and_padding_survive_empty_repeated_and_reordered_tails() {
+            let memos = [129, 0, 1, 31, 32, 33, 20, 0, 65, 64, 63, 1]
+                .map(|width| vec![0xff; width]);
+            ragged_round_trip(&memos, &[0, 1, 5, 11, 12]);
+        }
+
+        #[test]
+        fn filtered_loop_emits_only_selected_records_in_order() {
+            let memo = pattern(65);
+            let code = submit_program(&format!("bytes m = {}; Order[] orders = Order[]();
+                uint i = 0; while {{
+                    if (i == callvalue()) {{ break; }}
+                    i = i + 1;
+                    if (i % 3 == 1) {{ continue; }}
+                    push(orders, Order(caller(), i, slice(m, i, 65 - i)));
+                }}", payload(&memo)));
+            for count in [0, 1, 2, 5, 12] {
+                let orders = (1..=count).filter(|i| i % 3 != 1)
+                    .map(|i| Order(runtime::USER, i as u128, memo[i..].to_vec())).collect::<Vec<_>>();
+                run(&code, "filtered batch", count, expected(&orders));
+            }
+        }
+
+        #[test]
+        fn multiple_dynamic_fields_have_independent_offsets_and_padding() {
+            let memo = pattern(65);
+            let code = program(&format!("struct Pair {{bytes left; uint id; bytes right;}}
+                bytes m = {}; Pair[] pairs = Pair[](); uint i = 0;
+                while {{
+                    if (i == callvalue()) {{ break; }}
+                    uint cut = (i * 33) % 66;
+                    push(pairs, Pair(slice(m, 0, cut), i, slice(m, cut, 65 - cut)));
+                    i = i + 1;
+                }}
+                halt (Pair[]).encode(pairs);", payload(&memo)));
+            for count in [0, 1, 2, 5] {
+                let pairs = (0..count).map(|i| {
+                    let cut = i * 33 % 66;
+                    Token::Tuple(vec![Token::Bytes(memo[..cut].to_vec()), num(i as u128),
+                                      Token::Bytes(memo[cut..].to_vec())])
+                }).collect();
+                run(&code, "two tails", count, frame(&encode(&[Token::Array(pairs)])));
+            }
+        }
+
+        #[test]
+        fn snapshots_and_prior_encoding_survive_mutation_of_a_live_array() {
+            let memo = pattern(65);
+            let init = variable_records(&memo);
+            let code = program(&format!("{init}
+                Order[] saved = orders;
+                bytes before = b.submitBatch(Order[]).encode(orders);
+                orders[1].memo = 'x';
+                orders[2].amount = 999;
+                push(orders, Order(caller(), 42, 'end'));
+                halt concat(before, concat((Order[]).encode(saved), (Order[]).encode(orders)));"));
+            let original = rows(4, 17, &memo);
+            let mut changed = original.clone();
+            changed[1].2 = b"x".to_vec();
+            changed[2].1 = 999;
+            changed.push(Order(runtime::USER, 42, b"end".to_vec()));
+            let result = [calldata(&original), wire(&original), wire(&changed)].concat();
+            run(&code, "live aliases", input(4, 17), frame(&result));
+        }
+
+        fn submit_variable(count: u8, seed: u16, memo: &[u8]) {
+            let init = variable_records(memo);
+            let code = program(&format!("{init}{SEND}halt uint(raw);"));
+            let orders = rows(count, seed, memo);
+            let calls = vec![(fixture().env.book, calldata(&orders))];
+            measure(&code, "variable submission", input(count, seed), digest(&orders), false, calls);
+        }
+
+        #[test]
+        fn book_receives_one_canonical_call_even_for_empty_batches() {
+            for count in [0, 1, 4, 8] {
+                submit_variable(count, 33, &pattern(65));
+            }
+        }
+
+        #[test]
+        fn rejected_variable_batch_bubbles_the_error_and_rolls_back_prior_rows() {
+            let memo = pattern(65);
+            let code = program(&format!("bytes m = {}; Order[] orders = Order[]();
+                uint i = 0; while {{
+                    if (i == 8) {{ break; }}
+                    uint amount = i + 1;
+                    if (i == callvalue()) {{ amount = 0; }}
+                    push(orders, Order(caller(), amount, slice(m, 0, (i * 17) % 66)));
+                    i = i + 1;
+                }}
+                {SEND}halt uint(raw);", payload(&memo)));
+            let error = abi("Error(string)", &[Token::String("empty order".into())]);
+            for bad in [0, 3, 7] {
+                let orders = (0..8).map(|i| {
+                    let amount = if i == bad { 0 } else { i + 1 };
+                    Order(runtime::USER, amount as u128, memo[..(i * 17) % 66].to_vec())
+                }).collect::<Vec<_>>();
+                let calls = vec![(fixture().env.book, calldata(&orders))];
+                measure(&code, "book rejection", bad, frame(&error), true, calls);
+            }
+        }
+
+        #[test]
+        fn direct_revert_preserves_selector_and_all_variable_tails() {
+            let memo = pattern(129);
+            let init = variable_records(&memo);
+            let code = program(&format!("{init}revert b.submitBatch(Order[]).encode(orders);"));
+            for (count, seed) in [(0, 0), (1, 129), (8, 33)] {
+                let output = expected(&rows(count, seed, &memo));
+                measure(&code, "encoded revert", input(count, seed), output, true, vec![]);
+            }
+        }
+
+        #[test]
+        fn invalid_slice_reverts_before_submission_at_any_position() {
+            let code = program(&format!("bytes m = {}; Order[] orders = Order[](); uint i = 0;
+                while {{
+                    if (i == 8) {{ break; }}
+                    uint n = i;
+                    if (i == callvalue()) {{ n = 34; }}
+                    push(orders, Order(self(), i + 1, slice(m, 0, n)));
+                    i = i + 1;
+                }}
+                {SEND}halt uint(raw);", payload(&pattern(33))));
+            for index in 0..8 {
+                measure(&code, "invalid slice", index, vec![], true, vec![]);
+            }
+        }
+
+        #[test]
+        fn narrow_integer_check_still_applies_to_last_variable_record() {
+            let memo = pattern(33);
+            let init = variable_records(&memo);
+            let code = program(&format!("{init}halt ((address,uint8,bytes)[]).encode(orders);"));
+            for count in [1, 4, 8] {
+                let seed = 255 - u16::from(count);
+                let orders = rows(count, seed, &memo);
+                run(&code, "last amount fits", input(count, seed), frame(&wire(&orders)));
+                measure(&code, "last amount overflows", input(count, seed + 1), vec![], true, vec![]);
+            }
+        }
+
+        #[test]
+        fn effectful_field_producers_execute_once_in_source_order() {
+            let src = format!("fn tick()->uint {{
+                    (bool ok, bytes reply) = call({}, 0, 0x);
+                    if (!ok) {{ revert; }}
+                    return uint(reply);
+                }}
+                Order[] orders = Order[](); uint i = 0;
+                while {{
+                    if (i == callvalue()) {{ break; }}
+                    push(orders, Order(self(), tick(), slice(bytes(tick()), 31 - i, i + 1)));
+                    i = i + 1;
+                }}
+                halt b.submitBatch(Order[]).encode(orders);", literal(&runtime::COUNTER));
+            let code = compile(&src);
+            for n in [1usize, 4, 8] {
+                let orders = (0..n).map(|i| {
+                    let amount = (2 * i + 1) as u128;
+                    Order(runtime::VM, amount, word(amount + 1)[31 - i..].to_vec())
+                }).collect::<Vec<_>>();
+                assert_eq!(execute(&code, n as u128), Returned(expected(&orders)));
+            }
+        }
+
+        fn memo_data() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                prop::sample::select(vec![0usize, 1, 20, 31, 32, 33, 63, 64, 65, 129]),
+                0usize..=160,
+            ].prop_flat_map(|width| prop::collection::vec(any::<u8>(), width))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 12, max_shrink_iters: 12, failure_persistence: None, ..Default::default()
+            })]
+
+            #[test]
+            fn arbitrary_rotations_preserve_offsets_and_memo_bytes(
+                memos in prop::collection::vec(memo_data(), 1..9), shift in 1usize..256
+            ) {
+                ragged_round_trip(&memos, &[0, shift]);
+            }
+
+            #[test]
+            fn variable_batches_preserve_exact_book_calldata_and_digest(
+                count in 0u8..=12, seed in any::<u16>(), memo in memo_data()
+            ) {
+                submit_variable(count, seed, &memo);
+            }
+
+            #[test]
+            fn equal_payloads_bound_runtime_width_overhead(
+                count in 1u8..=12, memo in memo_data()
+            ) {
+                compare_fixed(count, &memo);
+            }
+
+            #[test]
+            fn mixed_batches_stay_within_standalone_work_budget(
+                count in 2u8..=16, seed in 1u16..=u16::MAX, memo in memo_data()
+            ) {
+                packed_budget(count, seed, &memo);
+            }
+
+            #[test]
+            fn arbitrary_nonzero_slice_offsets_keep_exact_selected_bytes(
+                data in prop::collection::vec(any::<u8>(), 2..130), count in 1usize..10
+            ) {
+                let code = submit_program(&format!("bytes m = {};
+                    Order[] orders = Order[](); uint i = 0;
+                    while {{
+                        if (i == callvalue()) {{ break; }}
+                        uint start = 1 + i % len(m);
+                        push(orders, Order(caller(), i, slice(m, start, len(m) - start)));
+                        i = i + 1;
+                    }}", payload(&data)));
+                let orders = (0..count).map(|i| {
+                    Order(runtime::USER, i as u128, data[1 + i % data.len()..].to_vec())
+                }).collect::<Vec<_>>();
+                run(&code, "suffix slices", count, expected(&orders));
+            }
+
+            #[test]
+            fn runtime_amounts_and_variable_tails_replay_on_one_binary(
+                count in 1u8..=12, seed in 1u16..=u16::MAX, memo in memo_data()
+            ) {
+                let code = submit_program(&variable_records(&memo));
+                let first = check_replay(&code, count, 0, &memo);
+                let changed = check_replay(&code, count, seed, &memo);
+                prop_assert_eq!(&first["program"], &changed["program"]);
+                prop_assert_eq!(&first["calldata_gas"], &changed["calldata_gas"]);
+                prop_assert_eq!(check_replay(&code, count, 0, &memo), first);
+            }
+
+            #[test]
+            fn arbitrary_shapes_keep_control_and_encoded_outputs_identical(
+                count in 0u8..=12, seed in any::<u16>(), memo in memo_data()
+            ) {
+                let m = incremental(count, seed, &memo);
+                for key in ["execution_gas", "steps"] {
+                    prop_assert!(delta(&m.built, &m.returned, key) > 0, "{}", key);
+                    if count > 0 {
+                        prop_assert!(delta(&m.encoded, &m.built, key) > 0, "{}", key);
+                    }
+                }
+            }
+
+            #[test]
+            fn first_memo_can_be_empty_or_full_at_runtime(
+                memo in memo_data(), count in 1u8..=8
+            ) {
+                let code = submit_program(&variable_records(&memo));
+                check_replay(&code, count, 0, &memo);
+                check_replay(&code, count, memo.len() as u16, &memo);
+            }
+        }
+    }
 
     mod budget_checks {
         use proptest::prelude::*;

@@ -23,6 +23,33 @@ impl Asm {
         self.bin(self.add(ptr,32),ADD,self.bin(i,MUL,self.num(32)))
     }
 
+    pub(super) fn each_slot(&self, ptr: Reg, count: Reg, body: impl FnOnce(Reg) -> Result<()>) -> Result<()> {
+        let mark = self.checkpoint();
+        let cursor = self.copy(ptr);
+        self.dup(count, 32);
+        self.push_word(32);
+        self.op(MUL);
+        self.dup(ptr, 32);
+        self.op(ADD);
+        let limit = self.take();
+        let head = self.label();
+        let done = self.label();
+        self.mark(head);
+        self.dup(cursor, 32);
+        self.dup(limit, 32);
+        self.op(EQ);
+        self.branch_top(done);
+        self.dup(cursor, 32);
+        self.push_word(32);
+        self.op(ADD);
+        self.store(cursor);
+        body(cursor)?;
+        self.jump(head);
+        self.mark(done);
+        self.release(mark, &[]);
+        Ok(())
+    }
+
     pub fn sequence(&self, regs: &[Reg]) -> Reg {
         let start = self.copy(HP);
         let len = self.num(regs.len() as u32);
@@ -218,35 +245,46 @@ impl Generator<'_> {
     }
 
     fn serialize_record(&self, r: Reg, fields: &[Ty]) -> Result<()> {
-        let a=&self.a;
-        let mark=a.checkpoint();
-        let mut parts=Vec::new();
-        let fixed=fields.iter().try_fold(0u32,|n,t|n.checked_add(width(t).unwrap_or(4))).context("record too large")?;
-        let mut size=a.num(fixed);
-        for (i,ty) in fields.iter().enumerate() {
-            let field=a.read(a.add(r,32*(1+i as u32)),32);
-            if let Some(n)=width(ty) {
-                parts.push((field,n,None));
-            } else {
-                let len=a.length(field);
-                size=a.bin(size,ADD,len);
-                parts.push((a.add(field,32),4,Some(len)));
+        let a = &self.a;
+        let fixed = fields.iter().try_fold(0u32, |n,t| n.checked_add(width(t).unwrap_or(4)))
+            .context("record too large")?;
+        a.isolated(|| {
+            let first = a.read_words(r, u32::try_from(fields.len())? + 1) + 32;
+            let mut parts = Vec::with_capacity(fields.len());
+            for (i, ty) in fields.iter().enumerate() {
+                let field = first + i as u32 * 32;
+                if let Some(n) = width(ty) {
+                    parts.push((field, n, None));
+                } else {
+                    parts.push((a.add(field, 32), 4, Some(a.length(field))));
+                }
             }
-        }
-        let total=a.add(size,4);
-        let prefix=|reg|for i in 0..4 {a.pair(reg+31-i, 1, DUP);};
-        prefix(size);
-        for (ptr,n,len) in parts {
-            if let Some(len)=len {
-                prefix(len);
-                a.dup(ptr,4);
-                a.dup(len,4);
-                a.op(DUP);
-            } else {a.dup(ptr,n);}
-        }
-        a.advance(total);
-        a.release(mark,&[]);
-        Ok(())
+            a.push_word(fixed);
+            for len in parts.iter().filter_map(|part| part.2) {
+                a.dup(len, 32);
+                a.op(ADD);
+            }
+            let size = a.take();
+            let prefix = |reg| for i in 0..4 { a.pair(reg+31-i, 1, DUP); };
+            prefix(size);
+            for (ptr, n, len) in parts {
+                if let Some(len) = len {
+                    prefix(len);
+                    a.dup(ptr, 4);
+                    a.dup(len, 4);
+                    a.op(DUP);
+                } else {
+                    a.dup(ptr, n);
+                }
+            }
+            a.dup(HP, 32);
+            a.dup(size, 32);
+            a.op(ADD);
+            a.push_word(4);
+            a.op(ADD);
+            a.store(HP);
+            Ok(())
+        })
     }
 
     fn serialize_body(&self, r: Reg, ty: &Ty, active: &mut HashMap<Ty,(Label,Reg)>) -> Result<()> {
@@ -274,6 +312,8 @@ impl Generator<'_> {
                 }
                 if width(elem)==Some(32) {
                     a.append_mem(a.add(r,32),a.scale(n,true));
+                } else if matches!(elem.as_ref(), Ty::Struct { .. }) && self.dynamic(elem) {
+                    a.each_slot(r, n, |slot| self.serialize_value(a.length(slot), elem, active))?;
                 } else {
                     a.repeat(n,|i| self.serialize_value(a.read(a.element(r,i),32),elem,active))?;
                 }

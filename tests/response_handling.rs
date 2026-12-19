@@ -938,6 +938,182 @@ mod performance {
     }
 
 
+    fn delayed_projection(input_width: usize, output: &[u8], success: bool) {
+        let prefix=format!("{}bytes request=slice({},0,callvalue());
+            (bool ok,bytes r)=call(target,0,request);",
+            deploy(&code_returning(output,success)),literal(&patterned(256)));
+        let later=format!("(bool good,bytes other)=call({IDENTITY},0,bytes(callvalue()));
+            if(!good){{revert 'identity';}}");
+        let value=input_width as u128;
+        let measure=|name:&str,body:&str,expected:Option<u128>| {
+            let src=format!("fn flag(bytes data)->bool{{return (bool).decode(data);}}
+                fn size(bytes data)->uint{{return len(data);}}{prefix}{body}");
+            let case=Case {name:format!("{name} {input_width}/{}",output.len()),source:src.clone(),
+                value,expected:expected.map(word).unwrap_or_default(),revert:expected.is_none(),
+                calls:2,hand:vec![],native:vec![]};
+            let (metrics,effects)=fixture().env.measure(&case,"Mul",Some(&compile(&src)));
+            (Cost::read(&metrics),effects)
+        };
+        let n=value+output.len() as u128+u128::from(success);
+        let (base,effects)=measure("immediate metadata",
+            &format!("uint n=len(r);{later}halt n+uint(ok)+uint(other);"),Some(n));
+        let (delayed,observed)=measure("delayed metadata",
+            &format!("bytes a=r;{later}bytes b=a;halt size(b)+uint(ok)+uint(other);"),Some(n));
+        assert_eq!(observed,effects);
+        assert!(delayed.excess(Cost(std::array::from_fn(|i|base.0[i]+META[i]))).is_empty(),
+            "delayed metadata {delayed:?} vs immediate {base:?}");
+        let decoded=if output==word(0) {Some(n)} else if output==word(1) {Some(n+1)} else {None};
+        let (direct,effects)=measure("direct bool",
+            &format!("{later}bool valid=(bool).decode(r);halt len(r)+uint(ok)+uint(other)+uint(valid);"),decoded);
+        let (helper,observed)=measure("aliased bool",
+            &format!("bytes a=r;{later}bytes b=a;bool valid=flag(b);halt size(a)+uint(ok)+uint(other)+uint(valid);"),decoded);
+        assert_eq!(observed,effects);
+        assert!(helper.excess(Cost(std::array::from_fn(|i|direct.0[i]+WORD[i]))).is_empty(),
+            "aliased bool {helper:?} vs direct {direct:?}");
+    }
+
+    #[test]
+    fn reply_shape_is_independent_of_request_work_and_intervening_calls() {
+        for data in [vec![],word(0),word(1),word(2),vec![0;31],vec![0;33],patterned(1024)] {
+            for ok in [false,true] {
+                delayed_projection(0,&data,ok);
+                delayed_projection(256,&data,ok);
+            }
+        }
+    }
+
+    fn forwarded_payment(width: usize, rollback: bool) {
+        let f=fixture();
+        let imports: Vec<_>=f.imports.iter().map(|(k,v)|(k.as_str(),v.as_str())).collect();
+        let pool=patterned(1024);
+        let case=Case {
+            name:format!("forward after payment {width}, rollback={rollback}"),
+            value:width as u128, expected:bytes(&pool[..width]), calls:3, revert:rollback,
+            source:String::new(), hand:vec![], native:vec![],
+        };
+        let source=|aliases:&str,input:&str| {
+            let exit=if rollback {"revert out;"} else {"halt out;"};
+            format!("import t from 'Asset.json';
+                bytes payload=slice({},0,callvalue());
+                (bool ok,bytes r)=call({IDENTITY},0,payload);
+                {aliases}
+                (bool paid,bytes reply)=call({:#x},0,t.transfer(address,uint256).encode(caller(),1));
+                if(!paid||!t.transfer(address,uint256).decode(reply)){{revert 'transfer';}}
+                if(!ok||len({input})!=callvalue()){{revert 'length';}}
+                (bool echoed,bytes out)=call({IDENTITY},0,{input});
+                if(!echoed){{revert 'echo';}}{exit}",literal(&pool),f.env.asset)
+        };
+        let measure=|src:String| f.env.measure(&case,"Mul",Some(&linked(&src,&imports)));
+        let (control,reference)=measure(source("","r"));
+        let (metrics,effects)=measure(source("bytes a=r;bytes b=a;","b"));
+        assert_eq!(effects,reference,"{}",case.name);
+        let (actual,base)=(Cost::read(&metrics),Cost::read(&control));
+        let limit=Cost(std::array::from_fn(|i|base.0[i]+META[i]));
+        assert!(actual.excess(limit).is_empty(),"{}: {actual:?} vs {base:?}",case.name);
+    }
+
+    fn nested_live_helper(steps: usize, live: usize, sites: usize, input: u128) {
+        let updates="x=x+1;".repeat(steps);
+        let mut before=String::new();
+        let mut after=String::new();
+        for i in 1..=live {
+            before.push_str(&format!("uint saved{i}=x*{i};"));
+            after.push_str(&format!("+saved{i}"));
+        }
+        let helper=format!("fn increment(uint x)->uint{{{updates}return x;}}");
+        let wrap=|call:&str| format!("fn outer(uint x)->uint{{
+            {before}{}return x{after};}}halt outer(callvalue());",call.repeat(sites));
+        let source=format!("{helper}{}",wrap("x=increment(x);"));
+        let direct=wrap(&updates);
+        let expected=word(input*(1+(live*(live+1)/2) as u128)+(sites*steps) as u128);
+        let allowance=[95_000,84_000,840,11_000,24_000,768].map(|n|n*sites as u64);
+        compare(&source,&direct,input,&expected,0,allowance);
+    }
+
+    #[test]
+    fn nested_scalar_helpers_preserve_live_caller_width() {
+        for steps in [11,12,13,19,20,21] {
+            for live in [0,1,8] {
+                for sites in [1,3] {
+                    nested_live_helper(steps,live,sites,17);
+                }
+            }
+        }
+    }
+
+    fn repeated_helper(reads: usize, sites: usize, width: usize) {
+        let expression=std::iter::repeat_n("len(data)",reads).collect::<Vec<_>>().join("+");
+        let prefix=format!("bytes data=slice({},0,callvalue());uint result=callvalue();",
+            literal(&patterned(128)));
+        let helper=format!("fn score(bytes data)->uint{{return {expression};}}
+            {prefix}{}halt result;","result=result+score(data);".repeat(sites));
+        let direct=format!("{prefix}{}halt result;",format!("result=result+({expression});").repeat(sites));
+        let expected=word((width*(1+reads*sites)) as u128);
+        let allowance=if sites==1 && reads<=21 {
+            [4_000,4_000,64,1_024,1_200,64]
+        } else {
+            [65_000,55_000,640,9_600,17_000,640].map(|n|n*sites as u64)
+        };
+        compare(&helper,&direct,width as u128,&expected,0,allowance);
+    }
+
+    #[test]
+    fn forwarded_reply_survives_intervening_transfer_and_rollback() {
+        for rollback in [false,true] {
+            for width in [0,1,31,32,33,129,1024] {
+                forwarded_payment(width,rollback);
+            }
+        }
+    }
+
+    #[test]
+    fn late_transfer_reply_validation_matches_both_reference_implementations() {
+        for name in ["transfer","rollback"] {
+            let exit=if name=="rollback" {"revert;"} else {"halt uint(valid);"};
+            let validate=|bindings:&str, data:&str| payment(name,&format!("{bindings}
+                bool valid=(bool).decode({data});
+                if(n!=32||!valid){{revert 'invalid';}}{exit}"));
+            let direct=validate("uint n=len(reply);","reply");
+            let mixed=validate("bytes a=reply;uint n=len(a);bytes b=a;","b");
+            let limit=Cost(std::array::from_fn(|i|direct.0[i]+WORD[i]+META[i]));
+            assert!(mixed.excess(limit).is_empty(),"{name}: {mixed:?} vs {direct:?}");
+        }
+    }
+
+    #[test]
+    fn function_cost_across_read_counts_and_call_sites() {
+        for reads in [10,11,12,20,21,22] {
+            for sites in [1,2,4] {
+                repeated_helper(reads,sites,33);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases:8, failure_persistence:None, ..Default::default() })]
+
+        #[test]
+        fn independent_request_and_reply_sizes(input in 0usize..=256, output in 0usize..=512, ok in any::<bool>()) {
+            delayed_projection(input,&patterned(output),ok);
+        }
+
+        #[test]
+        fn arbitrary_forwarding_and_late_exit(width in 0usize..=1024, rollback in any::<bool>()) {
+            forwarded_payment(width,rollback);
+        }
+
+        #[test]
+        fn arbitrary_caller_width_and_scalar_body(steps in 9usize..24, live in 0usize..12,
+            sites in 1usize..5, input in 0u128..1024) {
+            nested_live_helper(steps,live,sites,input);
+        }
+
+        #[test]
+        fn dynamic_helper_scales_across_call_sites(reads in 9usize..24, sites in 1usize..5, width in 0usize..=128) {
+            repeated_helper(reads,sites,width);
+        }
+    }
+
     mod budget_checks {
         include!("common/cost.rs");
     }

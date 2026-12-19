@@ -104,6 +104,16 @@ impl Generator<'_> {
 
     pub(super) fn decode(&self, slots: &[Slot], selector: Option<[u8;4]>, input: Reg) -> Result<Vec<Reg>> {
         let a = &self.a;
+        if selector.is_none() && let [Slot::Array(elem, None)] = slots
+            && let Some(fields) = record_fields(elem)
+        {
+            let result = a.copy(HP);
+            a.isolated(|| {
+                a.validate_records(input, fields, true);
+                Ok(())
+            })?;
+            return Ok(vec![result]);
+        }
         let mut start = a.add(input,32);
         let length = a.length(input);
         if selector.is_none() {
@@ -360,6 +370,34 @@ impl Asm {
                 }
                 let result = self.copy(HP);
                 self.append(n,32);
+                if let Some(fields) = record_fields(elem) {
+                    self.reserve(size);
+                    self.isolated(|| {
+                        self.set(tail, start);
+                        let done = self.label();
+                        let fail = self.label();
+                        self.dup(n, 32);
+                        self.push_word(0);
+                        self.op(EQ);
+                        self.branch_top(done);
+                        self.dup(end, 32);
+                        self.push_word(32);
+                        self.op(SUB);
+                        let limit = self.take();
+                        let dest = self.add(result, 32);
+                        let last = self.walk_records(start, n, limit, fields, Some(dest), fail);
+                        self.dup(last, 32);
+                        self.push_word(32);
+                        self.op(ADD);
+                        self.store(tail);
+                        self.jump(done);
+                        self.mark(fail);
+                        self.pair(0, 0, REVERT);
+                        self.mark(done);
+                        Ok(())
+                    })?;
+                    return Ok(result);
+                }
                 self.reserve(self.scale(n,true));
                 self.repeat(n,|i| {
                     let pos = self.bin(start,ADD,self.bin(i,MUL,stride));
@@ -373,5 +411,448 @@ impl Asm {
                 result
             }
         })
+    }
+}
+
+fn record_fields(elem: &Slot) -> Option<&[Slot]> {
+    let Slot::Tuple(fields) = elem else { return None };
+    if fields.len() > 16 || !fields.iter().any(Slot::dynamic) ||
+        !fields.iter().all(|s| matches!(s, Slot::Bytes | Slot::String | Slot::Address |
+            Slot::Bool | Slot::Uint(_) | Slot::Int(256))) { return None; }
+    Some(fields)
+}
+
+fn project_array(v: &mut Value, id: Local, valid: &mut bool) {
+    if matches!(&v.value, Expr::Field { base, index: 0 } if analysis::local(base) == Some(id)) {
+        v.value = Expr::Local(id);
+    } else if analysis::local(v) == Some(id) {
+        *valid = false;
+    } else {
+        analysis::children(v, |child| project_array(child, id, valid));
+    }
+}
+
+pub(super) fn record_access(rest: &[Stmt], binding: Local, writable: Option<&[Slot]>) -> bool {
+    !analysis::any_value(rest, &|v, target| {
+        if target && analysis::root(v) == Some(binding) {
+            let Some(fields) = writable else { return true };
+            let Expr::Field { base, index } = &v.value else { return true };
+            if !matches!(&base.value, Expr::Index { base, .. } if analysis::local(base) == Some(binding))
+                || values::width(&v.ty).is_none()
+                || (!fields.is_empty() && !fields[*index].unrestricted()) { return true; }
+        }
+        if matches!(&v.value, Expr::Call { target: Target::Builtin(crate::ir::Builtin::Push | crate::ir::Builtin::Pop), args, .. }
+            if analysis::root(&args[0]) == Some(binding)) { return true; }
+        let mut reads = 0;
+        let mut supported = 0;
+        analysis::visit(v, &mut |expr| match expr {
+            Expr::Local(id) if *id == binding => reads += 1,
+            Expr::Call { target: Target::Builtin(crate::ir::Builtin::Len), args, .. }
+                if analysis::local(&args[0]) == Some(binding) => supported += 1,
+            Expr::Field { base, .. } if let Expr::Index { base, .. } = &base.value
+                && analysis::local(base) == Some(binding) => supported += 1,
+            _ => (),
+        });
+        reads != supported
+    })
+}
+
+enum RecordUse<'a> {
+    View,
+    Validate,
+    Exit(u8),
+    Forward(&'a Stmt),
+    Field(&'a Value, usize, u8),
+}
+
+fn record_use<'a>(rest: &'a [Stmt], binding: Local, slots: &[Slot]) -> Option<RecordUse<'a>> {
+    if !analysis::escapes(rest, &[binding]) { return Some(RecordUse::Validate); }
+    let (first, after) = rest.split_first()?;
+    if analysis::escapes(after, &[binding]) { return None; }
+    let value = match first {
+        Stmt::Halt(Some(v)) | Stmt::Revert(Some(v)) | Stmt::Decl { value: v, .. } => v,
+        Stmt::Return(values) if values.len() == 1 => &values[0],
+        _ => return None,
+    };
+    if let Expr::Call { target: Target::Encode { slots: output, selector: None }, args, .. } = &value.value
+        && output.as_slice() == slots && analysis::local(&args[0]) == Some(binding)
+    {
+        return Some(match first {
+            Stmt::Halt(_) => RecordUse::Exit(RETURN),
+            Stmt::Revert(_) => RecordUse::Exit(REVERT),
+            _ => RecordUse::Forward(first),
+        });
+    }
+    let op = match first {
+        Stmt::Halt(_) => RETURN,
+        Stmt::Revert(_) => REVERT,
+        _ => return None,
+    };
+    let Expr::Field { base, index: field } = &value.value else { return None };
+    let Expr::Index { base, index, .. } = &base.value else { return None };
+    if analysis::local(base) != Some(binding) || analysis::references(index, binding)
+        || values::width(&value.ty) != Some(32) { return None; }
+    Some(RecordUse::Field(index, *field, op))
+}
+
+impl Generator<'_> {
+    fn edit_records(&self, scope: &Scope, input: Reg, id: Local, slots: &[Slot], rest: &[Stmt]) -> Result<bool> {
+        let Some((exit, body)) = rest.split_last() else { return Ok(false) };
+        let Some(RecordUse::Exit(op)) = record_use(std::slice::from_ref(exit), id, slots) else { return Ok(false) };
+        if !analysis::any_value(body, &|v, write| write && analysis::root(v) == Some(id)) { return Ok(false); }
+        let (elem, tail) = match slots {
+            [Slot::Array(elem, None)] => (elem, None),
+            [Slot::Tuple(parts)] => {
+                let [Slot::Array(elem, None), tail @ (Slot::Bytes | Slot::String)] = &parts[..]
+                    else { return Ok(false) };
+                (elem, Some(tail))
+            }
+            _ => return Ok(false),
+        };
+        let Some(fields) = record_fields(elem) else { return Ok(false) };
+        if fields.iter().filter(|s| s.dynamic()).count() != 1 { return Ok(false); }
+        let mut edits = body.to_vec();
+        if tail.is_some() {
+            let mut valid = true;
+            for stmt in &mut edits {
+                analysis::values_mut(stmt, &mut |v| project_array(v, id, &mut valid));
+            }
+            if !valid { return Ok(false); }
+        }
+        if !record_access(&edits, id, Some(fields)) { return Ok(false); }
+        let a = &self.a;
+        a.isolated(|| {
+            let length = if let Some(slot) = tail {
+                a.validate_record_pair(input, fields, slot)?
+            } else {
+                a.validate_records(input, fields, false).2
+            };
+            let output = a.copy(HP);
+            a.append_mem(input, a.add(length, 32));
+            let mut inner = scope.clone();
+            inner.vars.insert(id, a.add(output, if tail.is_some() { 128 } else { 64 }));
+            inner.record_views.insert(id, fields.len() as u32 * 32);
+            self.block(&inner, &edits)?;
+            let (ptr, size) = a.framed_range(output, length, false);
+            a.dup(ptr, 4);
+            a.dup(size, 4);
+            a.op(op);
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    pub(super) fn record_view(&self, scope: &mut Scope, body: &[Stmt]) -> Result<usize> {
+        let [Stmt::Decl { binding, value }, rest @ ..] = body else { return Ok(0) };
+        let Expr::Call { target: Target::Decode { slots, selector: None }, args, .. } = &value.value
+            else { return Ok(0) };
+        if let Some(source) = analysis::local(&args[0])
+            && self.edit_records(scope, scope.vars[&source], *binding, slots, rest)?
+        {
+            return Ok(body.len());
+        }
+        let [Slot::Array(elem, None)] = slots.as_slice() else { return Ok(0) };
+        let Some(fields) = record_fields(elem) else { return Ok(0) };
+        let Some(source) = analysis::local(&args[0]) else { return Ok(0) };
+        let mut usage = match record_use(rest, *binding, slots) {
+            Some(usage) => usage,
+            None if fields.iter().filter(|s| s.dynamic()).count() == 1
+                && record_access(rest, *binding, None) => RecordUse::View,
+            None => return Ok(0),
+        };
+        if matches!(usage, RecordUse::Validate) {
+            match rest.first() {
+                Some(Stmt::Halt(Some(v))) if analysis::local(v) == Some(source) =>
+                    usage = RecordUse::Exit(RETURN),
+                Some(Stmt::Revert(Some(v))) if analysis::local(v) == Some(source) =>
+                    usage = RecordUse::Exit(REVERT),
+                _ => (),
+            }
+        }
+        let input = scope.vars[&source];
+        self.a.isolated(|| {
+            let (base, count, length) = self.a.validate_records(input, fields, false);
+            if let RecordUse::Exit(op) = usage {
+                let (ptr, size) = self.a.framed_range(input, length, false);
+                self.a.dup(ptr, 4);
+                self.a.dup(size, 4);
+                self.a.op(op);
+            }
+            if let RecordUse::Field(index, field, op) = usage {
+                let i = self.expr(scope, index)?;
+                self.a.dup(i, 32);
+                self.a.dup(count, 32);
+                self.a.op(LT);
+                self.a.require_top();
+                let offset = self.a.bin(base, ADD, self.a.scale(i, true));
+                let row = self.a.bin(base, ADD, self.a.length(offset));
+                let ptr = self.a.add(row, field as u32 * 32);
+                self.a.dup(ptr, 4);
+                self.a.push(&32u32.to_be_bytes());
+                self.a.op(op);
+            }
+            Ok(())
+        })?;
+        match usage {
+            RecordUse::View => {
+                scope.vars.insert(*binding, self.a.add(input, 64));
+                scope.record_views.insert(*binding, fields.len() as u32 * 32);
+                Ok(1)
+            }
+            RecordUse::Validate => Ok(1),
+            RecordUse::Field(..) | RecordUse::Exit(_) => Ok(2),
+            RecordUse::Forward(stmt) => {
+                let mut forward = stmt.clone();
+                analysis::values_mut(&mut forward, &mut |v| *v = args[0].clone());
+                self.statement(scope, &forward)?;
+                Ok(2)
+            }
+        }
+    }
+}
+
+impl Asm {
+    pub(super) fn read_words(&self, ptr: Reg, words: u32) -> Reg {
+        let size = words * 32;
+        self.dup(ptr, 4);
+        self.push(&size.to_be_bytes());
+        self.op(DUP);
+        self.store_words(words)
+    }
+
+    fn store_words(&self, words: u32) -> Reg {
+        let first = self.top();
+        for _ in 0..words { self.reg(); }
+        let size = words * 32;
+        self.pair(first, size, SWAP);
+        self.pop_top(size);
+        first
+    }
+
+    fn require_bits(&self, value: Reg, bits: u32) {
+        if bits == 256 { return; }
+        let mut limit = [0u8; 32];
+        limit[31 - bits as usize / 8] = 1 << (bits % 8);
+        self.dup(value, 32);
+        self.push(&limit);
+        self.op(LT);
+        self.require_top();
+    }
+
+    fn validate_record_pair(&self, input: Reg, fields: &[Slot], trailing: &Slot) -> Result<Reg> {
+        let fail = self.label();
+        let done = self.label();
+        let valid = self.label();
+        self.load_word(input);
+        self.push_word(160);
+        self.op(LT);
+        self.branch_top(fail);
+        let length = self.read_words(input, 5);
+        self.expect_word(length + 32, 32);
+        self.expect_word(length + 64, 64);
+        let count = length + 128;
+        self.require_bits(count, 32);
+        let base = self.add(input, 160);
+        let last = self.bin(input, ADD, length);
+        let tail = self.copy(base);
+        self.dup(count, 32);
+        self.push_word(0);
+        self.op(EQ);
+        self.branch_top(done);
+        let row = self.walk_records(base, count, last, fields, None, fail);
+        self.set(tail, self.add(row, 32));
+        self.mark(done);
+        let end = self.add(last, 32);
+        self.decode_slot(trailing, self.add(input, 64), self.add(input, 96), tail, end)?;
+        self.branch(self.bin(tail, EQ, end), valid);
+        self.mark(fail);
+        self.pair(0, 0, REVERT);
+        self.mark(valid);
+        Ok(length)
+    }
+
+    fn validate_records(&self, input: Reg, fields: &[Slot], materialize: bool) -> (Reg, Reg, Reg) {
+        let fail = self.label();
+        let done = self.label();
+        let valid = self.label();
+        self.load_word(input);
+        self.push_word(64);
+        self.op(LT);
+        self.branch_top(fail);
+        let length = self.read_words(input, 3);
+        self.expect_word(length + 32, 32);
+        let count = length + 64;
+        if materialize { self.append(count, 32); }
+        self.dup(count, 32);
+        self.push_word(0);
+        self.op(EQ);
+        self.branch_top(done);
+        self.require_bits(count, 32);
+        self.dup(input, 32);
+        self.push_word(96);
+        self.op(ADD);
+        self.dup(input, 32);
+        self.dup(length, 32);
+        self.op(ADD);
+        let base = self.store_words(2);
+        let end = base + 32;
+        let dest = materialize.then(|| {
+            self.dup(count, 32);
+            self.push_word(32);
+            self.op(MUL);
+            let size = self.take();
+            self.dup(size, 32);
+            self.push_word(64);
+            self.op(ADD);
+            self.dup(length, 32);
+            self.op(GT);
+            self.branch_top(fail);
+            let dest = self.copy(HP);
+            self.reserve(size);
+            dest
+        });
+        let row = self.walk_records(base, count, end, fields, dest, fail);
+        self.dup(row, 32);
+        self.dup(end, 32);
+        self.op(EQ);
+        self.branch_top(valid);
+        self.mark(fail);
+        self.pair(0, 0, REVERT);
+        self.mark(done);
+        self.expect_word(length, 64);
+        self.mark(valid);
+        (base, count, length)
+    }
+
+    fn walk_records(&self, base: Reg, count: Reg, end: Reg, fields: &[Slot], dest: Option<Reg>, fail: Label) -> Reg {
+        let width = fields.len() as u32 * 32;
+        let next = self.label();
+        self.dup(base, 32);
+        self.dup(base, 32);
+        self.dup(count, 32);
+        self.push_word(32);
+        self.op(MUL);
+        self.op(ADD);
+        self.push_word(32);
+        self.op(SUB);
+        let cursor = self.store_words(2);
+        let last = cursor + 32;
+        let row = self.copy(last);
+        self.mark(next);
+        self.dup(row, 32);
+        self.push_word(32);
+        self.op(ADD);
+        self.pair(row, 32, SWAP);
+        self.push_word(width + 32);
+        self.op(ADD);
+        self.dup(end, 32);
+        self.op(GT);
+        self.branch_top(fail);
+        let head = self.read_words(row, fields.len() as u32 + 1);
+        let mut tails = Vec::new();
+        for (i, slot) in fields.iter().enumerate() {
+            let r = head + i as u32 * 32;
+            match slot {
+                Slot::Bytes | Slot::String => {
+                    if tails.is_empty() { self.expect_word(r, width); }
+                    tails.push(r);
+                }
+                Slot::Address => self.require_bits(r, 160),
+                Slot::Bool => self.require_bits(r, 1),
+                Slot::Uint(n) => self.require_bits(r, *n),
+                Slot::Int(256) => (),
+                _ => unreachable!(),
+            }
+        }
+        if let Some(out) = dest {
+            self.write(out, HP, 32);
+            self.dup(out, 32);
+            self.push_word(32);
+            self.op(ADD);
+            self.store(out);
+            self.push_word(fields.len() as u32);
+            for (i, field) in fields.iter().enumerate() {
+                if field.dynamic() {
+                    self.dup(row, 32);
+                    if tails.len() == 1 {
+                        self.push_word(width);
+                    } else {
+                        self.dup(head + i as u32 * 32, 32);
+                    }
+                    self.op(ADD);
+                } else {
+                    self.dup(head + i as u32 * 32, 32);
+                }
+            }
+            self.bump(width + 32);
+        }
+        let original = (tails.len() > 1).then(|| self.copy(row));
+        for (i, offset) in tails.into_iter().enumerate() {
+            let len = if i == 0 {
+                head + width
+            } else {
+                self.dup(row, 32);
+                self.push_word(32);
+                self.op(ADD);
+                let ptr = self.take();
+                self.dup(ptr, 32);
+                self.dup(end, 32);
+                self.op(GT);
+                self.branch_top(fail);
+                self.dup(ptr, 32);
+                self.dup(original.unwrap(), 32);
+                self.op(SUB);
+                self.dup(offset, 32);
+                self.op(EQ);
+                self.require_top();
+                self.length(ptr)
+            };
+            self.require_bits(len, 32);
+            self.dup(row, 32);
+            self.dup(len, 32);
+            self.push_word(if i == 0 { width + 31 } else { 63 });
+            self.op(ADD);
+            let mut mask = [255; 32];
+            mask[31] = 224;
+            self.push(&mask);
+            self.op(AND);
+            self.op(ADD);
+            self.pair(row, 32, SWAP);
+            if i == 0 {
+                self.dup(base, 32);
+                self.op(SUB);
+                self.load_word(cursor);
+                self.op(EQ);
+                self.require_top();
+            } else {
+                self.pop_top(32);
+            }
+            self.dup(row, 32);
+            self.dup(end, 32);
+            self.op(GT);
+            self.branch_top(fail);
+            self.load_word(row);
+            self.dup(len, 32);
+            self.push_word(1);
+            self.op(SUB);
+            self.push_word(31);
+            self.op(AND);
+            self.push_word(1);
+            self.op(ADD);
+            self.push_word(8);
+            self.op(MUL);
+            self.op(SHL);
+            self.push_word(0);
+            self.op(EQ);
+            self.require_top();
+        }
+        self.dup(cursor, 32);
+        self.push_word(32);
+        self.op(ADD);
+        self.pair(cursor, 32, SWAP);
+        self.dup(last, 32);
+        self.op(LT);
+        self.branch_top(next);
+        row
     }
 }

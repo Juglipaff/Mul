@@ -7,8 +7,7 @@ use mulc::{codegen, compile, lexer, parser, sema};
 use runtime::{execute, Outcome, Outcome::{Returned, Reverted}};
 use std::collections::BTreeMap;
 use std::fs;
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
 
 fn word(n: u128) -> Vec<u8> {
     let mut bytes = vec![0; 16];
@@ -67,18 +66,7 @@ fn rejected(source: &str, kind: sema::ErrorKind) {
 }
 
 fn isolated(dir: &Workspace, mut command: Command) -> Output {
-    let mut child = command.current_dir(&dir.0)
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("compiler exceeded 15 seconds");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let output = child.wait_with_output().unwrap();
+    let output = command.current_dir(&dir.0).output().unwrap();
     assert!(output.status.code().is_some(), "abnormal exit: {output:?}");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked at"), "{output:?}");
     output

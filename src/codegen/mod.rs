@@ -40,6 +40,8 @@ struct Generator<'a> {
 #[derive(Clone, Default)]
 struct Scope {
     vars: HashMap<Local, Reg>,
+    owned_records: HashMap<Local, (Reg, Reg)>,
+    record_views: HashMap<Local, u32>,
     responses: std::rc::Rc<HashMap<Local, responses::Plan>>,
     jumps: Option<(Label, Label)>,
     frame: Option<Reg>,
@@ -88,6 +90,9 @@ fn at_expression<T>(node: &Value, result: Result<T>) -> Result<T> {
 }
 
 fn optimize(program: &mut Program) {
+    for function in &mut program.functions {
+        dce::forward_returns(&mut function.body);
+    }
     inline::expand(program);
     mutation::inline_builders(program);
     checks::eliminate(program);

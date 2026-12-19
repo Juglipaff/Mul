@@ -55,6 +55,63 @@ mod benchmark {
             [method.to_vec(), encode(&[Token::Bytes(code.to_vec())])].concat()
         }
 
+        fn copy_program(width: u32, repeats: usize, revert: bool) -> Vec<u8> {
+            let mut code = vec![0];
+            code.extend(width.to_be_bytes());
+            code.extend(vec![0x5e; width as usize]);
+            for _ in 0..repeats {
+                code.extend([0,0,0,0,8,0,0,0,0]);
+                code.extend(width.to_be_bytes());
+                code.push(8);
+            }
+            code.extend([0,0,0,0,8,0,0,0,0]);
+            code.extend(width.to_be_bytes());
+            code.push(if revert { 3 } else { 2 });
+            code
+        }
+
+        #[test]
+        fn copy_counters_exclude_swap_pop_and_final_output() {
+            let mut code = copy_program(32, 1, false);
+            let exit = code.split_off(code.len()-14);
+            for op in [9, 10] {
+                code.extend([0,0,0,0,8,0,0,0,0,0,0,0,32,op]);
+            }
+            code.extend(exit);
+            let (row, _) = sample(&custom(vec![0x5e;32],0,false,0), &code);
+            assert_eq!(row["copied_bytes"],32);
+            assert_eq!(row["dup_count"],1);
+            assert!(row["root_mcopy_bytes"].as_u64().unwrap() >= 32*6);
+        }
+
+        #[test]
+        fn copy_counters_follow_executed_branches_on_one_program() {
+            let mut code = vec![22,0,0,0,0,32];
+            code.extend([0;32]);
+            code.push(40);
+            let target = code.len()+10+14;
+            code.extend([0,0,0,0,4]);
+            code.extend((target as u32).to_be_bytes());
+            code.push(1);
+            code.extend([0,0,0,0,8,0,0,0,0,0,0,0,0,2]);
+            code.extend(copy_program(13, 3, true));
+            let (taken, _) = sample(&custom(vec![0x5e;13],0,true,0), &code);
+            let (skipped, _) = sample(&custom(vec![],1,false,0), &code);
+            assert_eq!(taken["copied_bytes"],39);
+            assert_eq!(skipped["copied_bytes"],0);
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+            #[test]
+            fn duplicate_volume_tracks_executed_widths(width in 1u32..513, repeats in 0usize..11, revert in any::<bool>()) {
+                let code = copy_program(width, repeats, revert);
+                let (row, _) = sample(&custom(vec![0x5e;width as usize],0,revert,0), &code);
+                prop_assert_eq!(&row["copied_bytes"], &json!(width as usize * repeats));
+                prop_assert_eq!(&row["dup_count"], &json!(repeats));
+            }
+        }
+
         #[test]
         fn baseline_and_workload_catalog_are_in_one_to_one_correspondence() {
             let cases = workloads::all(env());
@@ -225,6 +282,32 @@ mod benchmark {
         use proptest::prelude::*;
 
         #[test]
+        fn paired_workload_filter_reports_both_costs_and_signed_differences() {
+            let result = report("scalar_path/");
+            assert_eq!(result["count"], 0);
+            let pairs = result["comparisons"].as_object().unwrap();
+            assert_eq!(result["comparison_count"], pairs.len());
+            assert!(pairs.len() >= 4);
+            for (name, row) in pairs {
+                assert!(name.starts_with("scalar_path/"));
+                assert_ne!(row["source"], row["control_source"]);
+                assert_eq!(row["candidate"]["direct_calls"], row["control"]["direct_calls"]);
+                for key in ["tx_gas", "execution_gas", "steps", "peak_frame_bytes", "calldata_gas",
+                            "refund", "calldata_bytes"] {
+                    let actual = row["candidate"][key].as_i64().unwrap();
+                    let base = row["control"][key].as_i64().unwrap();
+                    assert_eq!(row["delta"][key], actual - base, "{name}: {key}");
+                }
+                let size = |label: &str| row[label]["program"]["bytes"].as_i64().unwrap();
+                assert_eq!(row["delta"]["program_bytes"], size("candidate") - size("control"));
+            }
+            let staged = &pairs["scalar_path/reassign/17"];
+            for label in ["hand", "solidity"] {
+                assert!(staged[label]["execution_gas"].is_u64(), "{label}");
+            }
+        }
+
+        #[test]
         fn filtered_run_keeps_real_workloads_metadata_and_reference_pairs() {
             let result = report("affine");
             assert_eq!(result["schema"],1);
@@ -268,6 +351,24 @@ mod benchmark {
                 assert!(names.into_iter().eq(cases.keys().map(String::as_str)));
                 assert!(rows.windows(2).all(|w|
                     w[0]["excess"].as_i64().unwrap() >= w[1]["excess"].as_i64().unwrap()));
+            }
+        }
+
+        #[test]
+        fn runtime_reports_separate_incremental_costs_for_each_implementation() {
+            let result = report("decode/records/");
+            for implementation in ["mul", "hand", "solidity"] {
+                let pairs = &result[format!("{implementation}_pairs")];
+                for (action, control) in [("validate","forward"), ("reencode","validate"),
+                    ("middle","control_middle"), ("mutate","reencode")] {
+                    let name = format!("decode/records/{action}/6/65");
+                    let base = format!("decode/records/{control}/6/65");
+                    assert_eq!(pairs[&name]["relative_to"], base);
+                    for metric in ["execution_gas", "tx_gas", "steps", "peak_frame_bytes"] {
+                        let cost = |key: &str| result["cases"][key][implementation][metric].as_i64().unwrap();
+                        assert_eq!(pairs[&name]["delta"][metric], cost(&name) - cost(&base));
+                    }
+                }
             }
         }
 
