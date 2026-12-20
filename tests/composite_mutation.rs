@@ -202,6 +202,40 @@ mod streaming_records {
     }
 
     #[test]
+    fn modular_slices_preserve_snapshot_lengths_across_prefix_carries() {
+        let pool = (0..=255).collect::<Vec<u8>>();
+        let src = format!("struct R {{ address owner; uint n; bytes data; }}
+            struct Report {{ R[] current; R[] prior; bytes data; }}
+            uint n=callvalue()&255; uint w=(callvalue()>>8)&255;
+            uint x=(callvalue()>>16)&255; uint step=(callvalue()>>24)&255;
+            uint seed=(callvalue()>>32)&255; bytes pool={};
+            uint stride=(callvalue()>>40)&255;
+            R[] rows=R[](); R[] prior=R[](); bytes joined=0x; uint i=0;
+            while{{if(i==n){{break;}} if(i==n/3){{prior=rows;}} i=i+1;
+                if(i%stride==0){{bytes part=slice(pool,x,w-(step*i)%(w+1));
+                push(rows,R(self(),seed+i+len(part),part)); joined=concat(joined,part);}}
+            }}
+            if((callvalue()>>48)!=0){{halt len(rows)+len(prior)+len(joined);}}
+            halt Report(rows,prior,joined);", literal(&pool));
+        let code = compile(&src);
+        for (n,w,x,step,stride) in [(8usize,0usize,0usize,2usize,1usize),(7,255,1,0,2),
+            (11,213,3,17,1),(97,9,5,129,22),(255,2,2,1,255)] {
+            let input = (n | w<<8 | x<<16 | step<<24 | 255<<32 | stride<<40) as u128;
+            let mut joined = Vec::new();
+            let mut rows = Vec::new();
+            for i in (stride..=n).step_by(stride) {
+                let part = &pool[x..x+w-step*i%(w+1)];
+                rows.push(bytes(&[runtime::VM.to_vec(),word((255+i+part.len()) as u128),bytes(part)].concat()));
+                joined.extend_from_slice(part);
+            }
+            let saved = &rows[..n/3/stride];
+            let expected = bytes(&[sequence(&rows),sequence(saved),bytes(&joined)].concat());
+            assert_eq!(execute(&code,input), Returned(expected));
+            assert_eq!(execute(&code,input | 1<<48), Returned(word((rows.len()+saved.len()+joined.len()) as u128)));
+        }
+    }
+
+    #[test]
     fn edited_and_direct_rows_keep_native_prefixes_and_snapshots() {
         for (width, rounds, capture, stride) in [(0, 0, 0, 1), (20, 5, 2, 2), (33, 9, 4, 1), (256, 17, 9, 3)] {
             for edit in [false, true] {

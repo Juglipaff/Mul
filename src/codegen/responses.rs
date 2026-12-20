@@ -152,6 +152,91 @@ fn accumulation(tail: &mut [Stmt], data: Local) -> Option<(Local,u8,usize)> {
     (!analysis::escapes(&tail[offset+1..], &[data,input])).then_some((dst,opcode,offset+1))
 }
 
+fn simple_call(stmt: &Stmt) -> Option<(Local, Local, &[Value])> {
+    let Stmt::TupleDecl { bindings, value } = stmt else { return None };
+    let [ok, reply] = bindings.as_slice() else { return None };
+    let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value else { return None };
+    if !args[..2].iter().all(|v| matches!(v.value, Expr::Constant(_))) { return None; }
+    match &args[2].value {
+        Expr::Constant(_) => (),
+        Expr::Cast { value, .. } if mutation::scalar(value) => (),
+        _ => return None,
+    }
+    Some((*ok, *reply, args))
+}
+
+fn negated(v: &Value) -> Option<Local> {
+    let Expr::Unary { op: Token::Not, operand } = &v.value else { return None };
+    analysis::local(operand)
+}
+
+impl Generator<'_> {
+    pub(super) fn deferred_word(&self, body: &[Stmt]) -> Result<bool> {
+        let [first, second, Stmt::If { condition, then_body, else_branch: None }, rest @ ..] = body
+            else { return Ok(false) };
+        let Some((ok, data, args)) = simple_call(first) else { return Ok(false) };
+        let Some((next, ignored, more)) = simple_call(second) else { return Ok(false) };
+        let Expr::Binary { op: Token::Or, left, right, .. } = &condition.value else { return Ok(false) };
+        if negated(left) != Some(ok) || negated(right) != Some(next)
+            || analysis::escapes(rest, &[ok, next, ignored]) || analysis::escapes(std::slice::from_ref(second), &[ok, data])
+        { return Ok(false); }
+        let [Stmt::Revert(Some(Value { ty: Ty::Bytes, value: Expr::Constant(error), .. }))] = then_body.as_slice()
+            else { return Ok(false) };
+        let mut lowered = vec![first.clone()];
+        lowered.extend_from_slice(rest);
+        let plans = analyze(&mut lowered);
+        let Some(Plan { projection: Some(kind @ (Projection::Word | Projection::Boolean)), .. }) = plans.get(&data)
+            else { return Ok(false) };
+        let [_, aliases @ .., Stmt::Halt(Some(result))] = lowered.as_slice() else { return Ok(false) };
+        if !expressions::stackable(result) { return Ok(false); }
+        let a = &self.a;
+        let start = a.peak();
+        let len = u32::try_from(error.len())?;
+        let raw = start.checked_add(4).and_then(|n| n.checked_add(len)).context("error too large")?;
+        let mut scope = Scope::default();
+        scope.vars.insert(data, raw);
+        for stmt in aliases {
+            let Stmt::Decl { binding, value } = stmt else { return Ok(false) };
+            let Some(id) = analysis::local(value) else { return Ok(false) };
+            if !scope.vars.contains_key(&id) { return Ok(false); }
+            scope.vars.insert(*binding, raw);
+        }
+        let width = values::width(&result.ty).context("expected scalar result")?;
+        a.push_parts(&len.to_le_bytes(), error);
+        self.send_raw(&scope, args, 0, None)?;
+        a.pair(SCRATCH, 5, SWAP);
+        self.send_raw(&scope, more, 0, None)?;
+        let check = a.label();
+        let fail = a.label();
+        let success = a.label();
+        a.branch_top(check);
+        a.mark(fail);
+        a.pair(start, 4 + len, REVERT);
+        a.mark(check);
+        a.pair(SCRATCH + 4, 1, DUP);
+        a.branch_top(success);
+        a.jump(fail);
+        a.mark(success);
+        a.pair(SCRATCH, 4, DUP);
+        a.push(&[0; 28]);
+        let mut expected = [0; 32];
+        expected[3] = 32;
+        a.push(&expected);
+        a.op(EQ);
+        a.require_top();
+        if *kind == Projection::Boolean {
+            a.dup(raw, 32);
+            a.push_word(2);
+            a.op(LT);
+            a.require_top();
+        }
+        self.stack(&scope, result, width, 0)?;
+        a.pair(0, width, SWAP);
+        a.pair(0, width, RETURN);
+        Ok(true)
+    }
+}
+
 fn analyze_block(body: &mut Block, plans: &mut HashMap<Local,Plan>) {
     let mut i = 0;
     while i < body.len() {

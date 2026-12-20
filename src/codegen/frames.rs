@@ -228,7 +228,25 @@ impl Generator<'_> {
         Ok(())
     }
 
-    pub(super) fn scalar_loop(&self, f: &Function, plan: &ScalarLoop) -> Result<()> {
+    pub(super) fn terminal_loop(&self, program: &Program) -> Result<bool> {
+        let (value, op) = match program.body.as_slice() {
+            [Stmt::Halt(Some(v))] => (v, RETURN),
+            [Stmt::Revert(Some(v))] => (v, REVERT),
+            _ => return Ok(false),
+        };
+        let Expr::Call { target: Target::Function(id), args, .. } = &value.value else { return Ok(false) };
+        let Some(plan) = self.plans.loops.get(id) else { return Ok(false) };
+        if values::width(&value.ty) != Some(32) || !args.iter().all(expressions::stackable) {
+            return Ok(false);
+        }
+        let f = program.functions.iter().find(|f| f.id == *id).context("missing loop function")?;
+        self.arguments(&Scope::default(), args)?;
+        self.scalar_loop(f, plan)?;
+        self.a.pair(self.a.peak(), 32, op);
+        Ok(true)
+    }
+
+    fn scalar_loop(&self, f: &Function, plan: &ScalarLoop) -> Result<()> {
         let a = &self.a;
         let scope = Self::argument_scope(f);
         let head = a.label();
@@ -250,7 +268,6 @@ impl Generator<'_> {
         a.jump(head);
         a.mark(done);
         if plan.reduction.is_none() { self.stack(&scope,&plan.seed,32,0)?; }
-        self.return_scalar();
         Ok(())
     }
 
@@ -317,7 +334,9 @@ impl Generator<'_> {
             return self.emit_leaf(function);
         }
         if let Some(plan) = self.plans.loops.get(&function.id) {
-            return self.scalar_loop(function, plan);
+            self.scalar_loop(function, plan)?;
+            self.return_scalar();
+            return Ok(());
         }
         let mut scope = Scope {
             frame: Some(a.copy(LINK)),

@@ -70,7 +70,7 @@ fn trim_stmt(stmt: &mut Stmt) -> Flow {
     }
 }
 
-fn same_scalar(a: &Value, b: &Value) -> bool {
+pub(super) fn same_scalar(a: &Value, b: &Value) -> bool {
     if a.ty != b.ty { return false; }
     match (&a.value, &b.value) {
         (Expr::Local(x), Expr::Local(y)) => x == y,
@@ -101,7 +101,7 @@ fn same_increment(first: &Stmt, next: &Stmt) -> bool {
 
 fn repeatable(first: &Stmt, next: &Stmt) -> bool {
     if let Some((_, delta)) = increment(first) {
-        return matches!(delta.value, Expr::Binary { .. }) && same_increment(first, next);
+        return matches!(delta.value, Expr::Binary { .. } | Expr::Constant(_)) && same_increment(first, next);
     }
     fn branch(stmt: &Stmt) -> Option<(&Value, &Stmt, &Stmt)> {
         let Stmt::If { condition, then_body, else_branch: Some(other) } = stmt else { return None };
@@ -125,6 +125,15 @@ fn scale_increment(stmt: &mut Stmt, count: usize) {
         }
         Stmt::Assign { value, .. } => {
             let Expr::Binary { right, .. } = &mut value.value else { unreachable!() };
+            if let Expr::Constant(bytes) = &mut right.value {
+                let mut carry = 0u128;
+                for byte in bytes.iter_mut().rev() {
+                    carry += *byte as u128 * count as u128;
+                    *byte = carry as u8;
+                    carry >>= 8;
+                }
+                return;
+            }
             let mut bytes = vec![0; 32];
             bytes[24..].copy_from_slice(&(count as u64).to_be_bytes());
             let factor = Value { ty: Ty::Uint, value: Expr::Constant(bytes), origin: None };
@@ -210,6 +219,7 @@ fn forward_scalar(stmt: &mut Stmt, id: Local, value: &Value) -> bool {
 
 pub(super) fn forward_returns(body: &mut Block) {
     let Some(Stmt::Return(_)) = body.last() else { return };
+    fold_increments(body);
     let mut exit = body.pop().unwrap();
     while let Some(Stmt::Assign { target, value }) = body.last()
         && let Some(id) = analysis::local(target)

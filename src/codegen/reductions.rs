@@ -121,7 +121,36 @@ impl Asm {
         self.dup(scratch + 64, 4);
         self.push(&cursor.to_be_bytes());
         self.dup(scratch + 32, 4);
-        self.jump(hash);
+        let batch = self.label();
+        let tail = self.label();
+        self.dup(count, 32);
+        self.push_word(4);
+        self.op(LT);
+        self.branch_top(hash);
+        self.mark(batch);
+        for i in 0..4 {
+            if i != 0 { self.pair(range, 8, DUP); }
+            self.op(SHA3);
+            self.dup(cursor, 32);
+            self.push_word(1);
+            self.op(ADD);
+            self.pair(digest, 64, SWAP);
+        }
+        self.pair(range + 8, 256, POP);
+        self.dup(cursor, 32);
+        self.push_word(3);
+        self.op(ADD);
+        self.dup(count, 32);
+        self.op(GT);
+        self.branch_top(tail);
+        self.pair(range, 8, DUP);
+        self.jump(batch);
+        self.mark(tail);
+        self.dup(cursor, 32);
+        self.dup(count, 32);
+        self.op(GT);
+        let done = self.label();
+        self.branch_top(done);
         self.mark(next);
         self.pair(range, 8, DUP);
         self.mark(hash);
@@ -134,6 +163,7 @@ impl Asm {
         self.dup(count, 32);
         self.op(LT);
         self.branch_top(next);
+        self.mark(done);
         self.pair(scratch, 104, POP);
     }
 }
@@ -155,6 +185,10 @@ impl Generator<'_> {
     fn finite_sums(&self, index: Reg, sums: &[(Reg,u32)], done: Label) {
         let a = &self.a;
         let fallback = a.label();
+        a.dup(index, 32);
+        a.push_word(0);
+        a.op(EQ);
+        a.branch_top(done);
         a.dup(index, 32);
         a.push_word(80);
         a.op(SHR);

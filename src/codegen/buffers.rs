@@ -86,12 +86,49 @@ fn fold(v: &Value, prev: Option<&Stmt>) -> Option<Value> {
     None
 }
 
+fn expose_scalar_prefix(v: &mut Value, prev: Option<&Stmt>) {
+    if v.ty != Ty::Bytes { return; }
+    let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &mut v.value else { return };
+    if constant(&args[1]) != Some(0) { return; }
+    let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &mut args[0].value else { return };
+    let Some(init) = prior(&args[0], prev) else { return };
+    if matches!(&init.value, Expr::Cast { value, .. } if mutation::scalar(value)) {
+        args[0] = init.clone();
+    }
+}
+
+impl Generator<'_> {
+    pub(super) fn scalar_byte_prefix(&self, scope: &Scope, v: &Value) -> Result<Option<Reg>> {
+        let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &v.value else { return Ok(None) };
+        let [base, start, count] = args.as_slice() else { return Ok(None) };
+        if v.ty != Ty::Bytes || constant(start) != Some(0) || !stackable(count) { return Ok(None); }
+        let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &base.value else { return Ok(None) };
+        let Expr::Cast { value, .. } = &args[0].value else { return Ok(None) };
+        let Expr::Constant(suffix) = &args[1].value else { return Ok(None) };
+        if suffix.len() > 32 || !mutation::scalar(value) { return Ok(None); }
+        let width = values::width(&value.ty).context("scalar prefix")?;
+        let size = width + suffix.len() as u32;
+        let a = &self.a;
+        let result = a.copy(HP);
+        self.stack(scope, count, 32, 0)?;
+        a.load_word(result);
+        a.push_word(size + 1);
+        a.op(LT);
+        a.require_top();
+        self.stack(scope, value, width, 32)?;
+        a.push(suffix);
+        a.bump(32 + size);
+        Ok(Some(result))
+    }
+}
+
 fn simplify_block(body: &mut Block) {
     let mut prev = None;
     for stmt in body {
         match stmt {
             Stmt::Decl {value,..} | Stmt::Assign {value,..} | Stmt::Halt(Some(value)) | Stmt::Revert(Some(value)) => {
                 while let Some(next) = fold(value,prev) { *value=next; }
+                expose_scalar_prefix(value, prev);
             }
             Stmt::Block(b) | Stmt::While(b) => simplify_block(b),
             Stmt::If {condition,then_body,else_branch} => {
@@ -754,28 +791,34 @@ impl<'a> StridedRows<'a> {
         let (pos, stride) = split_binary(test.0, Token::Percent)?;
         let period = local(stride)?;
         if constant(test.1)? != 0 || local(pos)? != index || period == index || limit == index { return None; }
-        let [Stmt::Decl { binding, value }, selected @ ..] = selected else { return None };
+        let (value, call, chunk, selected) = match selected {
+            [Stmt::TupleDecl { bindings, value }, guard, rest @ ..] => {
+                let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value else { return None };
+                let [ok, reply] = bindings.as_slice() else { return None };
+                if !external::failure_guard(guard, *ok) || !args[..2].iter().all(mutation::scalar) { return None; }
+                (&args[2], Some(args.as_slice()), *reply, rest)
+            }
+            [Stmt::Decl { binding, value }, Stmt::TupleDecl { bindings, value: send }, guard, rest @ ..] => {
+                let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &send.value else { return None };
+                let [ok, reply] = bindings.as_slice() else { return None };
+                if !external::failure_guard(guard, *ok) || local(&args[2])? != *binding
+                    || !args[..2].iter().all(mutation::scalar) { return None; }
+                match rest {
+                    [Stmt::Assign { target, value: assigned }, after @ ..]
+                        if local(target) == Some(*binding) && local(assigned) == Some(*reply) =>
+                        (value, Some(args.as_slice()), *binding, after),
+                    _ => (value, Some(args.as_slice()), *reply, rest),
+                }
+            }
+            [Stmt::Decl { binding, value }, rest @ ..] => (value, None, *binding, rest),
+            _ => return None,
+        };
         let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &value.value else { return None };
         let [pool, offset, width] = args.as_slice() else { return None };
         let pool = local(pool)?;
         if value.ty != Ty::Bytes || !mutation::scalar(offset) || analysis::references(offset, index)
             || !stackable(width)
         { return None; }
-        let (call, chunk, selected) = match selected {
-            [Stmt::TupleDecl { bindings, value }, guard, rest @ ..] => {
-                let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value else { return None };
-                let [ok, reply] = bindings.as_slice() else { return None };
-                if !external::failure_guard(guard, *ok) || local(&args[2])? != *binding
-                    || !args[..2].iter().all(mutation::scalar) { return None; }
-                match rest {
-                    [Stmt::Assign { target, value }, after @ ..]
-                        if local(target) == Some(*binding) && local(value) == Some(*reply) =>
-                        (Some(args.as_slice()), *binding, after),
-                    _ => (Some(args.as_slice()), *reply, rest),
-                }
-            }
-            _ => (None, *binding, selected),
-        };
         let (insert, append, edits) = match selected {
             [push, append, edits @ ..] if resize(push, Builtin::Push).is_some() => (push, append, edits),
             [append, push] => (push, append, &[][..]),
@@ -904,14 +947,388 @@ impl Generator<'_> {
         Ok(())
     }
 
+    fn compact_rows(&self, plan: &StridedRows<'_>, fail: Label) -> Result<bool> {
+        if plan.call.is_some_and(|args| !matches!(&args[0].value, Expr::Constant(to) if external::is_identity(to))
+            || constant(&args[1]) != Some(0))
+        { return Ok(false); }
+        let Some(count_bound @ 1..=255) = plan.scalar_bound(plan.limit) else { return Ok(false) };
+        if plan.scalar_bound(plan.period).is_none_or(|n| n > 255) { return Ok(false); }
+        let size = u32::try_from(plan.source.len())?;
+        let Some(offset_bound) = constant(plan.offset).or_else(|| plan.scalar_bound(local(plan.offset)?))
+            else { return Ok(false) };
+        let width_bound = plan.width_bound().unwrap_or(size).min(size);
+        if offset_bound > size || width_bound > 255 { return Ok(false); }
+        let width_expr = plan.checked_width();
+        let Some((width, cut)) = split_binary(&width_expr, Token::Minus) else { return Ok(false) };
+        let Some((mul, _)) = split_binary(cut, Token::Percent) else { return Ok(false) };
+        let Some((trim, i)) = split_binary(mul, Token::Star) else { return Ok(false) };
+        let (Some(max_width), Some(factor)) = (local(width), local(trim)) else { return Ok(false) };
+        if local(i) != Some(plan.index) || plan.width_bound().is_none_or(|m| m > 255)
+            || plan.scalar_bound(factor).is_none_or(|m| m > 255)
+            || plan.fields.iter().any(|field| analysis::references(field, plan.chunk)
+                && !matches!(split_binary(field, Token::Plus), Some((left,right))
+                    if !analysis::references(left, plan.chunk) && local(right)==Some(plan.chunk)))
+        { return Ok(false); }
+        let a = &self.a;
+        let mut scope = Scope::default();
+        let init = |id| plan.scalars.iter().find(|(key, _)| *key == id).unwrap().1;
+        let raw = a.peak();
+        a.op(CALLVALUE);
+        let word = |v: &Value| -> Result<()> {
+            if let Some(lane) = abi_fold::input_byte(v) {
+                a.push(&[0; 31]);
+                a.pair(raw + lane, 1, DUP);
+                Ok(())
+            } else { self.stack(&Scope::default(), v, 32, 0) }
+        };
+        let empty = a.label();
+        let active = a.label();
+        word(init(plan.limit))?;
+        word(init(plan.period))?;
+        a.op(LT);
+        a.branch_top(empty);
+        word(init(plan.limit))?;
+        a.push_word(0);
+        a.op(GT);
+        a.branch_top(active);
+        a.mark(empty);
+        let zero = a.label();
+        let mut empty_at = raw + 32;
+        if let Some(test) = plan.summary {
+            if let Some((left,right)) = split_binary(test, Token::NotEq)
+                && constant(right) == Some(0)
+                && let Some((v,shift)) = split_binary(left, Token::Shr)
+                && matches!(v.value, Expr::Call { target: Target::Builtin(Builtin::CallValue), .. })
+                && let Some(bits @ 0..256) = constant(shift)
+            {
+                let mask = (BigUint::from(1u32) << bits) - 1u32;
+                let bytes = mask.to_bytes_be();
+                a.push_parts(&[0;32][bytes.len()..], &bytes);
+                a.op(GT);
+                a.branch_top(zero);
+                empty_at = raw;
+            } else { self.summary_branch(test, zero)?; }
+        }
+        a.push_parts(&12u32.to_le_bytes(), &[0; 12]);
+        a.pair(empty_at, 16, RETURN);
+        a.mark(zero);
+        a.push_parts(&[0;32], &[empty_at.to_be_bytes(),32u32.to_be_bytes()].concat());
+        a.op(RETURN);
+        a.mark(active);
+        a.push(&[0;96]);
+        let mut next = raw + 128;
+        for (id, v) in &plan.scalars {
+            word(v)?;
+            scope.vars.insert(*id, next);
+            next += 32;
+        }
+        let period = scope.vars[&plan.period];
+        let limit = scope.vars[&plan.limit];
+        let selected = a.label();
+        a.branch(period, selected);
+        a.jump(fail);
+        a.mark(selected);
+        let count = next;
+        let saved = count + 32;
+        a.dup(limit, 32);
+        a.dup(period, 32);
+        a.op(DIV);
+        a.dup(count, 32);
+        a.push_word(plan.divisor);
+        a.op(DIV);
+        let available = saved + 32;
+        a.push_word(size);
+        self.stack(&scope, plan.offset, 32, 0)?;
+        a.op(SUB);
+        let data = available + 32;
+        let index = data + 32;
+        let width = index + 32;
+        let payload = width + 32;
+        let source = payload + 32;
+        let output = source + size;
+        a.push_word(source);
+        self.stack(&scope, plan.offset, 32, 0)?;
+        a.op(ADD);
+        a.dup(period, 32);
+        a.dup(available, 32);
+        a.push_word(0);
+        scope.vars.insert(plan.index, index);
+        scope.vars.insert(plan.chunk, width);
+        a.push(plan.source);
+        let summary = a.label();
+        if let Some(test) = plan.summary { self.summary_branch(test, summary)?; }
+        let call = || {
+            if plan.call.is_some() {
+                let mut operands = [0; 52];
+                operands[19] = 4;
+                a.push(&operands);
+                a.dup(width, 4);
+                a.op(CALL);
+                a.require_top();
+            }
+        };
+        let step = || {
+            a.dup(index, 32);
+            a.dup(period, 32);
+            a.op(ADD);
+        };
+        let check = || -> Result<()> {
+            self.stack(&scope, &width_expr, 32, 0)?;
+            a.pair(width, 32, SWAP);
+            a.dup(width, 32);
+            a.op(LT);
+            a.branch_top(fail);
+            Ok(())
+        };
+        let fixed = 4 + plan.fields.iter().map(|v| values::width(&v.ty).unwrap()).sum::<u32>();
+        let bound = width_bound + fixed;
+        let total_bound = width_bound * count_bound;
+        let live_bound = count_bound * (bound + 4);
+        let stride = output;
+        let arena = stride + 32;
+        let table = arena + 32;
+        let end = table + 32;
+        let operands = end + 32;
+        let state = operands + 92;
+        let origin = state + 32;
+        let headers = origin + 32;
+        let workspace = headers + 32;
+        let n = scope.vars[&max_width];
+        let t = scope.vars[&factor];
+        let lanes = |input: [u32;8]| input.map(u32::to_be_bytes).concat();
+        a.dup(n, 32);
+        a.push_word(1);
+        a.op(ADD);
+        const INLINE: u32 = 8;
+        a.dup(count, 32);
+        a.push_word(INLINE+1);
+        a.op(ADD);
+        a.push_word(32);
+        a.op(MUL);
+        a.dup(arena, 32);
+        a.push_word(workspace);
+        a.op(ADD);
+        a.dup(count, 32);
+        a.dup(period, 32);
+        a.op(MUL);
+        a.push_word(224);
+        a.op(SHL);
+        a.dup(n, 32);
+        a.dup(t, 32);
+        a.push(&[0; 32]);
+        a.dup(count, 1);
+        a.push(&[0; 3]);
+        a.push(&(workspace-32).to_be_bytes());
+        a.push(&(workspace+32).to_be_bytes());
+        a.push(&32u32.to_be_bytes());
+        a.push(&[0; 4]);
+        a.dup(data, 4);
+        a.push(&[0; 4]);
+        a.dup(period,32);
+        a.push_word(1);
+        a.op(SUB);
+        a.pair(FRAME,32,SWAP);
+        a.pair(origin,32,POP);
+        a.dup(FRAME,4);
+        a.push(&lanes([0,0xff00_0000+fixed+4,32,32,0,fixed,0,0])[4..]);
+        a.dup(table, 32);
+        a.push_word(8);
+        a.op(ADD);
+        a.op(ADDRESS);
+        a.push(&u32::MAX.to_be_bytes());
+        a.dup(arena,4);
+        a.op(EXTCODECOPY);
+        a.push(&[0;4]);
+        a.row_prefix(count, Some(count_bound));
+        let head = a.label();
+        a.mark(head);
+        a.pair(operands,96,DUP);
+        a.dup(period,32);
+        a.op(ADD);
+        a.dup(stride,32);
+        a.op(MULMOD);
+        a.op(SUB);
+        a.push(&lanes([0,1,0,0,0,1,0,1]));
+        a.op(MUL);
+        a.dup(state,32);
+        let keep = u32::MAX;
+        a.push(&lanes([keep,keep,keep,keep,keep,0,keep,0]));
+        a.op(AND);
+        a.dup(origin,32);
+        a.op(ADD);
+        a.op(ADD);
+        a.pair(state,32,SWAP);
+        a.pair(state+8,4,DUP);
+        a.push(&32u32.to_be_bytes());
+        a.op(SWAP);
+        a.dup(state,32);
+        a.op(OR);
+        a.push_word(255);
+        a.op(AND);
+        a.dup(available,32);
+        a.op(GT);
+        a.branch_top(fail);
+        a.row_prefix(state-8, Some(bound));
+        let mut fields = scope.clone();
+        fields.vars.insert(plan.index, state-28);
+        for field in &plan.fields {
+            let size = values::width(&field.ty).unwrap();
+            if analysis::references(field, plan.chunk) {
+                let (left, _) = split_binary(field, Token::Plus).unwrap();
+                self.stack(&fields, left, 32, 0)?;
+                a.push(&[0;31]);
+                a.dup(state,1);
+                a.op(ADD);
+            } else {
+                self.stack(&fields, field, size, 0)?;
+            }
+        }
+        a.row_prefix(state, Some(width_bound));
+        a.pair(state+24, 8, DUP);
+        a.op(DUP);
+        if plan.call.is_some() {
+            let mut operands = [0; 52];
+            operands[19] = 4;
+            a.push(&operands);
+            a.dup(state, 4);
+            a.op(CALL);
+            a.require_top();
+            a.dup(headers,32);
+            a.push(&[0;29]);
+            a.pair(state+5,3,DUP);
+            a.op(ADD);
+            a.pair(HP,32,SWAP);
+            a.pop_top(36);
+        }
+        a.pair(state+4,1,DUP);
+        a.branch_top(head);
+        a.dup(arena,32);
+        a.push_word(workspace-32*(INLINE+1));
+        a.op(ADD);
+        a.pair(LINK,32,SWAP);
+        a.dup(state,32);
+        a.dup(LINK,4);
+        a.push(&32u32.to_be_bytes());
+        a.op(SWAP);
+        a.push(&[0;29]);
+        a.pair(state+5,3,DUP);
+        a.pair(SCRATCH,32,SWAP);
+        a.push(&[0;29]);
+        a.dup(saved,32);
+        a.push_word(32);
+        a.op(MUL);
+        a.push_word(workspace+5);
+        a.op(ADD);
+        a.push(&3u32.to_be_bytes());
+        a.op(DUP);
+        a.pair(LINK,32,SWAP);
+        a.dup(SCRATCH,32);
+        a.dup(count,32);
+        a.push_word(fixed+4);
+        a.op(MUL);
+        a.op(SUB);
+        a.pair(FRAME,32,SWAP);
+        a.dup(SCRATCH,32);
+        a.dup(LINK,32);
+        a.op(ADD);
+        a.dup(FRAME,32);
+        a.op(ADD);
+        a.push_word(12);
+        a.op(ADD);
+        a.pair(HP,32,SWAP);
+        a.row_prefix(HP, Some(12 + 2*live_bound + total_bound));
+        a.dup(table,4);
+        a.push(&4u32.to_be_bytes());
+        a.op(SWAP);
+        a.pair(workspace+32*(INLINE+1),32,DUP);
+        a.pair(state,32,SWAP);
+        a.dup(HP,32);
+        a.push_word(4);
+        a.op(ADD);
+        a.pair(HP,32,SWAP);
+        a.dup(headers,32);
+        a.dup(SCRATCH,32);
+        a.op(ADD);
+        a.push(&316u32.to_be_bytes());
+        a.op(POP);
+        a.row_prefix(saved,Some(count_bound));
+        a.dup(headers,4);
+        a.dup(LINK,4);
+        a.op(DUP);
+        a.row_prefix(FRAME,Some(total_bound));
+        let done = a.label();
+        a.dup(FRAME,32);
+        a.push_word(0);
+        a.op(EQ);
+        a.branch_top(done);
+        for i in 1..=INLINE {
+            a.pair(workspace+i*32+24,8,DUP);
+            a.op(DUP);
+        }
+        a.dup(count,32);
+        a.push_word(INLINE+1);
+        a.op(LT);
+        a.branch_top(done);
+        let copy = a.label();
+        a.mark(copy);
+        a.pair(state+24,8,DUP);
+        a.op(DUP);
+        a.pair(state+12,8,DUP);
+        a.op(DUP);
+        a.pair(state,32,SWAP);
+        a.dup(end,32);
+        a.op(LT);
+        a.branch_top(copy);
+        a.mark(done);
+        a.dup(table,4);
+        a.dup(HP,4);
+        a.op(RETURN);
+        if plan.summary.is_some() {
+            a.mark(summary);
+            a.pair(count, 64, DUP);
+            a.op(ADD);
+            let loop_ = a.label();
+            a.mark(loop_);
+            check()?;
+            a.dup(width, 32);
+            a.op(ADD);
+            if plan.call.is_some() {
+                a.dup(data, 4);
+                a.dup(width, 4);
+                a.op(DUP);
+                call();
+                a.push(&(output+32).to_be_bytes());
+                a.dup(width, 4);
+                a.op(POP);
+                a.pair(output+32, 4, POP);
+            }
+            step();
+            a.dup(available, 32);
+            a.pair(index, 64, SWAP);
+            a.pair(output+32, 64, POP);
+            a.dup(index, 32);
+            a.dup(limit, 32);
+            a.op(GT);
+            let done = a.label();
+            a.branch_top(done);
+            a.jump(loop_);
+            a.mark(done);
+            a.pair(output, 32, RETURN);
+        }
+        Ok(true)
+    }
+
     pub(super) fn strided_rows(&self, body: &[Stmt]) -> Result<bool> {
         let Some(plan) = StridedRows::parse(body) else { return Ok(false) };
         let a = &self.a;
         let mut scope = Scope::default();
         let fail = a.label();
-        self.guard_empty_batch(&plan)?;
-        let batch = self.collect_row_batch(&mut scope, &plan, fail)?;
-        self.emit_row_batch(&mut scope, &plan, batch)?;
+        if !self.compact_rows(&plan, fail)? {
+            a.reserve_prefix(ARGS);
+            self.guard_empty_batch(&plan)?;
+            let batch = self.collect_row_batch(&mut scope, &plan, fail)?;
+            self.emit_row_batch(&mut scope, &plan, batch)?;
+        }
         a.mark(fail);
         a.pair(0, 0, REVERT);
         Ok(true)

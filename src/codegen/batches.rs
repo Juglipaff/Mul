@@ -115,15 +115,15 @@ fn operand(v: &Value) -> bool {
     matches!(v.value,Expr::Local(_) | Expr::Constant(_))
 }
 
-struct Submission<'a> {
-    target: &'a Value,
-    amount: &'a Value,
+pub(super) struct Submission {
+    target: Value,
+    amount: Value,
     bubble: bool,
     exit: u8,
 }
 
-impl<'a> Submission<'a> {
-    fn parse(tail: &'a [Stmt]) -> Option<Self> {
+impl Submission {
+    fn parse(tail: &[Stmt]) -> Option<Self> {
         let [Stmt::TupleDecl {bindings,value},Stmt::If {condition,then_body,else_branch:None},end]=tail
             else {return None};
         let [status,data]=bindings.as_slice() else {return None};
@@ -145,13 +145,43 @@ impl<'a> Submission<'a> {
         if values::width(&result.ty)!=Some(32) || !matches!(raw.value,Expr::Local(k) if k==*data) {
             return None;
         }
-        Some(Self {target:&args[0],amount:&args[1],bubble,exit})
+        Some(Self {target:args[0].clone(),amount:args[1].clone(),bubble,exit})
+    }
+
+    pub(super) fn direct(tail: &[Stmt], id: Local) -> Option<Self> {
+        let call = Self::parse(tail)?;
+        let Stmt::TupleDecl { value, .. } = &tail[0] else { return None };
+        let Expr::Call { args, .. } = &value.value else { return None };
+        if !call.bubble || analysis::local(&args[2]) != Some(id)
+            || literal(&call.target).is_none() || literal(&call.amount).is_none()
+        { return None; }
+        Some(call)
+    }
+
+    pub(super) fn literal_call(&self, a: &Asm, start: u32, size: Option<Reg>, fixed: u32) {
+        a.push(literal(&self.target).unwrap());
+        a.push(literal(&self.amount).unwrap());
+        if let Some(size) = size { a.dup(size,4); }
+        else { a.push(&fixed.to_be_bytes()); }
+        a.op(CALL);
+        let success = a.label();
+        a.branch_top(success);
+        a.pair(SCRATCH,4,SWAP);
+        a.push(&start.to_be_bytes());
+        a.pair(HP+28,4,SWAP);
+        a.exit_reply_bytes(REVERT);
+        a.mark(success);
+        a.push(&[0;28]);
+        a.push_parts(&32u32.to_be_bytes(), &[0;28]);
+        a.op(EQ);
+        a.require_top();
+        a.pair(start+4,32,self.exit);
     }
 
     fn finish(&self, genr: &Generator<'_>, scope: &Scope, size: Reg, start: Reg) -> Result<()> {
         let a=&genr.a;
-        genr.stack(scope,self.target,20,1)?;
-        genr.stack(scope,self.amount,32,21)?;
+        genr.stack(scope,&self.target,20,1)?;
+        genr.stack(scope,&self.amount,32,21)?;
         a.dup(size,4);
         a.op(CALL);
         a.pair(SCRATCH, 5, SWAP);
@@ -295,45 +325,102 @@ impl Generator<'_> {
         let Some(shift) = literal(bits).and_then(number).filter(|&n| n < 224) else { return Ok(false) };
         let Some(tag) = literal(plan.encoded).and_then(number) else { return Ok(false) };
         let Some(other) = literal(plan.native).and_then(number) else { return Ok(false) };
-        if tag == 0 || tag >= other || !Self::supports_single_tail(&plan.packed) { return Ok(false); }
+        if tag == 0 || tag >= other || !matches!(source.value, Expr::Call {target:Target::Builtin(Builtin::CallValue),..})
+            || plan.fallback.ty != Ty::Bytes || !Self::supports_single_tail(&plan.packed) { return Ok(false); }
+        let Some(lane) = plan.params.iter().find(|(k,_)| *k == plan.count).and_then(|(_,v)| input_byte(v))
+            else { return Ok(false) };
+        let base = a.reg_group(plan.params.len() as u32);
+        let regs = std::array::from_fn(|_| a.reg());
+        let raw = a.peak();
         let fallback = a.label();
         let encoded = a.label();
-        let threshold = |n: usize, target| -> Result<()> {
-            let raw = num_bigint::BigUint::from(n) << shift;
-            let bytes = raw.to_bytes_be();
-            self.stack(&scope, source, 32, 0)?;
+        let output = literal(plan.fallback).unwrap();
+        let blank = Self::empty_single_tail(&plan.packed);
+        let fast_empty = lane == 31 && shift >= 8 && output == blank;
+        let threshold = |word: usize,target| {
+            let bytes = (num_bigint::BigUint::from(word) << shift).to_bytes_be();
             a.push_parts(&[0;32][bytes.len()..], &bytes);
             a.op(LT);
             a.branch_top(target);
-            Ok(())
         };
-        threshold(1, fallback)?;
-        threshold(other, encoded)?;
-        a.isolated(|| self.guarded_native(&plan, fallback))?;
-        a.mark(fallback);
-        self.emit_exit(&scope, Some(plan.fallback), RETURN)?;
+        a.op(CALLVALUE);
+        if fast_empty {
+            let nonempty = a.label();
+            let check = a.label();
+            a.branch_top(nonempty);
+            a.push(&[0]);
+            threshold(other,fallback);
+            a.jump(check);
+            a.mark(nonempty);
+            a.push(&[0]);
+            threshold(1,fallback);
+            a.op(CALLVALUE);
+            threshold(other,encoded);
+            a.mark(check);
+        } else {
+            threshold(1,fallback);
+            a.op(CALLVALUE);
+            threshold(other,encoded);
+        }
+        self.stack(&scope,plan.selector,32,0)?;
+        self.stack(&scope,plan.native,32,32)?;
+        a.op(EQ);
+        let native = a.label();
+        a.branch_top(native);
         a.mark(encoded);
+        a.op(CALLVALUE);
+        let live = a.label();
+        a.pair(raw+lane,1,DUP);
+        a.branch_top(live);
+        if fast_empty {
+            a.pair(raw,32,POP);
+            a.jump(fallback);
+        } else {
+            a.push_word(shift as u32);
+            a.op(SHR);
+            a.push_word(tag as u32);
+            a.op(EQ);
+            let empty = a.label();
+            a.branch_top(empty);
+            a.jump(fallback);
+            a.mark(empty);
+            a.push_parts(&(blank.len() as u32).to_le_bytes(),&blank);
+            a.pair(raw,blank.len() as u32+4,RETURN);
+        }
+        a.mark(native);
+        self.guarded_native(&plan,base,regs)?;
+        a.mark(fallback);
+        let len = u32::try_from(output.len())?;
+        a.push_parts(&len.to_le_bytes(), output);
+        a.pair(raw,len.checked_add(4).context("output too large")?,RETURN);
+        a.mark(live);
         self.guarded_single_tail(&plan.packed, Some((plan.selector, plan.encoded, fallback)))
     }
 
-    fn guarded_native(&self, plan: &GuardedBatch<'_>, fallback: Label) -> Result<()> {
+    fn guarded_native(&self, plan: &GuardedBatch<'_>, base: Reg, regs: [Reg;6]) -> Result<()> {
         let a = &self.a;
+        let [index,data,width,output,size,total] = regs;
         let mut scope = Scope::default();
         for (_, value) in &plan.params { self.stack(&scope, value, 32, 0)?; }
-        let base = a.store_words(plan.params.len() as u32);
+        let params = plan.params.len() as u32*32;
+        a.pair(base,params,SWAP);
+        a.pop_top(params);
         for (pos, (id, _)) in plan.params.iter().enumerate() {
             scope.vars.insert(*id, base + 32 * pos as u32);
         }
         let count = scope.vars[&plan.count];
-        let index = a.num(1);
         scope.vars.insert(plan.index, index);
+        a.push_word(1);
+        a.store(index);
         let start = scope.vars[&plan.start];
-        let data = a.bin(HP, ADD, start);
-        let width = a.reg();
+        a.dup(HP,32);
+        a.dup(start,32);
+        a.op(ADD);
+        a.store(data);
         let fixed = 4 + plan.fields.iter().map(|field| values::width(&field.ty).unwrap()).sum::<u32>();
         a.push(plan.source);
         a.bump(plan.source.len() as u32);
-        let output = a.copy(HP);
+        a.set(output,HP);
         a.push_prefix(count);
         a.bump(4);
         let head = a.label();
@@ -352,8 +439,14 @@ impl Generator<'_> {
         a.op(GT);
         let failed = a.label();
         a.branch_top(failed);
-        let size = a.add(width, fixed);
-        let total = a.add(size, 4);
+        a.dup(width,32);
+        a.push_word(fixed);
+        a.op(ADD);
+        a.store(size);
+        a.dup(size,32);
+        a.push_word(4);
+        a.op(ADD);
+        a.store(total);
         a.push_prefix(size);
         let mut depth = 4;
         for field in &plan.fields {
@@ -374,14 +467,10 @@ impl Generator<'_> {
         a.mark(failed);
         a.pair(0, 0, REVERT);
         a.mark(done);
-        self.stack(&scope, plan.selector, 32, 0)?;
-        self.stack(&scope, plan.native, 32, 32)?;
-        a.op(EQ);
-        let send = a.label();
-        a.branch_top(send);
-        a.jump(fallback);
-        a.mark(send);
-        let total = a.bin(HP, SUB, output);
+        a.dup(HP,32);
+        a.dup(output,32);
+        a.op(SUB);
+        a.store(total);
         a.dup(output, 4);
         a.dup(total, 4);
         a.op(RETURN);

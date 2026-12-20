@@ -114,6 +114,8 @@ struct SelectedTails<'a> {
     selector: Option<[u8; 4]>,
     op: u8,
     hash: bool,
+    send: Option<batches::Submission>,
+    override_field: Option<(usize, Value, Value)>,
 }
 
 fn skipped_residue(value: &Value, id: Local) -> Option<(u32,u32)> {
@@ -141,10 +143,31 @@ impl<'a> SelectedTails<'a> {
             steps.pop();
             Some(filter)
         } else { None };
+        let mut override_field = None;
+        if let [.., Stmt::Decl { binding, .. }, Stmt::If { condition, then_body, else_branch: None }] = steps.as_slice()
+            && let [Stmt::Assign { target, value }] = then_body.as_slice()
+            && analysis::local(target) == Some(*binding)
+            && mutation::scalar(condition) && mutation::scalar(value)
+        {
+            let field = fields.iter().position(|v| analysis::local(v) == Some(*binding))?;
+            if fields.iter().enumerate().any(|(i,v)| i!=field && references(v,*binding)) { return None; }
+            override_field = Some((field,condition.clone(),value.clone()));
+            steps.pop();
+        }
         let count = batch_count(prefix,&steps)?;
+        let mut send = None;
         let (plan, hash) = if let Some(plan) = VariableRecord::parse(fields,rest,id) {
             if plan.guard.is_some() { return None; }
             (plan,false)
+        } else if matches!(rest, [Stmt::TupleDecl { .. }, ..] | [Stmt::Decl { .. }, Stmt::TupleDecl { .. }, ..]) {
+            let mut tail = rest.to_vec();
+            let (Slot::Tuple(slots),selector) = consumer(&mut tail,id)? else { return None };
+            let (input,call) = match tail.as_slice() {
+                [Stmt::Decl { binding, value }, rest @ ..] if analysis::local(value) == Some(id) => (*binding,rest),
+                rest => (id,rest),
+            };
+            send = Some(batches::Submission::direct(call,input)?);
+            (VariableRecord::from_fields(fields,&slots,selector,Destination::Exit(RETURN))?,false)
         } else {
             let [last] = rest else { return None };
             let (result, op) = exit(last)?;
@@ -206,8 +229,40 @@ impl<'a> SelectedTails<'a> {
             });
             if !valid || nodes > 64 { return None; }
         }
-        Some(Self { lanes, count, index: *index, filter, data, start, length, fields,
-            tail: plan.bytes, selector: plan.selector, op, hash })
+        if let Some((field,condition,replacement)) = &mut override_field {
+            if *field == plan.bytes || fields[*field].ty != Ty::Uint || !matches!(fields[*field].value,Expr::Binary { .. }) {
+                return None;
+            }
+            for value in [condition,replacement] {
+                substitute(value,&replacements);
+                let mut valid = true;
+                analysis::visit(value, &mut |expr| {
+                    if let Expr::Local(id) = expr { valid &= id == index || lanes.iter().any(|(key,_)| key==id); }
+                });
+                if !valid { return None; }
+            }
+        }
+        let mut plan = Self { lanes, count, index: *index, filter, data, start, length, fields,
+            tail: plan.bytes, selector: plan.selector, op, hash, send, override_field };
+        if (plan.send.is_some() || plan.override_field.is_some())
+            && (plan.filter.is_some() || plan.modular_width().is_none()) { return None; }
+        if let Some((width,trim)) = plan.modular_width() {
+            plan.lanes.sort_by_key(|(id,_)| if *id == width { 0 } else if *id == trim { 1 } else { 2 });
+        }
+        Some(plan)
+    }
+
+    fn modular_width(&self) -> Option<(Local,Local)> {
+        let (width,cut) = operands(&self.length,Token::Minus)?;
+        let (factor,divisor) = operands(cut,Token::Percent)?;
+        let (trim,index) = operands(factor,Token::Star)?;
+        let (base,one) = operands(divisor,Token::Plus)?;
+        let width = analysis::local(width)?;
+        let trim = analysis::local(trim)?;
+        if analysis::local(index) != Some(self.index) || analysis::local(base) != Some(width)
+            || small(one)? != 1 || ![trim,width].iter().all(|id| self.lanes.iter().any(|(key,_)| key == id))
+        { return None; }
+        Some((width,trim))
     }
 
     fn width(&self) -> u32 {
@@ -237,7 +292,118 @@ impl Generator<'_> {
             self.consecutive_entry(plan)?;
             return Ok(true);
         }
+        if self.literal_tails(body)? { return Ok(true); }
         self.guarded_single_tail(body,None)
+    }
+
+    fn literal_tails(&self, body: &[Stmt]) -> Result<bool> {
+        let [prefix @ ..,Stmt::While(entries),last] = body else { return Ok(false) };
+        let Some((value,op)) = exit(last) else { return Ok(false) };
+        let Expr::Call { target: Target::Encode { slots,selector },args,.. } = &value.value
+            else { return Ok(false) };
+        let [Slot::Array(elem,None)] = slots.as_slice() else { return Ok(false) };
+        let Slot::Tuple(slots) = elem.as_ref() else { return Ok(false) };
+        let Some(RecordLoop { at,id,fields,steps }) = RecordLoop::parse(&Scope::default(),prefix,entries)
+            else { return Ok(false) };
+        let Some(count) = batch_count(prefix,&steps) else { return Ok(false) };
+        let Some(Stmt::Decl { binding:index,.. }) = prefix.last() else { return Ok(false) };
+        if !elem.dynamic() || analysis::local(&args[0]) != Some(id)
+            || at != steps.len() || !matches!(steps.get(1),Some(Stmt::Assign{..}))
+        { return Ok(false); }
+        let mut inputs = Vec::new();
+        for stmt in prefix {
+            let Stmt::Decl { binding,value } = stmt else { return Ok(false) };
+            if *binding == id || binding == index { continue; }
+            let Some(byte) = input_byte(value) else { return Ok(false) };
+            inputs.push((*binding,byte));
+        }
+        if !inputs.iter().any(|(key,_)| *key == count) { return Ok(false); }
+        let facts = SliceFacts { prefix, steps:&steps };
+        let mut vars = Vec::new();
+        for stmt in &steps[2..] {
+            let checked = facts.checked_step(stmt);
+            let Stmt::Decl { binding,value } = checked.as_ref().unwrap_or(stmt) else { return Ok(false) };
+            if !mutation::scalar(value) { return Ok(false); }
+            let mut value = value.clone();
+            substitute(&mut value,&vars);
+            let mut nodes = 0;
+            analysis::visit(&value, &mut |_| nodes+=1);
+            if nodes > 48 { return Ok(false); }
+            vars.push((*binding,value));
+        }
+        let mut fields = fields.to_vec();
+        for field in &mut fields {
+            resolve(field,&HashMap::new());
+            if literal(field).is_none() && !mutation::scalar(field) { return Ok(false); }
+            substitute(field,&vars);
+        }
+        let mut layout = Layout { data:Vec::new(),words:Vec::new() };
+        if layout.fields(slots,&fields,&[]).is_none() || layout.len()? > 65536
+            || !layout.words.windows(2).all(|w| w[0].0 < w[1].0) { return Ok(false); }
+        let a = &self.a;
+        let raw = a.peak();
+        let mut scope = Scope::default();
+        a.op(CALLVALUE);
+        for (pos,(id,lane)) in inputs.iter().enumerate() {
+            a.push(&[0;31]);
+            a.pair(raw+lane,1,DUP);
+            scope.vars.insert(*id,raw+32+pos as u32*32);
+        }
+        let count = scope.vars[&count];
+        let cursor = raw+32+inputs.len() as u32*32;
+        let offset = cursor+32;
+        let stop = offset+32;
+        let length = stop+32;
+        let total = length+32;
+        let out = total+32;
+        let width = layout.len()?;
+        let header = if selector.is_some() { 68 } else { 64 };
+        scope.vars.insert(*index,cursor);
+        a.push_word(1);
+        a.dup(count,32);
+        a.push_word(32);
+        a.op(MUL);
+        a.dup(count,32);
+        a.push_word(32+width);
+        a.op(MUL);
+        a.dup(stop,32);
+        a.push_word(header);
+        a.op(ADD);
+        a.dup(length,32);
+        a.push_word(4);
+        a.op(ADD);
+        a.push_length(length);
+        if let Some(sig) = selector { a.push(sig); }
+        a.push_word(32);
+        a.dup(count,32);
+        let nonempty = a.label();
+        a.dup(count,1);
+        a.branch_top(nonempty);
+        a.pair(out,header+4,op);
+        a.mark(nonempty);
+        a.uniform_offsets(offset,stop,width);
+        let row = a.label();
+        a.mark(row);
+        layout.emit(self,&scope,0)?;
+        a.dup(cursor,32);
+        a.push_word(1);
+        a.op(ADD);
+        a.pair(cursor,32,SWAP);
+        a.dup(count,32);
+        a.op(LT);
+        a.branch_top(row);
+        a.push(&out.to_be_bytes());
+        a.dup(total,4);
+        a.op(op);
+        Ok(true)
+    }
+
+    pub(super) fn empty_single_tail(body: &[Stmt]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if let Some(sig) = SelectedTails::parse(body).unwrap().selector { bytes.extend(sig); }
+        bytes.extend(word(32));
+        bytes.extend(word(0));
+        bytes
     }
 
     pub(in crate::codegen) fn supports_single_tail(body: &[Stmt]) -> bool {
@@ -276,45 +442,32 @@ impl Generator<'_> {
         let mut scope = Scope::default();
         let header = if plan.selector.is_some() { 68u32 } else { 64 };
         let count_byte = plan.lanes.iter().find(|(id,_)| *id == plan.count).unwrap().1;
-        let live = a.label();
-        a.op(CALLVALUE);
-        if matches!(plan.filter,Some((_,1))) {
-            a.push_word(1);
-            a.push(&[0;31]);
-            a.pair(raw+count_byte,1,DUP);
-            a.op(LT);
-        } else {
-            a.pair(raw+count_byte,1,DUP);
+        if guard.is_none() {
+            a.op(CALLVALUE);
+            let live = a.label();
+            if matches!(plan.filter,Some((_,1))) {
+                a.push_word(1);
+                a.push(&[0;31]);
+                a.pair(raw+count_byte,1,DUP);
+                a.op(LT);
+            } else {
+                a.pair(raw+count_byte,1,DUP);
+            }
+            a.branch_top(live);
+            let empty = raw+32;
+            if !plan.hash { a.push(&header.to_le_bytes()); }
+            plan.header(a);
+            a.push_word(0);
+            if let Some(call) = &plan.send {
+                call.literal_call(a,empty,None,header);
+            } else if plan.hash {
+                a.pair(empty,header,SHA3);
+                a.pair(empty+header,32,plan.op);
+            } else {
+                a.pair(empty,header+4,plan.op);
+            }
+            a.mark(live);
         }
-        a.branch_top(live);
-        let empty = if let Some((selector, encoded, fallback)) = guard
-            && let Expr::Binary { op: Token::Shr, left, right, .. } = &selector.value
-            && matches!(left.value, Expr::Call { target: Target::Builtin(Builtin::CallValue), .. })
-            && literal(right).and_then(number).is_some_and(|shift| shift < 256)
-        {
-            let selected = a.label();
-            self.stack(&scope, right, 32, 32)?;
-            a.op(SHR);
-            self.stack(&scope, encoded, 32, 32)?;
-            a.op(EQ);
-            a.branch_top(selected);
-            a.jump(fallback);
-            a.mark(selected);
-            raw
-        } else {
-            select(Some(raw+32),0)?;
-            raw+32
-        };
-        if !plan.hash { a.push(&header.to_le_bytes()); }
-        plan.header(a);
-        a.push_word(0);
-        if plan.hash {
-            a.pair(empty,header,SHA3);
-            a.pair(empty+header,32,plan.op);
-        } else {
-            a.pair(empty,header+4,plan.op);
-        }
-        a.mark(live);
         let data = raw + 32;
         a.push(plan.data);
         let mut top = data + plan.data.len() as u32;
@@ -341,20 +494,47 @@ impl Generator<'_> {
         a.op(SUB);
         let limit = top+32;
         top += 64;
-        if plan.filter.is_none() {
+        if plan.filter.is_none() && plan.send.is_none() && plan.override_field.is_none() {
             let many = a.label();
             a.push_word(1);
             a.dup(count,32);
             a.op(LT);
             a.branch_top(many);
             scope.vars.insert(plan.index,count);
-            self.stack(&scope,&plan.length,32,0)?;
+            if let Some((width, trim)) = plan.modular_width() {
+                a.dup(scope.vars[&width],32);
+                a.dup(scope.vars[&trim],32);
+                a.dup(scope.vars[&width],32);
+                a.push_word(1);
+                a.op(ADD);
+                a.op(MOD);
+                a.op(SUB);
+            } else {
+                self.stack(&scope,&plan.length,32,0)?;
+            }
             let len = top;
             a.dup(len,32);
             a.dup(limit,32);
             a.op(LT);
             a.require_top();
             select(Some(len+32),0)?;
+            if plan.modular_width().is_some() && !plan.hash {
+                let nonzero = a.label();
+                a.dup(len,1);
+                a.branch_top(nonzero);
+                let frame = header + 64 + plan.width();
+                a.push(&frame.to_le_bytes());
+                plan.header(a);
+                a.push_word(1);
+                a.push_word(32);
+                for (i,field) in plan.fields.iter().enumerate() {
+                    if i == plan.tail { a.push_word(plan.width()); }
+                    else { self.stack(&scope,field,32,i as u32*32)?; }
+                }
+                a.push_word(0);
+                a.pair(len+32,frame+4,plan.op);
+                a.mark(nonzero);
+            }
             a.push_word(0);
             a.dup(len,32);
             a.op(SUB);
@@ -392,14 +572,22 @@ impl Generator<'_> {
         }
         let selected = if let Some((period,residue)) = plan.filter {
             a.dup(count,32);
-            a.dup(count,32);
-            if residue != 0 { a.push_word(period-residue); a.op(ADD); }
-            a.push_word(period);
-            a.op(DIV);
-            a.op(SUB);
+            if residue == 1 {
+                a.push_word(period-1);
+                a.op(MUL);
+                a.push_word(period);
+                a.op(DIV);
+            } else {
+                a.dup(count,32);
+                if residue != 0 { a.push_word(period-residue); a.op(ADD); }
+                a.push_word(period);
+                a.op(DIV);
+                a.op(SUB);
+            }
             top += 32;
             top-32
         } else { count };
+        if self.compact_tails(&plan,&mut scope,top,selected,ptr,limit,header,guard)? { return Ok(true); }
         let index = top;
         scope.vars.insert(plan.index,index);
         let len = index+32;
@@ -525,6 +713,283 @@ impl Generator<'_> {
             a.dup(end,32);
             a.push_word(out);
             a.op(SUB);
+            a.pair(SCRATCH,32,SWAP);
+            a.push(&out.to_be_bytes());
+            a.dup(SCRATCH,4);
+            a.op(plan.op);
+        }
+        Ok(true)
+    }
+
+    fn uniform_selection(&self, plan: &SelectedTails<'_>, scope: &mut Scope, top: Reg, selected: Reg,
+                         ptr: Reg, limit: Reg, width: Reg, header: u32, steps: &[u32]) -> Result<()> {
+        let a = &self.a;
+        let count = scope.vars[&plan.count];
+        let stop = top;
+        let index = stop+32;
+        let pad = index+32;
+        let stride = pad+32;
+        let cursor = stride+32;
+        let end = cursor+32;
+        let len = end+32;
+        let total = len+32;
+        let out = total+32;
+        scope.vars.insert(plan.index,index);
+        a.dup(width,32);
+        a.dup(limit,32);
+        a.op(LT);
+        a.require_top();
+        a.dup(count,32);
+        a.push_word(1);
+        a.op(SUB);
+        a.push_word(2);
+        a.push_word(0);
+        a.dup(width,32);
+        a.op(SUB);
+        a.push_word(31);
+        a.op(AND);
+        a.dup(width,32);
+        a.dup(pad,32);
+        a.op(ADD);
+        a.push_word(plan.width()+32);
+        a.op(ADD);
+        a.dup(selected,32);
+        a.push_word(32);
+        a.op(MUL);
+        a.dup(selected,32);
+        a.dup(stride,32);
+        a.op(MUL);
+        a.dup(cursor,32);
+        a.op(ADD);
+        a.dup(end,32);
+        a.push_word(header);
+        a.op(ADD);
+        a.dup(len,32);
+        a.push_word(4);
+        a.op(ADD);
+        a.push_length(len);
+        plan.header(a);
+        a.dup(selected,32);
+        let offsets = a.label();
+        a.mark(offsets);
+        a.pair(stride,64,DUP);
+        a.op(ADD);
+        a.pair(cursor,32,SWAP);
+        a.pair(cursor,64,DUP);
+        a.op(LT);
+        a.branch_top(offsets);
+        let rows = a.label();
+        let done = a.label();
+        a.mark(rows);
+        for (i,_) in steps.iter().enumerate() {
+            self.single_tail_row(scope,plan,ptr,width,pad)?;
+            let step = steps[(i+1)%steps.len()];
+            a.dup(index,32);
+            a.push_word(step);
+            a.op(ADD);
+            a.pair(index,32,SWAP);
+            a.dup(if step == 1 { count } else { stop },32);
+            a.op(LT);
+            if i+1 == steps.len() { a.branch_top(rows); }
+            else {
+                let next = a.label();
+                a.branch_top(next);
+                a.jump(done);
+                a.mark(next);
+            }
+        }
+        a.mark(done);
+        a.push(&out.to_be_bytes());
+        a.dup(total,4);
+        a.op(plan.op);
+        Ok(())
+    }
+
+    fn compact_tails(&self, plan: &SelectedTails<'_>, scope: &mut Scope, top: u32, selected: Reg,
+                     ptr: Reg, limit: Reg, header: u32, guard: Option<(&Value, &Value, Label)>) -> Result<bool> {
+        let Some((width, trim)) = plan.modular_width() else { return Ok(false) };
+        let increments = match plan.filter {
+            None => vec![1],
+            Some((period,1)) if period <= 4 => {
+                let mut steps = vec![1; period as usize-1];
+                steps[0] = 2;
+                steps
+            }
+            _ => return Ok(false),
+        };
+        let a = &self.a;
+        let divisor = top;
+        let size = divisor+32;
+        let operands = size+32;
+        let state = operands+92;
+        let index = state-28;
+        let out = state+32;
+        let base = out+4+header;
+        let remaining = state+28;
+        let max = u32::MAX;
+        let offset = 0x00ff_ffff;
+        let width = scope.vars[&width];
+        let trim = scope.vars[&trim];
+        if plan.filter.is_some() && !plan.hash {
+            let variable = a.label();
+            a.dup(trim,1);
+            a.branch_top(variable);
+            self.uniform_selection(plan,scope,top,selected,ptr,limit,width,header,&increments)?;
+            a.mark(variable);
+        }
+        scope.vars.insert(plan.index,index);
+        a.dup(width,32);
+        a.push_word(1);
+        a.op(ADD);
+        a.dup(selected,32);
+        a.push_word(32);
+        a.op(MUL);
+        if trim == width+32 { a.pair(width,64,DUP); }
+        else { a.dup(width,32); a.dup(trim,32); }
+        a.push(&[0;36]);
+        a.dup(ptr,4);
+        a.push(&[0;12]);
+        a.push(&(base-32).to_be_bytes());
+        a.dup(selected,1);
+        a.dup(size,3);
+        a.push(&[0;4]);
+        plan.header(a);
+        a.dup(selected,32);
+        let head = a.label();
+        let done = a.label();
+        a.dup(size,32);
+        a.push_word(base);
+        a.op(GT);
+        let large = a.label();
+        a.branch_top(large);
+        a.push(&0u32.to_be_bytes());
+        a.dup(size,4);
+        a.op(DUP);
+        a.jump(head);
+        a.mark(large);
+        let fill = a.label();
+        a.mark(fill);
+        a.dup(index,32);
+        a.push_word(1);
+        a.op(ADD);
+        a.pair(index,32,SWAP);
+        a.dup(index,32);
+        a.dup(selected,32);
+        a.op(LT);
+        a.branch_top(fill);
+        a.push_word(0);
+        a.pair(index,32,SWAP);
+        a.push_word(base);
+        a.dup(size,32);
+        a.op(ADD);
+        a.pair(SCRATCH,32,SWAP);
+        a.dup(SCRATCH,4);
+        a.push(&64u32.to_be_bytes());
+        a.op(POP);
+        a.mark(head);
+        for (i, &step) in increments.iter().enumerate() {
+            a.pair(operands,96,DUP);
+            a.push_word(step);
+            a.op(ADD);
+            a.dup(divisor,32);
+            a.op(MULMOD);
+            a.op(SUB);
+            a.push(&lanes([0,1,0,0,max,max,0,1]));
+            a.op(MUL);
+            a.dup(state,32);
+            a.push(&lanes([max,0,max,0,0,0,max,max]));
+            a.op(AND);
+            a.push(&lanes([step,0,0,0,LINK,256,31,0xff00_0000 + plan.width()+63]));
+            a.op(ADD);
+            a.op(ADD);
+            a.push(&lanes([max,max,max,max,max,31,max,max-31]));
+            a.op(AND);
+            a.pair(state,32,SWAP);
+            a.push_word(offset);
+            a.op(AND);
+            a.pair(state+24,4,DUP);
+            a.push(&32u32.to_be_bytes());
+            a.op(SWAP);
+            a.push_word(0);
+            a.op(AND);
+            a.push(&[0;28]);
+            a.pair(state+4,4,DUP);
+            a.op(OR);
+            a.dup(limit,32);
+            a.op(LT);
+            a.require_top();
+            for (j, field) in plan.fields.iter().enumerate() {
+                if j == plan.tail { a.push_word(plan.width()); }
+                else if let Some((k,condition,replacement)) = &plan.override_field && *k == j {
+                    let replace = a.label();
+                    let next = a.label();
+                    self.stack(scope,condition,1,32*j as u32)?;
+                    a.branch_top(replace);
+                    self.stack(scope,field,32,32*j as u32)?;
+                    a.jump(next);
+                    a.mark(replace);
+                    self.stack(scope,replacement,32,32*j as u32)?;
+                    a.mark(next);
+                } else { self.stack(scope,field,32,32*j as u32)?; }
+            }
+            a.push(&[0;28]);
+            a.pair(state+4,12,DUP);
+            a.op(DUP);
+            a.pair(state+16,8,DUP);
+            a.op(DUP);
+            a.pair(remaining,1,DUP);
+            if i+1 == increments.len() { a.branch_top(head); }
+            else {
+                let next = a.label();
+                a.branch_top(next);
+                a.jump(done);
+                a.mark(next);
+            }
+        }
+        a.mark(done);
+        a.push(&[0;29]);
+        a.dup(state,3);
+        a.push_word(header);
+        a.op(ADD);
+        a.pair(SCRATCH,32,SWAP);
+        if let Some((selector, encoded, fallback)) = guard {
+            let yes = a.label();
+            self.stack(scope,selector,32,0)?;
+            self.stack(scope,encoded,32,32)?;
+            a.op(EQ);
+            a.branch_top(yes);
+            a.dup(SCRATCH,32);
+            a.push_word(out+68-a.peak());
+            a.op(ADD);
+            a.pair(SCRATCH,32,SWAP);
+            a.push(&a.peak().to_be_bytes());
+            a.dup(SCRATCH,4);
+            a.op(POP);
+            a.jump(fallback);
+            a.mark(yes);
+        }
+        if let Some(call) = &plan.send {
+            a.dup(SCRATCH,32);
+            a.push_word(out+4);
+            a.op(ADD);
+            a.pair(LINK,32,SWAP);
+            a.dup(LINK,4);
+            a.push(&64u32.to_be_bytes());
+            a.op(POP);
+            call.literal_call(a,out,Some(SCRATCH),0);
+            return Ok(true);
+        }
+        if plan.hash {
+            plan.finish(a,out+4,SCRATCH);
+            a.pair(SCRATCH,32,SWAP);
+            a.pair(SCRATCH,32,plan.op);
+        } else {
+            for i in (1..4).rev() { a.pair(SCRATCH+28+i,1,DUP); }
+            a.push(&[0]);
+            a.pair(out,4,SWAP);
+            a.dup(SCRATCH,32);
+            a.push_word(4);
+            a.op(ADD);
             a.pair(SCRATCH,32,SWAP);
             a.push(&out.to_be_bytes());
             a.dup(SCRATCH,4);
@@ -1351,25 +1816,37 @@ impl SliceFrame {
             a.dup(total, 4);
             a.op(op);
         };
-        a.push_length(size);
+        if output.is_some() {
+            a.dup(size, 1);
+            a.pair(size + 30, 1, DUP);
+            a.pair(size + 29, 1, DUP);
+            a.push(&[0]);
+        } else {
+            a.push_length(size);
+        }
         if let Some(sig) = selector { a.push(&sig); }
         a.push_word(32);
         a.dup(count, 32);
         let offsets = a.label();
         a.mark(offsets);
-        a.dup(cursor, 32);
-        a.dup(stride, 32);
+        a.pair(stride, 64, DUP);
         a.op(ADD);
         a.pair(cursor, 32, SWAP);
-        a.dup(cursor, 32);
-        a.dup(stop, 32);
+        if stop == cursor + 32 {
+            a.pair(cursor, 64, DUP);
+        } else {
+            a.dup(cursor, 32);
+            a.dup(stop, 32);
+        }
         a.op(LT);
         a.branch_top(offsets);
         let empty_rows = a.label();
-        a.dup(len, 32);
-        a.push_word(0);
-        a.op(EQ);
-        a.branch_top(empty_rows);
+        if output.is_none() {
+            a.dup(len, 32);
+            a.push_word(0);
+            a.op(EQ);
+            a.branch_top(empty_rows);
+        }
         let rows = a.label();
         a.mark(rows);
         a.dup(current, 32);
@@ -1391,19 +1868,28 @@ impl SliceFrame {
         a.push(&pad.to_be_bytes());
         a.dup(pad, 4);
         a.op(DUP);
-        a.dup(current, 32);
-        a.dup(end, 32);
+        if end == current + 32 {
+            a.pair(current, 64, DUP);
+        } else {
+            a.dup(current, 32);
+            a.dup(end, 32);
+        }
         a.op(LT);
         a.branch_top(rows);
         finish();
+        if output.is_some() { return; }
         a.mark(empty_rows);
         a.dup(current, 32);
         a.push_word(1);
         a.op(ADD);
         a.pair(current, 32, SWAP);
         a.push(&[word(64), word(0)].concat());
-        a.dup(current, 32);
-        a.dup(end, 32);
+        if end == current + 32 {
+            a.pair(current, 64, DUP);
+        } else {
+            a.dup(current, 32);
+            a.dup(end, 32);
+        }
         a.op(LT);
         a.branch_top(empty_rows);
         finish();
@@ -1452,13 +1938,47 @@ impl Generator<'_> {
         a.dup(count, 32);
         a.push_word(1);
         a.op(GT);
-        a.branch_top(general);
+        let many = a.label();
+        a.branch_top(many);
         a.push(&(header + 128).to_le_bytes());
         if let Some(sig) = plan.selector { a.push(&sig); }
         a.push(&[word(32), word(1), word(32)].concat());
         a.dup(current, 32);
         a.push(&[word(64), word(0)].concat());
         a.pair(bias, header + 132, plan.op);
+        a.mark(many);
+        let rows = a.label();
+        let total = bias;
+        let base = total + 32;
+        for n in 2..=8 {
+            let next = a.label();
+            a.dup(count, 32);
+            a.push_word(n);
+            a.op(GT);
+            a.branch_top(next);
+            let size = header + n * 128;
+            a.push_word(size + 4);
+            a.push(&size.to_le_bytes());
+            if let Some(sig) = plan.selector { a.push(&sig); }
+            a.push_word(32);
+            a.push_word(n);
+            for index in 0..n { a.push_word(n * 32 + index * 96); }
+            a.jump(rows);
+            a.mark(next);
+        }
+        a.jump(general);
+        a.mark(rows);
+        a.dup(current, 32);
+        a.push_word(1);
+        a.op(ADD);
+        a.pair(current, 32, SWAP);
+        a.push(&[word(64), word(0)].concat());
+        a.pair(current, 64, DUP);
+        a.op(LT);
+        a.branch_top(rows);
+        a.push(&base.to_be_bytes());
+        a.dup(total, 4);
+        a.op(plan.op);
         a.mark(general);
         let cursor = bias + 96;
         let stop = cursor + 32;

@@ -809,6 +809,49 @@ mod performance {
         }
     }
 
+    #[test]
+    fn selected_tails_validate_full_byte_counts_and_clear_shorter_tails() {
+        for filtered in [false, true] {
+            let code = selected_program(filtered, "halt b.submitBatch(Order[]).encode(rows);");
+            for (n, width, offset, scale) in [(71usize,128usize,10usize,129usize), (255,137,1,255)] {
+                let rows = (1..=n).filter(|i| !filtered || i%4!=1).map(|i| {
+                    let end = offset+width-scale*i%(width+1);
+                    Order(if n<255 {runtime::VM} else {fixture().env.executor.into()}, (i+42) as u128, pattern(138)[offset..end].to_vec())
+                }).collect::<Vec<_>>();
+                let value = n | width<<8 | offset<<16 | scale<<24;
+                let output = frame(&calldata(&rows));
+                if n < 255 {
+                    assert_eq!(execute(&code,value as u128),Returned(output));
+                } else {
+                    let cost = measure(&code,"full byte count", value, output, false, vec![]);
+                    assert!(cost["tx_gas"].as_u64().unwrap() <= 20_000_000);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_fallback_keeps_native_output_and_distinguishes_high_selector_bits() {
+        let empty = calldata(&[]);
+        let code = compile(&format!("uint mode=callvalue()>>32; if(mode!=0){{
+            uint n=callvalue()&255;uint width=(callvalue()>>8)&255;
+            uint start=(callvalue()>>16)&255;uint scale=(callvalue()>>24)&255;
+            bytes data={};Order[] rows=Order[]();uint i=0;
+            while{{if(i==n){{break;}}i=i+1;uint cut=scale*i%(width+1);
+                push(rows,Order(self(),i,slice(data,start,width-cut)));}}
+            if(mode==2){{halt b.submitBatch(Order[]).encode(rows);}}
+            if(mode==3){{halt rows;}}}} halt {};", payload(&pattern(138)), literal(&empty)));
+        for mode in [0u128,1,2,3,4,258,259] {
+            let result = if mode==3 { vec![0;4] } else { frame(&empty) };
+            assert_eq!(execute(&code,(mode<<32)|0xffff00),Returned(result));
+            let invalid = if mode==0 { Returned(frame(&empty)) } else { Reverted(vec![]) };
+            assert_eq!(execute(&code,(mode<<32)|0xffff01),invalid);
+        }
+        let one = vec![Order(runtime::VM,1,pattern(33))];
+        assert_eq!(execute(&code,2<<32|33<<8|1),Returned(frame(&calldata(&one))));
+        assert_eq!(execute(&code,258<<32|33<<8|1),Returned(frame(&empty)));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(24))]
 

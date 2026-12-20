@@ -96,7 +96,7 @@ mod benchmark {
         use super::*;
 
         #[test]
-        fn runtime_digests_and_word_round_trips_stay_within_five_times_handwritten() {
+        fn runtime_digests_and_word_round_trips_stay_within_three_times_handwritten() {
             let (env, imports) = fixture();
             let mut codes = BTreeMap::new();
             let mut failures = Vec::new();
@@ -109,7 +109,7 @@ mod benchmark {
                 test.source = pair.source;
                 let code = codes.entry(test.source.clone()).or_insert_with(|| compile(&test, imports));
                 let (actual, reference) = matched(code, &hand, &test);
-                if actual.gas > 5 * reference.gas || actual.tx > 5 * reference.tx {
+                if actual.gas > 3 * reference.gas || actual.tx > 3 * reference.tx {
                     failures.push((test.name, actual, reference));
                 }
                 count += 1;
@@ -433,6 +433,11 @@ mod benchmark {
                 assert_eq!(row["revert"], pair.revert);
                 for label in ["candidate", "control", "hand", "solidity"] {
                     check_measurement(row, label, pair.calls);
+                }
+                let actual = ["execution_gas", "tx_gas"].map(|key| metric(&row["candidate"], key));
+                check_gas_limit(&pair.name, actual, &row["hand"], "hand");
+                if pair.name.starts_with("layout/") || pair.name.starts_with("runtime_frame/") {
+                    check_gas_limit(&pair.name, actual, &row["hand_runtime"], "runtime hand");
                 }
             }
         }
@@ -1104,14 +1109,15 @@ mod benchmark {
     }
 
     #[test]
-    fn conditional_growth_stays_within_five_times_handwritten_execution() {
+    fn conditional_growth_stays_within_three_times_handwritten_gas() {
         let (env, imports) = fixture();
         let mut programs = BTreeMap::new();
         let cases = catalog(env).0;
         for test in cases.iter().filter(|c| c.name.starts_with("growth/")) {
             let code = programs.entry(&test.source).or_insert_with(|| compile(test, imports));
             let (actual, reference) = matched(code, &test.hand, test);
-            assert!(actual.gas <= reference.gas * 5, "{}: {} vs {}", test.name, actual.gas, reference.gas);
+            assert!(actual.gas <= reference.gas * 3, "{}: {} vs {}", test.name, actual.gas, reference.gas);
+            assert!(actual.tx <= reference.tx * 3, "{}: {} vs {}", test.name, actual.tx, reference.tx);
         }
         assert!(!programs.is_empty());
     }
@@ -1144,6 +1150,13 @@ mod benchmark {
         [tx + tx.div_ceil(20), gas + gas.div_ceil(20), bytes + bytes.div_ceil(20).max(32)]
     }
 
+    fn check_gas_limit(name: &str, actual: [u64; 2], reference: &Value, label: &str) {
+        for (key, used) in ["execution_gas", "tx_gas"].into_iter().zip(actual) {
+            let gas = metric(reference, key);
+            assert!(used <= 3 * gas, "{name} {key}: {used} exceeds 3 × {label} ({gas})");
+        }
+    }
+
     #[test]
     fn catalog_preserves_reference_effects_and_current_cost_envelopes() {
         let (env, imports) = fixture();
@@ -1154,10 +1167,18 @@ mod benchmark {
         for test in cases {
             let code = compile(&test, imports);
             let (actual, effects) = run(&code, &test);
-            let (_, manual) = env.measure(&test, "hand", Some(&test.hand));
+            let (reference, manual) = env.measure(&test, "hand", Some(&test.hand));
             let (_, native) = env.measure(&test, "Solidity", None);
             assert_eq!(effects, manual, "{} handwritten effects", test.name);
             assert_eq!(effects, native, "{} Solidity effects", test.name);
+            let measured = [actual.gas, actual.tx];
+            check_gas_limit(&test.name, measured, &reference, "hand");
+            if test.name.starts_with("growth/") {
+                let runtime = hand::runtime_growth(&records::pool(), test.name.starts_with("growth/echo"));
+                let (reference, observed) = env.measure(&test, "runtime hand", Some(&runtime));
+                assert_eq!(effects, observed, "{} runtime handwritten effects", test.name);
+                check_gas_limit(&test.name, measured, &reference, "runtime hand");
+            }
             if test.calls != 0 {
                 effects_by_name.insert(test.name.clone(), effects);
             }

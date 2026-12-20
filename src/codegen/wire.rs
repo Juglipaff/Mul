@@ -261,7 +261,279 @@ impl TailExtent {
     }
 }
 
+enum IdentityUse<'a> {
+    Forward(u8),
+    Count(u8),
+    Scalar(&'a Value, u32, u8),
+    Field(Projection<'a>, Option<u32>, u8),
+    Sum(Reduction),
+    Increment(usize, u32, u8),
+    Edit(&'a Value, usize, u32, u8),
+}
+
+fn independent(v: &Value) -> bool {
+    let mut closed = true;
+    analysis::visit(v, &mut |expr| closed &= !matches!(expr, Expr::Local(_)));
+    closed && mutation::scalar(v) && expressions::stackable(v)
+}
+
+impl<'a> IdentityUse<'a> {
+    fn parse(layout: Layout, fields: &[Slot], slots: &[Slot], id: Local, reply: Local, rest: &'a [Stmt]) -> Option<Self> {
+        if let Some(sum) = Reduction::parse(layout, id, rest) {
+            return Some(Self::Sum(sum));
+        }
+        if let Some((field, amount, op)) = increment(layout, id, fields, slots, rest) {
+            return Some(Self::Increment(field, amount, op));
+        }
+        if let [Stmt::Decl { binding, value: index }, Stmt::Assign { target, value }, exit] = rest
+            && matches!(layout, Layout::Dynamic)
+            && let Some(RecordUse::Exit(op)) = record_use(std::slice::from_ref(exit), id, slots)
+            && let Expr::Binary { op: Token::Plus, left, right, .. } = &value.value
+            && let Some(write) = Projection::parse(layout, id, target)
+            && let Some(read) = Projection::parse(layout, id, left)
+            && write.field == read.field && fields[write.field].unrestricted()
+            && analysis::local(read.index) == Some(*binding) && analysis::local(write.index) == Some(*binding)
+            && independent(index)
+        {
+            return Some(Self::Edit(index, write.field, literal(right)?, op));
+        }
+        let (value, op) = match rest {
+            [Stmt::Halt(Some(value))] => (value, RETURN),
+            [Stmt::Revert(Some(value))] => (value, REVERT),
+            _ => return None,
+        };
+        if analysis::local(value) == Some(reply) || matches!(record_use(rest, id, slots), Some(RecordUse::Exit(_))) {
+            return Some(Self::Forward(op));
+        }
+        if length_of(value).and_then(analysis::local) == Some(id) && matches!(layout, Layout::Dynamic | Layout::Fixed(_)) {
+            return Some(Self::Count(op));
+        }
+        if independent(value) { return Some(Self::Scalar(value, values::width(&value.ty)?, op)); }
+        let read = Projection::parse(layout, id, value)?;
+        if !independent(read.index) || read.group.is_some_and(|g| literal(g).is_none()) { return None; }
+        Some(Self::Field(read, values::width(&value.ty), op))
+    }
+
+    fn selected_group(&self) -> Option<usize> {
+        match self {
+            Self::Field(read, ..) => read.group.and_then(literal).map(|n| n as usize),
+            Self::Sum(r) => r.group.map(|n| n as usize / 32),
+            _ => None,
+        }
+    }
+}
+
+fn wire_offset(raw: &[u8], pos: usize) -> Option<u32> {
+    let word = raw.get(pos..pos.checked_add(32)?)?;
+    Some(u32::from_be_bytes(word[28..].try_into().ok()?))
+}
+
+fn known_rows<'a>(value: &'a Value, raw: &[u8], group: Option<usize>) -> Option<(usize, &'a [Value])> {
+    match &value.value {
+        Expr::Call { target: Target::Constructor, args, .. } => {
+            let Expr::Array(rows) = &args[0].value else { return None };
+            Some((128, rows))
+        }
+        Expr::Array(arrays) if let Some(group) = group => {
+            let Expr::Array(rows) = &arrays.get(group)?.value else { return None };
+            let offset = wire_offset(raw, 64 + 32 * group)?;
+            Some((96 + offset as usize, rows))
+        }
+        Expr::Array(rows) => Some((if matches!(value.ty, Ty::Array(_, Some(_))) { 32 } else { 64 }, rows)),
+        _ => None,
+    }
+}
+
+fn known_sum(rows: &[Value], reduction: &Reduction) -> [u8;32] {
+    use num_bigint::BigUint;
+    let mut total = BigUint::from(reduction.seed);
+    for row in rows {
+        let Expr::Call { target: Target::Constructor, args, .. } = &row.value else { unreachable!() };
+        for &column in &reduction.columns {
+            let Expr::Constant(data) = &args[column].value else { unreachable!() };
+            if args[column].ty == Ty::Bytes {
+                total += data.len();
+            } else {
+                total += BigUint::from_bytes_be(data);
+            }
+        }
+    }
+    let mut result = [0;32];
+    for (dst, b) in result.iter_mut().rev().zip(total.to_bytes_le()) { *dst = b; }
+    result
+}
+
 impl Generator<'_> {
+    fn literal_field(&self, index: &Value, table: u32, count: u32, column: u32) -> Result<()> {
+        let a = &self.a;
+        self.stack(&Scope::default(), index, 32, 0)?;
+        a.pair(SCRATCH, 32, SWAP);
+        a.dup(SCRATCH, 32);
+        a.push_word(count);
+        a.op(LT);
+        a.require_top();
+        a.dup(SCRATCH, 32);
+        a.push_word(32);
+        a.op(MUL);
+        a.push_word(table);
+        a.op(ADD);
+        a.pair(SCRATCH, 32, SWAP);
+        a.load_word(SCRATCH);
+        a.push_word(table);
+        a.op(ADD);
+        a.pair(LINK, 32, SWAP);
+        a.dup(LINK, 32);
+        a.push_word(column);
+        a.op(ADD);
+        a.pair(SCRATCH, 32, SWAP);
+        Ok(())
+    }
+
+    fn identity_exit(&self, action: &IdentityUse<'_>, raw: &[u8], decoded: &Value, frame: u32) -> Result<()> {
+        let a = &self.a;
+        let len = u32::try_from(raw.len())?.checked_add(4).context("reply too large")?;
+        let end = frame.checked_add(len).and_then(|end| end.checked_add(4)).context("reply too large")?;
+        let Some((base, rows)) = known_rows(decoded, raw, action.selected_group()) else {
+            a.pair(0, 0, REVERT);
+            return Ok(());
+        };
+        let table = frame + 4 + base as u32;
+        let count = rows.len() as u32;
+        match action {
+            IdentityUse::Forward(op) => a.pair(frame, len, *op),
+            IdentityUse::Scalar(value, width, op) => {
+                self.stack(&Scope::default(), value, *width, 0)?;
+                a.pair(end, *width, *op);
+            }
+            IdentityUse::Count(op) => {
+                a.push_word(count);
+                a.pair(end, 32, *op);
+            }
+            IdentityUse::Sum(reduce) => {
+                a.push(&known_sum(rows, reduce));
+                a.pair(end, 32, RETURN);
+            }
+            IdentityUse::Field(read, width, op) => {
+                let column = read.field as u32 * 32;
+                self.literal_field(read.index, table, count, column + 32 - width.unwrap_or(32))?;
+                if let Some(width) = width {
+                    a.dup(SCRATCH, 4);
+                    a.push(&width.to_be_bytes());
+                } else {
+                    a.load_word(SCRATCH);
+                    a.dup(LINK, 32);
+                    a.op(ADD);
+                    a.pair(SCRATCH, 32, SWAP);
+                    a.load_word(SCRATCH);
+                    a.pair(LINK, 32, SWAP);
+                    a.dup(SCRATCH, 32);
+                    a.push_word(28);
+                    a.op(ADD);
+                    a.pair(SCRATCH, 32, SWAP);
+                    for i in 0..4 { a.pair(LINK + 31 - i, 1, DUP); }
+                    a.dup(SCRATCH, 4);
+                    a.push(&4u32.to_be_bytes());
+                    a.op(SWAP);
+                    a.dup(LINK, 32);
+                    a.push_word(4);
+                    a.op(ADD);
+                    a.pair(LINK, 32, SWAP);
+                    a.dup(SCRATCH, 4);
+                    a.dup(LINK, 4);
+                }
+                a.op(*op);
+            }
+            IdentityUse::Increment(field, amount, op) => {
+                for i in 0..rows.len() {
+                    let row = wire_offset(raw, base + i * 32).context("missing row offset")?;
+                    let offset = table + row + *field as u32 * 32;
+                    a.dup(offset, 32);
+                    a.push_word(*amount);
+                    a.op(ADD);
+                    a.pair(offset, 32, SWAP);
+                }
+                a.pair(frame, len, *op);
+            }
+            IdentityUse::Edit(index, field, amount, op) => {
+                self.literal_field(index, table, count, *field as u32 * 32)?;
+                a.load_word(SCRATCH);
+                a.push_word(*amount);
+                a.op(ADD);
+                a.dup(SCRATCH, 4);
+                a.push(&32u32.to_be_bytes());
+                a.op(SWAP);
+                a.pair(frame, len, *op);
+            }
+        }
+        Ok(())
+    }
+
+    fn call_identity(&self, frame: u32, to: &[u8], amount: &[u8], error: Option<&[u8]>, raw: &[u8]) -> Result<u32> {
+        let a = &self.a;
+        let size = u32::try_from(raw.len())?;
+        let error_bytes = if let Some(data) = error {
+            let count = u32::try_from(data.len())?;
+            a.push_parts(&count.to_le_bytes(), data);
+            count.checked_add(4).context("error too large")?
+        } else { 0 };
+        a.push_parts(&size.to_le_bytes(), raw);
+        a.push(to);
+        a.push_parts(amount, &size.to_be_bytes());
+        a.op(CALL);
+        let success = a.label();
+        a.branch_top(success);
+        a.pair(if error_bytes == 0 { 0 } else { frame }, error_bytes, REVERT);
+        a.mark(success);
+        frame.checked_add(error_bytes).context("reply offset too large")
+    }
+
+    pub(in crate::codegen) fn identity_literal(&self, body: &[Stmt]) -> Result<bool> {
+        let [Stmt::TupleDecl { bindings, value }, check,
+            Stmt::Decl { binding, value: decode }, rest @ ..] = body else { return Ok(false) };
+        let [ok, reply] = bindings.as_slice() else { return Ok(false) };
+        if !external::failure_guard(check, *ok) || analysis::escapes(rest, bindings) { return Ok(false); }
+        let Expr::Call { target: Target::Builtin(crate::ir::Builtin::Call), args, .. } = &value.value
+            else { return Ok(false) };
+        let (Expr::Constant(to), Expr::Constant(amount), Expr::Constant(raw)) =
+            (&args[0].value, &args[1].value, &args[2].value) else { return Ok(false) };
+        if !external::is_identity(to) || amount.iter().any(|&b| b != 0) { return Ok(false); }
+        let Expr::Call { target: Target::Decode { slots, selector: None }, args, .. } = &decode.value
+            else { return Ok(false) };
+        if analysis::local(&args[0]) != Some(*reply) { return Ok(false); }
+        let Some((Layout::Dynamic, fields)) = Layout::recognize(slots) else { return Ok(false) };
+        let Some(decoded) = abi_fold::read_aggregate(&slots[0], &decode.ty, raw, self.fields)
+            else { return Ok(false) };
+        self.a.reserve_prefix(ARGS);
+        if let Some(action) = IdentityUse::parse(Layout::Dynamic, fields, slots, *binding, *reply, rest) {
+            let frame = self.call_identity(ARGS, to, amount, None, raw)?;
+            self.identity_exit(&action, raw, &decoded, frame)?;
+            return Ok(true);
+        }
+        self.constant_record_tail(raw, fields, *binding, rest)
+    }
+
+    pub(in crate::codegen) fn identity_batch(&self, plan: &SelectedReply<'_>) -> Result<bool> {
+        let Some((to, amount, error)) = plan.identity() else { return Ok(false) };
+        let Some((layout, fields)) = Layout::recognize(plan.slots) else { return Ok(false) };
+        let Some(action) = IdentityUse::parse(layout, fields, plan.slots, plan.binding, plan.reply, plan.rest)
+            else { return Ok(false) };
+        let a = &self.a;
+        if plan.has_prior() || matches!(action, IdentityUse::Field(..) | IdentityUse::Edit(..)) {
+            a.reserve_prefix(ARGS);
+        }
+        self.send_prior(plan, a.peak())?;
+        self.emit_choices(&plan.input, |raw, extra| {
+            let frame = self.call_identity(a.peak() + extra, to, amount, error, raw)?;
+            if let Some(decoded) = abi_fold::read_aggregate(&plan.slots[0], plan.ty, raw, self.fields) {
+                self.identity_exit(&action, raw, &decoded, frame)?;
+            } else {
+                a.pair(0, 0, REVERT);
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     pub(in crate::codegen) fn checked_batch_entry(&self, plan: &SelectedReply<'_>) -> Result<bool> {
         let Some((layout, fields)) = Layout::recognize(plan.slots) else { return Ok(false) };
         let value = match plan.rest {

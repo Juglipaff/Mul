@@ -60,28 +60,28 @@ mod benchmark {
     }
 
     #[test]
-    fn batch_packing_stays_within_five_times_handwritten_execution() {
-        compare_execution("pack/", record_layouts::cases, &["layout/pack/"], 177);
+    fn batch_packing_stays_within_three_times_handwritten_gas() {
+        compare_gas("pack/", record_layouts::cases, &["layout/pack/"], 177);
     }
 
     #[test]
-    fn decoding_and_rejection_stay_within_five_times_handwritten_execution() {
-        compare_execution("decode/", record_layouts::cases, &["layout/decode/", "layout/invalid/"], 269);
+    fn decoding_and_rejection_stay_within_three_times_handwritten_gas() {
+        compare_gas("decode/", record_layouts::cases, &["layout/decode/", "layout/invalid/"], 269);
     }
 
     #[test]
-    fn scratch_and_retention_stay_within_five_times_handwritten_execution() {
-        compare_execution("scratch/", composite_controls::cases, &["retention/"], 27);
+    fn scratch_and_retention_stay_within_three_times_handwritten_gas() {
+        compare_gas("scratch/", composite_controls::cases, &["retention/"], 27);
     }
 
     #[test]
-    fn decoded_record_mutations_stay_within_five_times_handwritten_execution() {
-        compare_execution("records/", |_| Vec::new(), &[], 52);
+    fn decoded_record_mutations_stay_within_three_times_handwritten_gas() {
+        compare_gas("records/", |_| Vec::new(), &[], 52);
     }
 
     #[test]
-    fn ragged_and_consecutive_frames_stay_within_five_times_handwritten_execution() {
-        compare_execution("ragged/", |_| scalar_controls::frames(), &["runtime_frame/"], 28);
+    fn ragged_and_consecutive_frames_stay_within_three_times_handwritten_gas() {
+        compare_gas("ragged/", |_| scalar_controls::frames(), &["runtime_frame/"], 28);
     }
 
     #[test]
@@ -188,7 +188,7 @@ mod benchmark {
         }
     }
 
-    fn compare_execution(prefix: &str, pairs: fn(&Env) -> Vec<Comparison>, groups: &[&str], minimum: usize) {
+    fn compare_gas(prefix: &str, pairs: fn(&Env) -> Vec<Comparison>, groups: &[&str], minimum: usize) {
         let (env, imports) = fixture();
         let mut programs = BTreeMap::new();
         let mut failures = Vec::new();
@@ -198,10 +198,12 @@ mod benchmark {
             let (mul, observed) = env.measure(c, "Mul", Some(code));
             let (hand, expected) = env.measure(c, "hand", Some(&c.hand));
             assert_eq!(observed, expected, "{} effects", c.name);
-            let gas = metrics::signed(&mul, "execution_gas");
-            let reference = metrics::signed(&hand, "execution_gas");
-            if gas > 5 * reference {
-                failures.push(format!("{} {gas} > 5 * {reference}", c.name));
+            for metric in ["execution_gas", "tx_gas"] {
+                let gas = metrics::signed(&mul, metric);
+                let reference = metrics::signed(&hand, metric);
+                if gas > 3 * reference {
+                    failures.push(format!("{} {metric} {gas} > 3 * {reference}", c.name));
+                }
             }
             assert!(measured.insert(c.name.clone()), "duplicate workload {}", c.name);
         };

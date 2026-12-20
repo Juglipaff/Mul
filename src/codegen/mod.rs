@@ -116,17 +116,21 @@ fn emit(program: &mut Program) -> Result<Vec<u8>> {
     if program.functions.is_empty() && generator.direct_exit(&program.body)? {
         return generator.a.finish();
     }
-    if generator.paired_slices(&program.body) || generator.retained_digest(&program.body)? {
+    if generator.indexed_rows(&program.body)? || generator.paired_slices(&program.body) || generator.retained_digest(&program.body)?
+        || generator.selected_entry(&program.body)?
+        || generator.strided_rows(&program.body)?
+    {
         return generator.a.finish();
     }
     let slots = program.functions.iter()
         .map(|f| f.params.len().max(f.results))
         .max().unwrap_or(0);
     generator.a.reserve_prefix(ARGS + 32 * slots as u32);
-    if generator.selected_entry(&program.body)?
+    if generator.terminal_loop(program)?
+        || generator.deferred_word(&program.body)?
         || generator.guarded_batch_entry(&program.body)?
         || generator.single_tail_entry(&program.body)?
-        || generator.strided_rows(&program.body)?
+        || generator.range_digest(&program.body)?
     {
         return generator.a.finish();
     }

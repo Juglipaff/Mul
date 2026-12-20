@@ -411,7 +411,7 @@ impl Asm {
         self.labels.borrow_mut()[label] = Some(self.code.borrow().len());
     }
 
-    fn address(&self, prefix: &[u8], label: Label) {
+    pub(super) fn address(&self, prefix: &[u8], label: Label) {
         self.push_parts(prefix, &[0;4]);
         self.patches.borrow_mut().push((self.code.borrow().len()-4,label));
     }

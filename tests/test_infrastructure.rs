@@ -70,6 +70,7 @@ mod benchmark {
 
             scenarios!(
                 accepts_complete_catalog,
+                enforces_exact_gas_ceiling,
                 rejects_historical_catalog,
                 rejects_incomplete_or_filtered_runs,
                 requires_both_collections_and_exact_counts,

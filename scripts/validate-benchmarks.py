@@ -64,6 +64,12 @@ def collection(report, section, count_key, filename, roles):
                 measurements(values, ("copied_bytes", "dup_count"), path)
                 measurements(values.get("program"), ("bytes", "instructions", "push_payload_bytes"),
                              f"{path}.program")
+        for reference in ("hand", "hand_runtime") if runtime else ("hand",):
+            for metric in ("execution_gas", "tx_gas"):
+                cost = row[roles[0]][metric]
+                baseline = row[reference][metric]
+                if cost > 3 * baseline:
+                    raise ValueError(f"{section}.{name}.{metric} costs {cost}, exceeds 3 × {reference} ({baseline})")
     return count
 
 

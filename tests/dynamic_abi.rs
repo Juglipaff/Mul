@@ -258,6 +258,33 @@ mod wire_projections {
     }
 
     #[test]
+    fn dense_identity_dispatch_keeps_default_and_explicit_frames_in_budget() {
+        let frames: Vec<_> = (0..=4).map(|n| encode(&[Token::Array(
+            (0..n).map(|i| row(i + 1, &pattern(31 + i as usize))).collect()
+        )])).collect();
+        let choices = frames.iter().enumerate().skip(1).map(|(index, raw)|
+            format!("if((callvalue() & 255)=={index}){{input={};}}", payload(raw))
+        ).collect::<String>();
+        for exit in ["halt raw;", "R[] rows=(R[]).decode(raw);halt (R[]).encode(rows);"] {
+            let code = compile(&format!("struct R {{uint id;bytes note;}}bytes input={};{choices}
+                (bool ok,bytes raw)=call(0x0000000000000000000000000000000000000004,0,input);
+                if(!ok){{revert;}}{exit}",payload(&frames[0])));
+            for tag in [0,1,2,3,4,5,6,7,31,32,33,255,256,257,1028] {
+                let raw = frames.get((tag & 255) as usize).unwrap_or(&frames[0]);
+                assert_eq!(execute(&code,tag), Returned(bytes(raw)));
+                let case = perf::Case {
+                    name: format!("{exit} tag={tag}"), expected: bytes(raw), value: tag,
+                    source: String::new(), hand: vec![], native: vec![], calls: 1, revert: false,
+                };
+                let (metrics, effects) = perf::fixture().env.measure(&case, "Mul", Some(&code));
+                perf::engine::trace(&effects, perf::fixture().env.executor,
+                    &[(revm::primitives::Address::with_last_byte(4), raw.clone())]);
+                assert!(metrics["execution_gas"].as_u64().unwrap() <= 18_000, "{metrics}");
+            }
+        }
+    }
+
+    #[test]
     fn selected_reply_extent_is_checked_before_projection_or_forwarding() {
         let raw = encode(&[Token::Array((1..=5).map(|i| row(i,&pattern(33))).collect())]);
         let trailing = [raw.clone(),word(0)].concat();
@@ -287,8 +314,53 @@ mod wire_projections {
         }
     }
 
+    #[test]
+    fn identity_call_failure_precedes_decoding_and_uses_custom_error() {
+        let valid = encode(&[Token::Array(vec![row(7,b"x")])]);
+        let code = compile(&format!("struct R {{uint id;bytes note;}}
+            bytes request={};if(callvalue()==1){{request=0x01;}}if(callvalue()==3){{request=0x01;}}
+            (bool ok,bytes reply)=call(0x0000000000000000000000000000000000000004,2,request);
+            if(!ok){{revert 'unpaid';}}R[] rows=(R[]).decode(reply);halt rows[0].id;",payload(&valid)));
+        for value in [0,1] { assert_eq!(execute(&code,value),Reverted(bytes(b"unpaid"))); }
+        assert_eq!(execute(&code,2),Returned(word(7)));
+        assert_eq!(execute(&code,3),Reverted(vec![]));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(18))]
+
+        #[test]
+        fn selected_identity_fields_preserve_bounds_and_validate_unread_rows(
+            id in any::<u8>(), left in prop::collection::vec(any::<u8>(),0..97),
+            right in prop::collection::vec(any::<u8>(),0..131), fault in 0..4u8,
+        ) {
+            let raw = encode(&[Token::Array(vec![
+                entry(id.into(), &left, &right), entry(47,b"tail",b"end")
+            ])]);
+            let mut bad = raw.clone();
+            let last = bad.len() - 224;
+            match fault {
+                0 => bad[last + 62] = 1,
+                1 => bad[last + 64..last + 96].copy_from_slice(&word(96)),
+                2 => *bad.last_mut().unwrap() = 1,
+                _ => bad.extend(word(0)),
+            }
+            let init = format!("struct R {{bytes a;uint id;bytes b;}}bytes input={};
+                if((callvalue() & 255)==1){{input={};}}
+                (bool ok,bytes r)=call(0x0000000000000000000000000000000000000004,0,input);
+                if(!ok){{revert;}}R[] rows=((bytes,uint8,bytes)[]).decode(r);",
+                payload(&raw),payload(&bad));
+            for (field, first, second) in [
+                ("a",bytes(&left),bytes(b"tail")), ("id",word(id.into()),word(47)),
+                ("b",bytes(&right),bytes(b"end"))
+            ] {
+                let code = compile(&format!("{init}halt rows[callvalue() >> 8].{field};"));
+                prop_assert_eq!(execute(&code,0),Returned(first));
+                prop_assert_eq!(execute(&code,256),Returned(second));
+                prop_assert_eq!(execute(&code,512),Reverted(vec![]));
+                prop_assert_eq!(execute(&code,1),Reverted(vec![]));
+            }
+        }
 
         #[test]
         fn selected_reply_count_and_last_offset_are_runtime_values(

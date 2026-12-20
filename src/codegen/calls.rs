@@ -26,6 +26,7 @@ impl<'a> CheckedCall<'a> {
 
 pub(super) struct SelectedReply<'a> {
     pub(super) slots: &'a [crate::abi::Slot],
+    pub(super) ty: &'a Ty,
     pub(super) reply: Local,
     pub(super) binding: Local,
     pub(super) rest: &'a [Stmt],
@@ -53,12 +54,20 @@ impl<'a> SelectedReply<'a> {
         if analysis::local(&args[0])? != request.reply || analysis::local(&request.args[2])? != input.id
             || !request.args[..2].iter().all(|v| matches!(v.value, Expr::Constant(_)))
         { return None; }
-        Some(Self { slots, reply: request.reply, binding: *binding, rest, input, prior, request })
+        Some(Self { slots, ty: &decode.ty, reply: request.reply, binding: *binding, rest, input, prior, request })
     }
+
+    pub(super) fn identity(&self) -> Option<(&[u8], &[u8], Option<&[u8]>)> {
+        let [Value { value: Expr::Constant(to), .. }, Value { value: Expr::Constant(amount), .. }, _]
+            = self.request.args else { return None };
+        external::is_identity(to).then_some((to, amount, self.request.error))
+    }
+
+    pub(super) fn has_prior(&self) -> bool { self.prior.is_some() }
 }
 
 impl Generator<'_> {
-    pub(super) fn send_selected_reply(&self, plan: &SelectedReply<'_>, raw: Reg) -> Result<()> {
+    pub(super) fn send_prior(&self, plan: &SelectedReply<'_>, raw: Reg) -> Result<()> {
         let a = &self.a;
         let scope = Scope::default();
         if let Some(prior) = &plan.prior {
@@ -70,7 +79,13 @@ impl Generator<'_> {
             a.op(CALL);
             a.checked_response(raw, prior.error, true)?;
         }
-        self.send_selected(&scope, &plan.input, plan.request.args, 32, None)?;
+        Ok(())
+    }
+
+    pub(super) fn send_selected_reply(&self, plan: &SelectedReply<'_>, raw: Reg) -> Result<()> {
+        self.send_prior(plan, raw)?;
+        let a = &self.a;
+        self.send_selected(&Scope::default(), &plan.input, plan.request.args, 32, None)?;
         a.checked_response(raw, plan.request.error, false)
     }
 }

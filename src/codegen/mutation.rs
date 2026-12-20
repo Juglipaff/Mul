@@ -286,6 +286,76 @@ fn normalized(body: &Block) -> Option<Block> {
 }
 
 impl Generator<'_> {
+    pub(super) fn range_digest(&self, body: &[Stmt]) -> Result<bool> {
+        use crate::abi::Slot;
+        let [Stmt::Decl { binding: array, value: init }, Stmt::Decl { binding: i, .. },
+            Stmt::While(inner), Stmt::Halt(Some(result))] = body else { return Ok(false) };
+        let Expr::Array(items) = &init.value else { return Ok(false) };
+        let Some(range) = Counted::parse(inner) else { return Ok(false) };
+        let [step] = range.steps else { return Ok(false) };
+        if range.id != *i || !range.zero_based(&body[..2]) { return Ok(false); }
+        let digest = match &result.value {
+            Expr::Cast { value, .. } if values::width(&result.ty) == Some(32) => value.as_ref(),
+            _ => return Ok(false),
+        };
+        let Expr::Call { target: Target::Builtin(Builtin::Keccak), args, .. } = &digest.value
+            else { return Ok(false) };
+        let Expr::Call { target: Target::Encode { slots, selector: None }, args, .. } = &args[0].value
+            else { return Ok(false) };
+        if !matches!(slots.as_slice(), [Slot::Array(t, None)] if **t == Slot::Uint(256))
+            || local(&args[0]) != Some(*array) { return Ok(false); }
+        let fixed = match step {
+            Stmt::Assign { target, value } if local(value) == Some(*i)
+                && matches!(&target.value, Expr::Index { base, index, .. }
+                    if local(base) == Some(*array) && local(index) == Some(*i))
+                && items.iter().all(|item| integer(item) == Some(0)) => Some(u32::try_from(items.len())?),
+            _ if items.is_empty() && push(step).is_some_and(|(id, v)| id == *array && local(v) == Some(*i)) => None,
+            _ => return Ok(false),
+        };
+        let a = &self.a;
+        let mut scope = Scope::default();
+        scope.vars.insert(*i, SCRATCH);
+        if let Some(n) = fixed {
+            if n > (u32::MAX - 64) / 32 { return Ok(false); }
+            self.stack(&scope, range.limit, 32, 0)?;
+            a.push_word(n + 1);
+            a.op(LT);
+            a.require_top();
+            a.push_word(n);
+            self.stack(&scope, range.limit, 32, 32)?;
+            a.op(SUB);
+            a.push_word(32);
+            a.op(MUL);
+            a.store(LINK);
+        }
+        a.push_word(32);
+        if let Some(n) = fixed { a.push_word(n); } else { self.stack(&scope, range.limit, 32, 0)?; }
+        let (head, end) = range.begin(self, &scope)?;
+        range.advance(a, &scope, true);
+        a.jump(head);
+        a.mark(end);
+        if let Some(n) = fixed {
+            a.op(ADDRESS);
+            a.push(&u32::MAX.to_be_bytes());
+            a.dup(LINK, 4);
+            a.op(EXTCODECOPY);
+            a.pair(a.peak(), 64 + n * 32, SHA3);
+        } else {
+            a.dup(SCRATCH, 32);
+            a.push_word(32);
+            a.op(MUL);
+            a.push_word(64);
+            a.op(ADD);
+            a.pair(SCRATCH, 32, SWAP);
+            a.dup(HP, 4);
+            a.dup(SCRATCH, 4);
+            a.op(SHA3);
+        }
+        a.pair(SCRATCH, 32, SWAP);
+        a.pair(SCRATCH, 32, RETURN);
+        Ok(true)
+    }
+
     pub(super) fn range_builder(&self, scope: &mut Scope, body: &[Stmt]) -> Result<bool> {
         let [Stmt::Decl {binding:dst,value:empty},Stmt::Decl {binding:id,value:zero},Stmt::While(inner),..]=body
             else {return Ok(false)};
@@ -436,17 +506,58 @@ fn trims_records(body: &[Stmt], id: Local) -> bool {
 }
 
 impl Generator<'_> {
+    pub(super) fn constant_record_tail(
+        &self, raw: &[u8], fields: &[crate::abi::Slot], binding: Local, rest: &[Stmt],
+    ) -> Result<bool> {
+        let Some(bytes) = raw.get(60..64) else { return Ok(false) };
+        let count = u32::from_be_bytes(bytes.try_into()?);
+        let length = u32::try_from(raw.len())?;
+        let Some(end) = length.checked_add(4) else { return Ok(false) };
+        self.record_snapshot(&Scope::default(), &binding, fields, rest, |a| {
+            a.push(raw);
+            let mut operands = [0; 56];
+            operands[19] = 4;
+            operands[52..].copy_from_slice(&length.to_be_bytes());
+            a.push(&operands);
+            a.op(CALL);
+            a.require_top();
+            a.dup(HP, 32);
+            a.push_word(32);
+            a.op(ADD);
+            a.push_word(count);
+            a.push_word(length);
+            a.dup(HP, 32);
+            a.push_word(end);
+            a.op(ADD);
+            a.pair(HP, 32, SWAP);
+            let original = a.store_words(4);
+            (original, original + 32, original + 64)
+        })
+    }
+
     pub(super) fn native_record_snapshot(&self, scope: &Scope, body: &[Stmt]) -> Result<bool> {
         if self.literal_snapshot(scope, body) { return Ok(true); }
-        let [Stmt::Decl { binding, value }, Stmt::Decl { binding: saved, value: source },
-            steps @ .., Stmt::Halt(Some(exit))] = body else { return Ok(false) };
-        if local(source) != Some(*binding) || analysis::escapes(steps, &[*saved]) { return Ok(false); }
+        let [Stmt::Decl { binding, value }, rest @ ..] = body else { return Ok(false) };
         let Expr::Call { target: Target::Decode { slots, selector: None }, args, .. } = &value.value
             else { return Ok(false) };
         let [crate::abi::Slot::Array(elem, None)] = slots.as_slice() else { return Ok(false) };
         let Some(fields) = abi::record_fields(elem) else { return Ok(false) };
         let Some(raw) = local(&args[0]) else { return Ok(false) };
-        let Ty::Array(row, None) = &value.ty else { return Ok(false) };
+        self.record_snapshot(scope, binding, fields, rest, |a| {
+            let input = scope.vars[&raw];
+            let (_, count, len) = a.validate_records(input, fields, false);
+            (a.add(input, 64), count, len)
+        })
+    }
+
+    fn record_snapshot(
+        &self, scope: &Scope, binding: &Local, fields: &[crate::abi::Slot], rest: &[Stmt],
+        prepare: impl FnOnce(&Asm) -> (Reg, Reg, Reg),
+    ) -> Result<bool> {
+        let [Stmt::Decl { binding: saved, value: source }, steps @ .., Stmt::Halt(Some(exit))] = rest
+            else { return Ok(false) };
+        if local(source) != Some(*binding) || analysis::escapes(steps, &[*saved]) { return Ok(false); }
+        let Ty::Array(row, None) = &source.ty else { return Ok(false) };
         if !self.fields.contains_key(row.as_ref()) || fields.iter().filter(|t| t.dynamic()).count() != 1 {
             return Ok(false);
         }
@@ -476,9 +587,7 @@ impl Generator<'_> {
         };
         let a = &self.a;
         a.isolated(|| {
-            let input = scope.vars[&raw];
-            let (_, count, len) = a.validate_records(input, fields, false);
-            let original = a.add(input, 64);
+            let (original, count, len) = prepare(a);
             let mut inner = scope.clone();
             let width = fields.len() as u32 * 32;
             inner.record_views.insert(*binding, width);

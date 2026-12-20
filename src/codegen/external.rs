@@ -59,6 +59,10 @@ pub(super) fn direct(stmt: &Stmt,status: Local,data: Local) -> bool {
         matches!(stmt,Stmt::Return(v) if matches!(v.as_slice(),[x] if reply_word(x,data)))
 }
 
+pub(super) fn is_identity(to: &[u8]) -> bool {
+    to.len() == 20 && to[..19] == [0;19] && to[19] == 4
+}
+
 pub(super) struct SelectedInput {
     pub(super) id: Local,
     default: Vec<u8>,
@@ -72,7 +76,6 @@ impl SelectedInput {
     }
 
     fn dense_mask(&self) -> Option<&[u8]> {
-        if self.choices.len() < 4 { return None; }
         let mut mask = None;
         for (i, (condition, _)) in self.choices.iter().rev().enumerate() {
             let Expr::Binary { op: Token::EqEq, left, right, .. } = &condition.value else { return None };
@@ -90,20 +93,41 @@ impl SelectedInput {
         mask
     }
 
-    fn dispatch(&self, a: &Asm, mask: &[u8], emit: &impl Fn(&[u8]) -> Result<()>) -> Result<()> {
+    fn dispatch(&self, a: &Asm, mask: &[u8], packed: bool, emit: &impl Fn(&[u8],u32) -> Result<()>) -> Result<()> {
+        const JUMP_BYTES: usize = 1 + size_of::<u32>();
+        const REMAINING: u32 = 32 - JUMP_BYTES as u32;
+        if packed && self.choices.len() < 32 / JUMP_BYTES && mask.len() == 32 && mask[..31] == [0;31] {
+            let targets: Vec<_> = self.choices.iter().map(|_| a.label()).collect();
+            a.push(&[0;32][..32 - JUMP_BYTES * (targets.len() + 1)]);
+            for &label in &targets { a.address(&[1], label); }
+            a.push(&[0;JUMP_BYTES]);
+            a.push_word(8 * JUMP_BYTES as u32);
+            a.push(mask);
+            a.op(CALLVALUE);
+            a.op(AND);
+            a.op(MUL);
+            a.op(SHR);
+            a.op(JUMPI);
+            emit(&self.default, REMAINING)?;
+            for (label, (_, data)) in targets.into_iter().zip(&self.choices) {
+                a.mark(label);
+                emit(data, REMAINING)?;
+            }
+            return Ok(());
+        }
         fn split(a: &Asm, input: &SelectedInput, mask: &[u8], fallback: Label,
-            range: std::ops::Range<usize>, emit: &impl Fn(&[u8]) -> Result<()>) -> Result<()>
+            range: std::ops::Range<usize>, emit: &impl Fn(&[u8],u32) -> Result<()>) -> Result<()>
         {
             if range.len() == 1 {
                 if range.start == 0 {
                     a.mark(fallback);
-                    return emit(&input.default);
+                    return emit(&input.default, 0);
                 }
                 if range.start > input.choices.len() {
                     a.jump(fallback);
                     return Ok(());
                 }
-                return emit(&input.choices[input.choices.len()-range.start].1);
+                return emit(&input.choices[input.choices.len()-range.start].1, 0);
             }
             let mid = range.start + range.len().next_power_of_two()/2;
             let lower = a.label();
@@ -187,8 +211,27 @@ impl Generator<'_> {
         Ok(())
     }
 
+    pub(super) fn emit_choices(&self, input: &SelectedInput, emit: impl Fn(&[u8], u32) -> Result<()>) -> Result<()> {
+        if let Some(mask) = input.dense_mask() {
+            return input.dispatch(&self.a, mask, true, &emit);
+        }
+        let mut targets = Vec::new();
+        for (condition, data) in &input.choices {
+            let label = self.a.label();
+            self.stack(&Scope::default(), condition, 1, 0)?;
+            self.a.branch_top(label);
+            targets.push((label, data));
+        }
+        emit(&input.default, 0)?;
+        for (label, data) in targets {
+            self.a.mark(label);
+            emit(data, 0)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn selected_entry(&self, body: &[Stmt]) -> Result<bool> {
-        let Some((input, rest)) = SelectedInput::parse(body) else { return Ok(false) };
+        let Some((input, rest)) = SelectedInput::parse(body) else { return self.identity_literal(body) };
         if let [Stmt::TupleDecl { bindings, value }, check, terminal] = rest
             && let [status, data] = bindings.as_slice()
             && let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value
@@ -202,6 +245,8 @@ impl Generator<'_> {
             return Ok(true);
         }
         let Some(plan) = SelectedReply::parse(input, rest) else { return Ok(false) };
+        if self.identity_batch(&plan)? { return Ok(true); }
+        self.a.reserve_prefix(ARGS);
         self.checked_batch_entry(&plan)
     }
 
@@ -209,14 +254,20 @@ impl Generator<'_> {
         let (Expr::Constant(to), Expr::Constant(amount)) = (&args[0].value, &args[1].value)
             else { bail!("expected constant call operands") };
         let a = &self.a;
+        if !is_identity(to) { a.reserve_prefix(ARGS); }
         let dynamic = a.label();
-        input.dispatch(a, mask, &|data| {
+        input.dispatch(a, mask, is_identity(to), &|data, extra| {
             let size = u32::try_from(data.len())?;
             let total = size.checked_add(4).context("call payload too large")?;
             a.push_parts(&size.to_le_bytes(), data);
             a.push(to);
             a.push_parts(amount, &size.to_be_bytes());
             a.op(CALL);
+            if is_identity(to) {
+                a.require_top();
+                a.pair(a.peak() + extra, total, op);
+                return Ok(());
+            }
             a.pair(SCRATCH, 5, SWAP);
             a.dup(SCRATCH, 32);
             let mut expected = [0;32];
@@ -231,6 +282,7 @@ impl Generator<'_> {
             a.pair(a.peak(), total, op);
             Ok(())
         })?;
+        if is_identity(to) { return Ok(()); }
         a.mark(dynamic);
         a.pair(SCRATCH + 4, 1, DUP);
         a.require_top();

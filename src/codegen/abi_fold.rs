@@ -357,6 +357,7 @@ fn read_constant(slot: &Slot, ty: &Ty, raw: &[u8], fields: &Fields) -> Option<(V
     let (value,size)=match (slot,ty) {
         (Slot::Tuple(slots),Ty::Struct {..}) => {
             let types=fields.get(ty)?;
+            if types.len()!=slots.len() {return None;}
             let (args,n)=read_fields(slots.iter().zip(types),raw,fields)?;
             (Expr::Call {target:Target::Constructor,args,checks:Checks::Proven},n)
         }
@@ -369,11 +370,13 @@ fn read_constant(slot: &Slot, ty: &Ty, raw: &[u8], fields: &Fields) -> Option<(V
         }
         (Slot::Bytes | Slot::String,Ty::Bytes) => {
             let n=number(head)?;
-            let end=32+n.next_multiple_of(32);
+            let end=32usize.checked_add(n.checked_next_multiple_of(32)?)?;
             if raw.get(32+n..end)?.iter().any(|&b| b!=0) {return None;}
             (Expr::Constant(raw[32..32+n].to_vec()),end)
         }
-        (Slot::Uint(256),Ty::Uint) | (Slot::Int(256),Ty::Sint) => (Expr::Constant(head.to_vec()),32),
+        (Slot::Uint(bits),Ty::Uint) if head[..32-(*bits/8) as usize].iter().all(|b| *b==0) =>
+            (Expr::Constant(head.to_vec()),32),
+        (Slot::Int(256),Ty::Sint) => (Expr::Constant(head.to_vec()),32),
         (Slot::Address,Ty::Address) if head[..12]==[0;12] => (Expr::Constant(head[12..].to_vec()),32),
         (Slot::Bool,Ty::Bool) if number(head)?<=1 => (Expr::Constant(head[31..].to_vec()),32),
         _ => return None,
@@ -405,7 +408,11 @@ fn decode_aggregate(v: &Value, known: &HashMap<Local,Value>, fields: &Fields) ->
     let input=match args[0].value {Expr::Local(id)=>known.get(&id)?, _=>&args[0]};
     let raw=literal(input)?;
     let body=if let Some(sig)=selector {raw.strip_prefix(sig.as_slice())?} else {raw};
-    let (mut values,n)=read_fields(std::iter::once((slot,&v.ty)),body,fields)?;
+    read_aggregate(slot, &v.ty, body, fields)
+}
+
+pub(super) fn read_aggregate(slot: &Slot, ty: &Ty, body: &[u8], fields: &Fields) -> Option<Value> {
+    let (mut values,n)=read_fields(std::iter::once((slot,ty)),body,fields)?;
     if n!=body.len() {return None;}
     values.pop()
 }
@@ -654,7 +661,7 @@ fn small(v: &Value) -> Option<u32> {
     number(literal(v)?).map(|n| n as u32)
 }
 
-fn input_byte(v: &Value) -> Option<u32> {
+pub(super) fn input_byte(v: &Value) -> Option<u32> {
     let (input, mask) = operands(v, Token::BitAnd)?;
     if small(mask)? != 255 { return None; }
     let (input, shift) = match operands(input, Token::Shr) {
@@ -664,6 +671,173 @@ fn input_byte(v: &Value) -> Option<u32> {
     if shift > 248 || shift % 8 != 0 || input.ty != Ty::Uint { return None; }
     matches!(input.value, Expr::Call { target: Target::Builtin(Builtin::CallValue), .. })
         .then_some(31 - shift/8)
+}
+
+struct IndexedRows<'a> {
+    seed: &'a Value,
+    lane: u32,
+    tails: Vec<&'a [u8]>,
+    hash: bool,
+    exit: EmptyRowExit<'a>,
+}
+
+impl<'a> IndexedRows<'a> {
+    fn parse(body: &'a [Stmt]) -> Option<Self> {
+        use analysis::local;
+        let exit = empty_row_exit(body)?;
+        let [prefix @ .., Stmt::While(steps), terminal] = body else { return None };
+        let counted = mutation::Counted::parse(steps)?;
+        let [Stmt::Decl { binding: key, value }, Stmt::Expr(push)] = counted.steps else { return None };
+        let Expr::Call { target: Target::Builtin(Builtin::Push), args, .. } = &push.value else { return None };
+        let rows = local(&args[0])?;
+        let Expr::Call { target: Target::Constructor, args, .. } = &args[1].value else { return None };
+        let [serial, bytes] = args.as_slice() else { return None };
+        let (pool, start, length) = byte_slice(bytes)?;
+        let (index, divisor) = operands(value, Token::Percent)?;
+        let init = |id| prefix.iter().find_map(|s| match s {
+            Stmt::Decl { binding, value } if *binding == id => Some(value),
+            _ => None,
+        });
+        let seed_id = |v: &Value| {
+            let (a, b) = operands(v, Token::Plus)?;
+            if local(a)? == counted.id { local(b) }
+            else if local(b)? == counted.id { local(a) }
+            else { None }
+        };
+        let id = seed_id(index)?;
+        if seed_id(serial)? != id || serial.ty != Ty::Uint { return None; }
+        let seed = init(id)?;
+        let (source, shift) = operands(seed, Token::Shr)?;
+        if !matches!(source.value, Expr::Call { target: Target::Builtin(Builtin::CallValue), .. })
+            || !(1..=255).contains(&small(shift)?) { return None; }
+        let array = |v: &Value| {
+            let Expr::Array(items) = &init(local(v)?)?.value else { return None };
+            Some(items.as_slice())
+        };
+        let column = |v: &Value| {
+            let Expr::Index { base, index, .. } = &v.value else { return None };
+            if local(index)? != *key { return None; }
+            array(base)
+        };
+        let (starts, widths) = (column(start)?, column(length)?);
+        let n = match &divisor.value {
+            Expr::Call { target: Target::Builtin(Builtin::Len), args, .. } => array(&args[0])?.len(),
+            _ => number(literal(divisor)?)?,
+        };
+        if !(1..=32).contains(&n) || widths.len() != n || starts.len() != n { return None; }
+        let bank = literal(init(pool)?)?;
+        let mut tails = Vec::new();
+        let mut total = 0usize;
+        for (start, width) in starts.iter().zip(widths) {
+            let pos = number(literal(start)?)?;
+            let len = number(literal(width)?)?;
+            let slice = bank.get(pos..pos.checked_add(len)?)?;
+            total += 64 + len.next_multiple_of(32);
+            if total > 4096 { return None; }
+            tails.push(slice);
+        }
+        let (Stmt::Halt(Some(out)) | Stmt::Revert(Some(out))) = terminal else { return None };
+        let hash = out.ty == Ty::Uint;
+        let encoded = if let Expr::Cast { value, .. } = &out.value {
+            let Expr::Call { args, .. } = &value.value else { return None };
+            &args[0]
+        } else { out };
+        let Expr::Call { target: Target::Encode { slots, .. }, args, .. } = &encoded.value else { return None };
+        let [Slot::Array(elem, None)] = slots.as_slice() else { return None };
+        if local(&args[0])? != rows || !matches!(&**elem, Slot::Tuple(fields)
+            if matches!(&**fields, [Slot::Uint(256), Slot::Bytes])) { return None; }
+        Some(Self { seed, lane: input_byte(exit.initializer)?, tails, hash, exit })
+    }
+
+    fn emit(&self, g: &Generator<'_>) -> Result<()> {
+        let a = &g.a;
+        let live = a.label();
+        a.op(CALLVALUE);
+        a.pair(self.lane, 1, DUP);
+        a.branch_top(live);
+        a.push(&self.exit.bytes);
+        a.pair(32, self.exit.bytes.len() as u32, self.exit.op);
+        a.mark(live);
+        let (count, first, end, current, offset, table) = (32, 64, 96, 128, 160, 192);
+        a.push(&[0; 31]);
+        a.pair(self.lane, 1, DUP);
+        g.stack(&Scope::default(), self.seed, 32, first)?;
+        a.pair(count, 64, DUP);
+        a.op(ADD);
+        a.dup(first, 32);
+        a.dup(count, 32);
+        a.push_word(32);
+        a.op(MUL);
+        let mut data = Vec::new();
+        let n = self.tails.len() as u32;
+        let payload = table + 16 * n;
+        for bytes in &self.tails {
+            let size = 64 + bytes.len().next_multiple_of(32);
+            let pos = data.len();
+            a.push(&((size + 32) as u64).to_be_bytes());
+            a.push(&(payload + pos as u32 + 24).to_be_bytes());
+            a.push(&(size as u32 - 24).to_be_bytes());
+            data.extend(word(64));
+            data.extend(word(bytes.len()));
+            data.extend_from_slice(bytes);
+            data.resize(pos + size, 0);
+        }
+        a.push(&data);
+        let base = payload + data.len() as u32;
+        a.push(&[0; 4]);
+        a.push_word(32);
+        a.dup(count, 32);
+        let lookup = |at: u32| {
+            a.push_word(n);
+            a.op(MOD);
+            a.push(&lanes([0, 0, 0, 0, 0, 0, 16, 0]));
+            a.op(MUL);
+            a.push(&lanes([0, 0, 0, 0, 0, 0, table + at, 8]));
+            a.op(ADD);
+            a.op(DUP);
+        };
+        let offsets = a.label();
+        a.mark(offsets);
+        a.dup(current, 32);
+        a.push_word(1);
+        a.op(ADD);
+        a.pair(current, 32, SWAP);
+        lookup(0);
+        a.dup(offset, 32);
+        a.op(ADD);
+        a.pair(offset, 32, SWAP);
+        a.pair(end, 64, DUP);
+        a.op(GT);
+        a.branch_top(offsets);
+        let rows = a.label();
+        a.mark(rows);
+        a.dup(first, 32);
+        a.push_word(1);
+        a.op(ADD);
+        a.pair(first, 32, SWAP);
+        a.dup(first, 32);
+        a.push_word(1);
+        a.op(SUB);
+        lookup(8);
+        a.op(DUP);
+        a.pair(first, 64, DUP);
+        a.op(LT);
+        a.branch_top(rows);
+        a.dup(offset, 32);
+        a.push_word(64);
+        a.op(ADD);
+        a.pair(offset, 32, SWAP);
+        if self.hash {
+            a.push(&(base + 4).to_be_bytes());
+            a.dup(offset, 4);
+            a.op(SHA3);
+            a.pair(0, 32, SWAP);
+            a.pair(0, 32, self.exit.op);
+        } else {
+            BatchExit::framed(a, base, offset, self.exit.op);
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct EmptyRowExit<'a> {
@@ -946,13 +1120,13 @@ impl BatchExit<'_> {
                 Self::framed(a, base, len, RETURN);
             }
             Self::Snapshot(value) => {
-                a.push(&payload.to_be_bytes());
+                a.push(&(payload + 32).to_be_bytes());
                 a.dup(len, 4);
                 a.op(DUP);
                 a.dup(len, 32);
                 a.dup(table_size, 32);
                 a.op(ADD);
-                a.push_word(payload + 96);
+                a.push_word(payload + 128);
                 a.op(ADD);
                 a.pair(0, 32, SWAP);
                 a.push(value);
@@ -962,6 +1136,8 @@ impl BatchExit<'_> {
                 a.dup(len, 32);
                 a.push_word(2);
                 a.op(MUL);
+                a.push_word(64);
+                a.op(ADD);
                 a.pair(len, 32, SWAP);
                 Self::framed(a, base, len, RETURN);
             }
@@ -970,42 +1146,122 @@ impl BatchExit<'_> {
 }
 
 impl SliceBatch<'_> {
-    fn single(&self, a: &Asm, second: Reg, right: Reg, pad: Reg) {
-        let last = pad + 32;
-        let fill = last + 32;
-        let len = fill + 32;
-        let base = len + 32;
-        a.dup(right, 32);
-        if self.growing {
-            a.push_word(1);
-            a.op(ADD);
-        }
-        a.push_word(0);
-        a.dup(last, 32);
+    fn short_tails(&self, a: &Asm, count: Reg, left: Reg, right: Reg, batch: Label) {
+        if !self.growing || self.data.len() < self.start as usize + 64 { return; }
+        a.dup(count, 32);
+        a.push_word(1);
+        a.op(GT);
+        a.branch_top(batch);
+        a.dup(left, 32);
+        a.push_word(1);
         a.op(SUB);
         a.push_word(31);
-        a.op(AND);
-        a.pair(last, 64, DUP);
+        a.op(GT);
+        a.branch_top(batch);
+        a.dup(right, 32);
+        a.push_word(63);
+        a.op(GT);
+        a.branch_top(batch);
+        let last = right + 32;
+        let pad = last + 32;
+        let fill = pad + 32;
+        let base = fill + 32;
+        a.dup(right, 32);
+        a.push_word(1);
         a.op(ADD);
-        a.dup(second, 32);
-        a.op(ADD);
-        a.push_word(128);
-        a.op(ADD);
+        a.push_word(60);
+        a.dup(left, 32);
+        a.op(SUB);
+        let short = a.label();
+        a.dup(right, 32);
+        a.push_word(32);
+        a.op(LT);
+        a.branch_top(short);
+        for padded in [64, 32] {
+            if padded == 32 { a.mark(short); }
+            a.push_word(padded);
+            a.dup(last, 32);
+            a.op(SUB);
+            let size = 288 + padded;
+            let output = if matches!(self.exit, BatchExit::Snapshot(_)) { size * 2 } else { size };
+            a.push(&output.to_le_bytes());
+            for n in [32, 1, 32, 96, 1, 160] { a.push_word(n); }
+            a.dup(left, 32);
+            a.push(&65u32.to_be_bytes());
+            a.dup(left, 4);
+            a.op(DUP);
+            a.dup(pad, 8);
+            a.op(DUP);
+            a.dup(last, 4);
+            a.push(&(64 + self.start).to_be_bytes());
+            a.dup(last, 4);
+            a.op(DUP);
+            a.dup(fill, 8);
+            a.op(DUP);
+            match self.exit {
+                BatchExit::Bytes(op) => a.pair(base, size + 4, op),
+                BatchExit::Digest => {
+                    a.pair(base + 4, size, SHA3);
+                    a.pair(base + 4 + size, 32, RETURN);
+                }
+                BatchExit::Forward(to, amount) => {
+                    a.push(to);
+                    a.push_parts(amount, &size.to_be_bytes());
+                    a.op(CALL);
+                    a.require_top();
+                    a.pair(28, 4, SWAP);
+                    BatchExit::framed(a, base, 0, RETURN);
+                }
+                BatchExit::Snapshot(value) => {
+                    a.pair(base + 4, size, DUP);
+                    a.push(value);
+                    a.pair(base + 4 + size + 128, 32, SWAP);
+                    a.pair(base, output + 4, RETURN);
+                }
+            }
+        }
+    }
+
+    fn vector_offsets(&self, a: &Asm, offset: Reg, count: Reg, table_size: Reg) {
+        let step = u32::from(self.growing);
+        let state = offset - 32;
+        let next = a.label();
+        a.push(&[0; 24]);
+        a.dup(count, 2);
+        a.push(&[0; 26]);
+        a.dup(table_size + 32, 4);
+        a.dup(table_size, 4);
+        a.push(&[0; 28]);
         a.push(&[0; 4]);
-        for word in [32, 1, 32, 96, 1] { a.push_word(word); }
-        a.pair(second, 64, DUP);
-        a.push(&33u32.to_be_bytes());
-        a.dup(second + 32, 4);
-        a.op(DUP);
-        a.dup(pad, 8);
-        a.op(DUP);
-        a.dup(last, 32);
-        a.push(&(32 + self.start).to_be_bytes());
-        a.dup(last, 4);
-        a.op(DUP);
-        a.dup(fill, 8);
-        a.op(DUP);
-        self.exit.finish(a, base, len, base + 4);
+        a.push_word(32);
+        a.dup(count, 32);
+        a.mark(next);
+        a.dup(state, 32);
+        a.push(&lanes([248 << 16, 0, 0, 0, 0, 0, 0, 8 * step]));
+        a.op(ADD);
+        a.pair(state, 32, SWAP);
+        a.push(&lanes([1; 8]));
+        a.op(MUL);
+        if self.growing {
+            a.push(&lanes([7, 6, 5, 4, 3, 2, 1, 0]));
+            a.op(ADD);
+        }
+        a.push(&lanes([0xffe0; 8]));
+        a.op(AND);
+        a.push(&[0; 28]);
+        a.pair(offset, 4, DUP);
+        a.op(ADD);
+        a.push(&lanes([1; 8]));
+        a.op(MUL);
+        a.pair(offset, 32, SWAP);
+        a.push_word(224);
+        a.op(SHR);
+        for i in (1..8).rev() {
+            a.push(&[0; 28]);
+            a.pair(offset + i * 4, 4, DUP);
+        }
+        a.pair(state + 1, 1, DUP);
+        a.branch_top(next);
     }
 
     fn emit_offsets(a: &Asm, offset: Reg) {
@@ -1025,7 +1281,7 @@ impl SliceBatch<'_> {
         a.branch_top(offsets);
     }
 
-    fn emit_rows(&self, a: &Asm, row_head: Reg, pad: Reg) {
+    fn emit_rows(&self, a: &Asm, row_head: Reg, pad: Reg, empty_left: bool) {
         let step = u32::from(self.growing);
         let ranges = row_head + 64;
         let remaining = ranges + 29;
@@ -1043,11 +1299,15 @@ impl SliceBatch<'_> {
         a.pair(ranges, 32, SWAP);
         a.push_word(255);
         a.op(AND);
-        a.pair(row_head, 72, DUP);
-        a.op(DUP);
-        a.dup(pad, 8);
-        a.op(DUP);
-        a.push(&[0;28]);
+        if empty_left {
+            a.push_word(128);
+            a.push(&[0;60]);
+        } else {
+            a.pair(row_head, 72, DUP);
+            a.op(DUP);
+            a.dup(pad, 8);
+            a.op(DUP);
+        }
         a.pair(ranges + 8, 12, DUP);
         a.op(DUP);
         a.pair(ranges + 20, 8, DUP);
@@ -1057,7 +1317,7 @@ impl SliceBatch<'_> {
     }
 
     fn emit(&self, a: &Asm) {
-        let input = 32 + self.data.len() as u32;
+        let input = 64 + self.data.len() as u32;
         let count = input + 32;
         let left = count + 32;
         let right = left + 32;
@@ -1067,13 +1327,15 @@ impl SliceBatch<'_> {
         let row_head = right_pad + 32;
         let ranges = row_head + 64;
         let table_size = ranges + 32;
-        let offset = table_size + 64 + 28;
+        let snapshot = matches!(self.exit, BatchExit::Snapshot(_));
+        let copy_length = table_size + 64;
+        let offset = table_size + 151 + 32 * u32::from(snapshot);
         let base = offset + 32;
         let byte = |index| {
             a.push(&[0; 31]);
             a.pair(input + index, 1, DUP);
         };
-        a.push(&[0;32]);
+        a.push(&[0;64]);
         a.push(self.data);
         a.op(CALLVALUE);
         byte(self.count);
@@ -1088,18 +1350,27 @@ impl SliceBatch<'_> {
         a.mark(start);
         byte(self.first);
         byte(self.last);
-        a.dup(left, 32);
-        a.dup(count, 32);
+        let batch = a.label();
+        self.short_tails(a, count, left, right, batch);
+        a.mark(batch);
+        let regular = a.label();
+        let prepared = a.label();
+        a.dup(left, 1);
+        a.branch_top(regular);
+        if self.data.len() < 255 {
+            a.dup(count, 32);
+            a.push_word(self.data.len() as u32 + 1);
+            a.op(LT);
+            a.require_top();
+        }
+        a.push_word(128);
+        a.push_word(0);
+        a.push_word(28);
+        a.jump(prepared);
+        a.mark(regular);
+        a.pair(count, 64, DUP);
         a.op(ADD);
         a.push_word(self.data.len() as u32 + 1);
-        a.op(LT);
-        a.require_top();
-        a.dup(right, 32);
-        if self.growing {
-            a.dup(count, 32);
-            a.op(ADD);
-        }
-        a.push_word(self.data.len() as u32 + 1 - self.start);
         a.op(LT);
         a.require_top();
         a.dup(left, 32);
@@ -1113,23 +1384,29 @@ impl SliceBatch<'_> {
         a.op(SUB);
         a.push_word(31);
         a.op(AND);
-        let batch = a.label();
-        a.dup(count, 32);
-        a.push_word(1);
-        a.op(GT);
-        a.branch_top(batch);
-        self.single(a, second, right, pad);
-        a.mark(batch);
+        a.push_word(28);
+        a.op(ADD);
+        a.mark(prepared);
+        if self.growing {
+            a.dup(right, 32);
+            a.dup(count, 32);
+            a.op(ADD);
+        } else {
+            a.dup(right, 32);
+        }
+        a.push_word(self.data.len() as u32 + 1 - self.start);
+        a.op(LT);
+        a.require_top();
         a.push_word(0);
         a.dup(right, 32);
         a.op(SUB);
         a.push_word(31);
         a.op(AND);
         a.pair(second, 64, DUP);
-        a.push(&32u32.to_be_bytes());
+        a.push(&64u32.to_be_bytes());
         a.dup(left, 4);
         a.dup(right, 4);
-        a.push(&(32 + self.start).to_be_bytes());
+        a.push(&(64 + self.start).to_be_bytes());
         a.dup(right, 4);
         a.dup(right_pad, 8);
         a.push(&[0]);
@@ -1139,28 +1416,49 @@ impl SliceBatch<'_> {
         a.push_word(32);
         a.op(MUL);
         let step = u32::from(self.growing);
-        a.dup(second, 32);
-        a.dup(right, 32);
+        a.pair(right, 64, DUP);
         a.op(ADD);
         a.push_word(63 + step);
         a.op(ADD);
         let width = table_size + 32;
+        let scalar = a.label();
+        let rows = a.label();
+        if snapshot {
+            a.push_word(32);
+        }
+        a.dup(count, 32);
+        a.push_word(7);
+        a.op(AND);
+        a.branch_top(scalar);
+        self.vector_offsets(a, offset, count, table_size);
+        a.jump(rows);
+        a.mark(scalar);
         a.push(&lanes([step, 255, 0, 0, 0, 0, 0, 0])[..28]);
         a.dup(width, 4);
         a.dup(count, 4);
         a.push(&[0; 20]);
         a.dup(table_size, 4);
-        a.push(&[0; 4]);
+        a.push(&[0; 32]);
         a.push_word(32);
         a.dup(count, 32);
-        Self::emit_offsets(a, offset);
-        self.emit_rows(a, row_head, pad);
+        Self::emit_offsets(a, offset - 28);
+        a.mark(rows);
+        let nonempty = a.label();
+        let done = a.label();
+        a.dup(left, 1);
+        a.branch_top(nonempty);
+        self.emit_rows(a, row_head, pad, true);
+        a.jump(done);
+        a.mark(nonempty);
+        self.emit_rows(a, row_head, pad, false);
+        a.mark(done);
         a.push(&[0;28]);
-        a.dup(offset, 4);
-        a.push_word(64);
+        a.pair(offset, 4, DUP);
+        let length = if snapshot { copy_length } else { count };
+        a.push_word(if snapshot { 32 } else { 64 });
         a.op(ADD);
-        a.pair(count, 32, SWAP);
-        if matches!(self.exit, BatchExit::Forward(..) | BatchExit::Snapshot(_)) {
+        a.pair(length, 32, SWAP);
+        if matches!(self.exit, BatchExit::Forward(..)) {
             a.dup(count, 32);
             a.push_word(base + 4);
             a.op(ADD);
@@ -1169,11 +1467,17 @@ impl SliceBatch<'_> {
             a.push(&64u32.to_be_bytes());
             a.op(POP);
         }
-        self.exit.finish(a, base, count, table_size);
+        self.exit.finish(a, base, length, table_size);
     }
 }
 
 impl Generator<'_> {
+    pub(super) fn indexed_rows(&self, body: &[Stmt]) -> Result<bool> {
+        let Some(plan) = IndexedRows::parse(body) else { return Ok(false) };
+        plan.emit(self)?;
+        Ok(true)
+    }
+
     pub(super) fn paired_slices(&self, body: &[Stmt]) -> bool {
         let Some(batch) = SliceBatch::parse(body) else { return false };
         batch.emit(&self.a);

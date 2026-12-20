@@ -22,6 +22,26 @@ fn scalar_lifetimes(body: &[Stmt]) -> HashMap<usize, Vec<Local>> {
 }
 
 impl Generator<'_> {
+    fn input_lanes(&self, scope: &mut Scope, body: &[Stmt]) -> usize {
+        let lanes: Vec<_> = body.iter().take(32).map_while(|stmt| {
+            let Stmt::Decl { binding, value } = stmt else { return None };
+            Some((*binding, abi_fold::input_byte(value)?))
+        }).collect();
+        if lanes.len() < 3 { return 0; }
+        let a = &self.a;
+        a.op(CALLVALUE);
+        a.store(SCRATCH);
+        for &(_, offset) in &lanes {
+            a.push(&[0; 31]);
+            a.pair(SCRATCH + offset, 1, DUP);
+        }
+        let first = a.store_words(lanes.len() as u32);
+        for (i, &(id, _)) in lanes.iter().enumerate() {
+            scope.vars.insert(id, first + 32 * i as u32);
+        }
+        lanes.len()
+    }
+
     pub(super) fn block(&self, parent: &Scope, body: &Block) -> Result<()> {
         self.guarded_block(parent, body, None)
     }
@@ -32,7 +52,7 @@ impl Generator<'_> {
         let mark = self.a.checkpoint();
         let mut scope = parent.clone();
         let lifetimes = scalar_lifetimes(body);
-        let mut index = 0;
+        let mut index = if guard.is_none() { self.input_lanes(&mut scope, body) } else { 0 };
         if let Some(plan) = &guard {
             let a = &self.a;
             scope.vars.insert(plan.index, a.zeroed_reg());

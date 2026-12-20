@@ -80,6 +80,24 @@ class ReleaseReport(unittest.TestCase):
     def accepts_complete_catalog(self):
         self.expect(self.report, accepted=True)
 
+    def enforces_exact_gas_ceiling(self):
+        for section, roles in zip(SECTIONS, ROLES):
+            for reference in ("hand", "hand_runtime"):
+                rows = self.report[section]
+                name = next(key for key, row in rows.items() if reference in row)
+                for metric in ("execution_gas", "tx_gas"):
+                    with self.subTest(section=section, reference=reference, metric=metric):
+                        sample = {key: copy.deepcopy(value) for key, value in rows[name].items()}
+                        sample[reference][metric] = 100_001
+                        for other in {"hand", "hand_runtime"} - {reference}:
+                            if other in sample:
+                                sample[other][metric] = 200_002
+                        report = dict(self.report, **{section: {**rows, name: sample}})
+                        sample[roles[0]][metric] = 300_003
+                        self.expect(report, accepted=True)
+                        sample[roles[0]][metric] += 1
+                        self.expect(report)
+
     def rejects_historical_catalog(self):
         names = inventory("benchmark_baseline.txt")
         self.assertEqual(len(names), 88)

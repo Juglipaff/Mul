@@ -24,6 +24,7 @@ impl Generator<'_> {
             self.stack(scope,node,32,0)?;
             return Ok(a.take());
         }
+        if let Some(reg) = self.scalar_byte_prefix(scope, node)? { return Ok(reg); }
         let mark = a.checkpoint();
         let result = match &node.value {
             Expr::Constant(data) => if *ty == Ty::Bytes {
