@@ -72,13 +72,4 @@ jobs:
         if: inputs.release_tag != ''
         run: |
           cargo bench --locked --bench performance > "$RUNNER_TEMP/performance.json"
-          python3 - "$RUNNER_TEMP/performance.json" <<'PY'
-          import json, sys
-          from pathlib import Path
-          report = json.loads(Path(sys.argv[1]).read_text())
-          baseline = Path("tests/fixtures/benchmark_baseline.txt").read_text().splitlines()[1:]
-          expected = {line.split()[0] for line in baseline}
-          if not expected or set(report["cases"]) != expected or report["count"] != len(expected):
-              raise SystemExit("Benchmark report differs from workload manifest")
-          print(f"Compared {len(expected)} workloads against handwritten V1 and Solidity")
-          PY
+          python3 scripts/validate-benchmarks.py "$RUNNER_TEMP/performance.json"

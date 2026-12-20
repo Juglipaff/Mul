@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "common/performance.rs"]
+mod perf;
+
 #[path = "common/runtime.rs"]
 mod runtime;
 
@@ -390,87 +394,7 @@ mod properties {
 mod performance {
     use super::*;
     use proptest::prelude::*;
-    use revm::primitives::Address;
-    use serde_json::{Value, json};
-    use std::{collections::BTreeMap, sync::OnceLock};
-
-    mod engine {
-        include!("../benches/performance/engine.rs");
-    }
-
-    mod hand {
-        include!("../benches/performance/hand.rs");
-    }
-
-    mod workloads {
-        include!("../benches/performance/workloads.rs");
-    }
-
-    use engine::Env;
-    use workloads::Case;
-
-    const FUNDS: u128 = 100_001;
-    const RESERVE_IN: u128 = 1_000_000;
-    const RESERVE_OUT: u128 = 2_000_000;
-
-    fn address(a: Address) -> Token {
-        Token::Address(ethabi::Address::from_slice(a.as_slice()))
-    }
-
-    fn selector(signature: &str) -> Vec<u8> {
-        Keccak256::digest(signature.as_bytes())[..4].to_vec()
-    }
-
-    fn abi(signature: &str, args: &[Token]) -> Vec<u8> {
-        [selector(signature),encode(args)].concat()
-    }
-
-    struct Fixture {
-        env: Env,
-        imports: BTreeMap<String,String>,
-        cases: BTreeMap<String,Case>,
-        baseline: BTreeMap<String,Cost>,
-    }
-
-    fn fixture() -> &'static Fixture {
-        static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let (env, imports) = Env::fixture();
-            let cases = workloads::all(&env).into_iter().map(|c| (c.name.clone(),c)).collect();
-            let baseline = include_str!("fixtures/benchmark_baseline.txt").lines().skip(1).map(|line| {
-                let mut fields = line.split_ascii_whitespace();
-                let name = fields.next().unwrap().to_owned();
-                let cost = Cost(std::array::from_fn(|_| fields.next().unwrap().parse().unwrap()));
-                assert!(fields.next().is_none());
-                (name,cost)
-            }).collect();
-            Fixture {env,imports,cases,baseline}
-        })
-    }
-
-    const FIELDS: [&str;6] = ["transaction gas","execution gas","program bytes","calldata gas","EVM steps","peak frame bytes"];
-
-    #[derive(Clone,Copy,Debug)]
-    struct Cost([u64;6]);
-
-    impl Cost {
-        fn read(metrics: &Value) -> Self {
-            Self([&metrics["tx_gas"],&metrics["execution_gas"],&metrics["program"]["bytes"],
-                &metrics["calldata_gas"],&metrics["steps"],&metrics["peak_frame_bytes"]]
-                .map(|v| v.as_u64().expect("benchmark metric")))
-        }
-
-        fn bound(self, name: &str, limits: [u64;6]) {
-            let failures: Vec<_> = self.0.into_iter().zip(limits).enumerate().filter_map(|(i,(actual,max))| {
-                (actual>max).then(|| format!("{} {actual} exceeds {max}",FIELDS[i]))
-            }).collect();
-            assert!(failures.is_empty(),"{name}: {}",failures.join(", "));
-        }
-
-        fn peak(self) -> u64 {
-            self.0[5]
-        }
-    }
+    use crate::perf::{fixture, Case, Env, Cost};
 
     fn measure(source: &str, value: u128, expected: u128) -> Cost {
         let case = Case {
@@ -482,18 +406,9 @@ mod performance {
     }
 
     fn profile(name: &str) -> (Cost,Cost,Cost) {
-        use mulc::{lexer::lex,parser::parse,sema::analyze,codegen::generate_typed};
         let f = fixture();
-        let case = &f.cases[name];
-        let ast = parse(&lex(&case.source).unwrap(),case.source.len()).unwrap();
-        let typed = analyze(&ast,"main.mul",&f.imports).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let code = generate_typed(&typed).unwrap();
-        let (actual,effects) = f.env.measure(case,"Mul",Some(&code));
-        let (hand,reference) = f.env.measure(case,"handwritten",Some(&case.hand));
-        let (_,native) = f.env.measure(case,"Solidity",None);
-        assert_eq!(effects,reference,"{name} handwritten effects");
-        assert_eq!(effects,native,"{name} Solidity effects");
-        (Cost::read(&actual),f.baseline[name],Cost::read(&hand))
+        let sample = f.sample(name);
+        (Cost::read(&sample.actual), f.baseline[name], Cost::read(&sample.manual))
     }
 
     macro_rules! reductions {
@@ -696,6 +611,21 @@ mod performance {
 
     mod budget_checks {
         include!("common/budgets.rs");
+
+        #[test]
+        fn measurement_contract_loaded_caps_keep_memory_separate_from_program_size() {
+            let f = super::fixture();
+            assert_eq!(f.baseline.len(),88);
+            for line in include_str!("fixtures/benchmark_baseline.txt").lines().skip(1) {
+                let mut fields = line.split_whitespace();
+                let name = fields.next().unwrap();
+                let values = fields.map(|s| s.parse::<u64>().unwrap()).collect::<Vec<_>>();
+                let cost = f.baseline[name];
+                assert_eq!(f.cases[name].name,name);
+                assert_eq!(cost.0.as_slice(),values,"{name}");
+                assert_eq!(cost.peak(),values[5],"{name}");
+            }
+        }
 
         fn violations(input: &Value, caps: [u64;6]) -> String {
             let cost = super::Cost::read(input);

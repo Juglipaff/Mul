@@ -1,6 +1,16 @@
 # Handwritten Multicall4 V1 vs Mul
 
-19 December 2026 UTC · **1,069 benchmarks** · [Benchmark method](benches/performance/README.md)
+20 December 2026 UTC · **1,069 benchmarks** · [Benchmark method](benches/performance/README.md)
+
+The full rerun matched all execution and transaction gas figures published on 19 December, including the 328 alternate comparisons. The [report validator](scripts/validate-benchmarks.py) accepted all 472 standard cases and 597 paired comparisons.
+
+| Mul compared with earlier Mul measurements | Lower | Equal | Higher |
+|---|---:|---:|---:|
+| Execution and transaction gas vs [standard reference](tests/fixtures/performance_reference.txt) | 436 | 36 | 0 |
+| Program size vs [original baseline](tests/fixtures/benchmark_baseline.txt) | 87 | 1 | 0 |
+| Peak frame memory vs original baseline | 87 | 1 | 0 |
+
+The original baseline covers 88 workloads. Only the empty program stayed unchanged in size and peak memory. The paired inventory lists names only, so the comparison with 19 December uses the gas figures in the tables below.
 
 Each row compares the same workload. **Below 1× means Mul uses less gas.** Ratios round to two decimals. Counts use exact gas.
 

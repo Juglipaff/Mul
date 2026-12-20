@@ -1295,3 +1295,596 @@ mod grammar_fuzzing {
 
 
 use harness::{campaign, check, example, framed, literal, word};
+
+mod independent_models {
+    use super::*;
+    use ethabi::{Token, encode};
+    use revm::primitives::hex;
+    use runtime::{COUNTER, ECHO, FAIL, REJECT};
+    use sha3::{Digest, Keccak256};
+
+    const ROW: &str = "struct Row {uint[] cells; bytes memo; bool live;}";
+    const UPDATE: &str = "fn update(Row r,uint n)->Row {
+        push(r.cells,n);r.memo=concat(r.memo,bytes(n));r.live=!r.live;return r;
+    }";
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Row {
+        cells: Vec<u128>,
+        memo: Vec<u8>,
+        live: bool,
+    }
+
+    impl Row {
+        fn native(&self) -> Vec<u8> {
+            let mut payload = (self.cells.len() as u32).to_le_bytes().to_vec();
+            for &n in &self.cells {
+                payload.extend(word(n));
+            }
+            payload.extend(framed(&self.memo));
+            payload.push(u8::from(self.live));
+            framed(&payload)
+        }
+
+        fn token(&self) -> Token {
+            Token::Tuple(vec![
+                Token::Array(self.cells.iter().map(|&n| Token::Uint(n.into())).collect()),
+                Token::Bytes(self.memo.clone()),
+                Token::Bool(self.live),
+            ])
+        }
+
+        fn updated(&self, n: u128) -> Self {
+            let mut row = self.clone();
+            row.cells.push(n);
+            row.memo.extend(word(n));
+            row.live = !row.live;
+            row
+        }
+    }
+
+    fn native(rows: &[Row]) -> Vec<u8> {
+        let mut bytes = (rows.len() as u32).to_le_bytes().to_vec();
+        for row in rows {
+            bytes.extend(row.native());
+        }
+        bytes
+    }
+
+    fn wire(rows: &[Row]) -> Vec<u8> {
+        encode(&[Token::Array(rows.iter().map(Row::token).collect())])
+    }
+
+    fn row() -> impl Strategy<Value = Row> {
+        let size = prop_oneof![Just(0usize), Just(1), Just(31), Just(32), Just(33), 0usize..66];
+        (prop::collection::vec(any::<u128>(), 0..4),
+         size.prop_flat_map(|n| prop::collection::vec(any::<u8>(), n)), any::<bool>())
+            .prop_map(|(cells,memo,live)| Row { cells, memo, live })
+    }
+
+    fn event(target: [u8;20], value: u64, input: &[u8]) -> Json {
+        json!([hex::encode(target), value, hex::encode(input)])
+    }
+
+    fn transaction(source: String, value: u64, revert: bool, payload: Vec<u8>, calls: Vec<Json>) -> Json {
+        let mut input = example(source, value, revert, payload);
+        input["calls"] = Json::Array(calls);
+        input
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Edit {
+        Append, Remove, Replace, Duplicate, Save, Restore, Detach, Rejoin, Helper, Swap, Trim, Grow,
+    }
+
+    fn submission(widths: &[u16], pool: &[u8], fail: bool, rollback: bool) -> Json {
+        let destination = if fail { FAIL } else { ECHO };
+        let exit = if rollback { "revert" } else { "halt" };
+        let mut source = format!("struct Packet {{uint number;bytes payload;}}
+            bytes pool={};uint[] widths=uint[]();", literal(pool));
+        for width in widths {
+            source.push_str(&format!("push(widths,{width});"));
+        }
+        source.push_str(&format!("call({},1,'start');
+            Packet[] batch=Packet[]();uint i=0;
+            while{{if(i==len(widths)){{break;}}
+                uint width=widths[i];i=i+1;
+                if(width==0){{continue;}}
+                push(batch,Packet(i,slice(pool,0,width)));
+            }}
+            (bool ok,bytes reply)=call({},2,(Packet[]).encode(batch));
+            call({},1,reply);{exit} concat(bytes(ok),reply);",
+            literal(&COUNTER), literal(&destination), literal(&COUNTER)));
+        let mut calls = vec![event(COUNTER, 1, b"start")];
+        let mut tokens = Vec::new();
+        for (index, &width) in widths.iter().enumerate() {
+            if width == 0 { continue; }
+            let Some(data) = pool.get(..usize::from(width)) else {
+                return transaction(source, 4, true, vec![], calls);
+            };
+            tokens.push(Token::Tuple(vec![
+                Token::Uint(((index + 1) as u64).into()), Token::Bytes(data.to_vec()),
+            ]));
+        }
+        let packet = encode(&[Token::Array(tokens)]);
+        calls.push(event(destination, 2, &packet));
+        calls.push(event(COUNTER, 1, &packet));
+        let mut output = vec![u8::from(!fail)];
+        output.extend(packet);
+        transaction(source, 4, rollback, framed(&output), calls)
+    }
+
+    #[test]
+    fn batch_submission_distinguishes_late_slice_failure_call_failure_and_rollback() {
+        let pool: Vec<u8> = (0..65).collect();
+        for widths in [&[][..], &[0, 0], &[1, 0, 31, 32, 33, 65], &[32, 66, 1]] {
+            for fail in [false, true] {
+                for rollback in [false, true] {
+                    check(&submission(widths, &pool, fail, rollback));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_batch_submissions_match_ordered_effects_and_exact_wire_bytes() {
+        let width = prop_oneof![Just(0u16), Just(31), Just(32), Just(33), 0u16..68];
+        let inputs = (prop::collection::vec(width, 0..8),
+            prop::collection::vec(any::<u8>(), 32..68), any::<bool>(), any::<bool>());
+        campaign("packet-submission", inputs.prop_map(|(widths, pool, fail, rollback)| {
+            submission(&widths, &pool, fail, rollback)
+        }));
+    }
+
+    impl Edit {
+        fn render(self, i: usize, byte: u8) -> String {
+            let arg = format!("callvalue()+{byte}");
+            let target = format!("a[{i}]");
+            match self {
+                Edit::Append => format!("push({target}.cells,{arg});"),
+                Edit::Remove => format!("pop({target}.cells);"),
+                Edit::Replace => format!("{target}.cells[0]={arg};"),
+                Edit::Duplicate => format!("{target}=a[{}];", 1 - i),
+                Edit::Save => "saved=a;".into(),
+                Edit::Restore => "a=saved;".into(),
+                Edit::Detach => format!("child={target};push(child.cells,{arg});"),
+                Edit::Rejoin => format!("{target}=child;child.memo=0x;"),
+                Edit::Helper => format!("{target}=update({target},{arg});"),
+                Edit::Swap => "a=concat(slice(a,1,1),slice(a,0,1));".into(),
+                Edit::Trim => "pop(a);push(a,child);".into(),
+                Edit::Grow => format!("{target}.memo=concat({target}.memo,bytes({arg}));"),
+            }
+        }
+    }
+
+    struct RowHistory {
+        rows: Vec<Row>,
+        saved: Vec<Row>,
+        child: Row,
+    }
+
+    impl RowHistory {
+        fn apply(&mut self, op: Edit, i: usize, n: u128) -> Option<()> {
+            let Self { rows, saved, child } = self;
+            match op {
+                Edit::Append => rows[i].cells.push(n),
+                Edit::Remove => { rows[i].cells.pop()?; }
+                Edit::Replace => *rows[i].cells.first_mut()? = n,
+                Edit::Duplicate => rows[i] = rows[1 - i].clone(),
+                Edit::Save => *saved = rows.clone(),
+                Edit::Restore => *rows = saved.clone(),
+                Edit::Detach => {
+                    *child = rows[i].clone();
+                    child.cells.push(n);
+                }
+                Edit::Rejoin => {
+                    rows[i] = child.clone();
+                    child.memo.clear();
+                }
+                Edit::Helper => rows[i] = rows[i].updated(n),
+                Edit::Swap => rows.swap(0, 1),
+                Edit::Trim => rows[1] = child.clone(),
+                Edit::Grow => rows[i].memo.extend(word(n)),
+            }
+            Some(())
+        }
+    }
+
+    fn history(value: u64, memo: &[u8], edits: &[(Edit, usize, u8)], reject: bool) -> Json {
+        let mut source = format!("{ROW}{UPDATE}
+            Row seed=Row([callvalue()],{},true);Row[] a=[seed,seed];
+            Row[] saved=a;Row child=a[0];call({},1,'begin');", literal(memo), literal(&COUNTER));
+        let seed = Row { cells: vec![value.into()], memo: memo.to_vec(), live: true };
+        let rows = vec![seed.clone(), seed.clone()];
+        let mut model = RowHistory { saved: rows.clone(), rows, child: seed };
+        let mut calls = vec![event(COUNTER,1,b"begin")];
+        let mut trapped = false;
+        for &(op, index, byte) in edits {
+            let i = index % model.rows.len();
+            let n = u128::from(value) + u128::from(byte);
+            source.push_str(&op.render(i, byte));
+            trapped = trapped || model.apply(op, i, n).is_none();
+        }
+        let RowHistory { mut rows, saved, child } = model;
+        let exit = if reject { "revert" } else { "halt" };
+        source.push_str(&format!("call({},1,child.memo);push(saved,child);{exit} concat(a,saved);",
+                                 literal(&COUNTER)));
+        if trapped {
+            return transaction(source, value, true, vec![], calls);
+        }
+        calls.push(event(COUNTER,1,&child.memo));
+        rows.extend(saved);
+        rows.push(child);
+        transaction(source, value, reject, native(&rows), calls)
+    }
+
+    #[test]
+    fn detached_children_and_restored_snapshots_survive_reallocation() {
+        use Edit::*;
+        let edits = [(Duplicate,1,0),(Detach,0,5),(Grow,1,4),(Save,0,0),(Remove,0,0),
+                     (Trim,0,0),(Restore,0,0),(Rejoin,1,0),(Helper,0,8),(Swap,0,0)];
+        for reject in [false,true] {
+            check(&history(7,b"old",&edits,reject));
+        }
+    }
+
+    #[test]
+    fn first_bad_nested_access_prevents_recovery_and_later_calls() {
+        use Edit::*;
+        for op in [Remove, Replace] {
+            check(&history(9,b"before",&[(Remove,0,0),(op,0,2),(Restore,0,0)],false));
+        }
+    }
+
+    #[test]
+    fn generated_nested_value_histories() {
+        use Edit::*;
+        let op = prop::sample::select(vec![Append,Remove,Replace,Duplicate,Save,Restore,
+                                           Detach,Rejoin,Helper,Swap,Trim,Grow]);
+        campaign("nested-value-histories", (
+            2u64..=65535, prop::collection::vec(any::<u8>(),0..34),
+            prop::collection::vec((op,0usize..2,any::<u8>()),1..=7), any::<bool>()
+        ).prop_map(|(n,memo,edits,reject)| history(n,&memo,&edits,reject)));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        Clean, Head, Count, Duplicate, Reordered, OffsetBase, Gap, Overlap,
+        Unaligned, Flag, Length, Padding, Short, Extra, CellCount, HighOffset,
+    }
+
+    const FAULTS: [Fault; 16] = [
+        Fault::Clean, Fault::Head, Fault::Count, Fault::Duplicate, Fault::Reordered,
+        Fault::OffsetBase, Fault::Gap, Fault::Overlap, Fault::Unaligned, Fault::Flag,
+        Fault::Length, Fault::Padding, Fault::Short, Fault::Extra, Fault::CellCount,
+        Fault::HighOffset,
+    ];
+
+    fn set_word(raw: &mut [u8], pos: usize, n: usize) {
+        raw[pos..pos+32].copy_from_slice(&word(n as u128));
+    }
+
+    fn corrupt(rows: &[Row;2], fault: Fault) -> Vec<u8> {
+        let mut raw = wire(rows);
+        let first = 128;
+        let second = first + 32 * (5 + rows[0].cells.len() + rows[0].memo.len().div_ceil(32));
+        let cells = second + 96;
+        let memo = cells + 32 * (1 + rows[1].cells.len());
+        match fault {
+            Fault::Clean => (),
+            Fault::Head => set_word(&mut raw,0,0),
+            Fault::Count => set_word(&mut raw,32,1usize << 32),
+            Fault::Duplicate => set_word(&mut raw,96,64),
+            Fault::Reordered => {
+                set_word(&mut raw,64,second-64);
+                set_word(&mut raw,96,64);
+            }
+            Fault::OffsetBase => set_word(&mut raw,96,second-32),
+            Fault::Gap => {
+                raw.splice(memo..memo, [0u8;32]);
+                set_word(&mut raw,second+32,memo-second+32);
+            }
+            Fault::Overlap => set_word(&mut raw,second+32,96),
+            Fault::Unaligned => set_word(&mut raw,second+32,memo-second+1),
+            Fault::Flag => set_word(&mut raw,second+64,2),
+            Fault::Length => raw[memo] = 1,
+            Fault::Padding => {
+                assert_ne!(rows[1].memo.len()%32,0);
+                *raw.last_mut().unwrap() = 1;
+            }
+            Fault::Short => { raw.pop(); }
+            Fault::Extra => raw.extend([0;32]),
+            Fault::CellCount => set_word(&mut raw,cells,1usize << 32),
+            Fault::HighOffset => raw[second+32] = 1,
+        }
+        raw
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Consumer { Discard, Project, Native, Reencode, Digest, Reject }
+
+    const CONSUMERS: [Consumer;6] = [Consumer::Discard,Consumer::Project,Consumer::Native,
+                                    Consumer::Reencode,Consumer::Digest,Consumer::Reject];
+
+    fn decoding(mut rows: [Row;2], fault: Fault, consumer: Consumer) -> Json {
+        if fault == Fault::Padding && rows[1].memo.len()%32 == 0 {
+            rows[1].memo.push(0);
+        }
+        let input = corrupt(&rows,fault);
+        let valid = fault == Fault::Clean;
+        let mut source = format!("{ROW}
+            call({},2,'start');(bool ok,bytes input)=call({},1,{});
+            if(!ok){{revert 'unexpected';}}", literal(&COUNTER), literal(&ECHO), literal(&input));
+        source.push_str("Row[] decoded=(Row[]).decode(input);");
+        source.push_str(&format!("call({},2,'after');",literal(&COUNTER)));
+        let (exit,payload) = match consumer {
+            Consumer::Discard => ("halt 7;",word(7)),
+            Consumer::Project => ("halt decoded[0].live;",vec![u8::from(rows[0].live)]),
+            Consumer::Native => ("halt decoded;",native(&rows)),
+            Consumer::Reencode => ("halt (Row[]).encode(decoded);",framed(&wire(&rows))),
+            Consumer::Digest => ("halt uint(keccak((Row[]).encode(decoded)));",Keccak256::digest(wire(&rows)).to_vec()),
+            Consumer::Reject => ("revert decoded[1].memo;",framed(&rows[1].memo)),
+        };
+        source.push_str(exit);
+        let mut calls = vec![event(COUNTER,2,b"start"),event(ECHO,1,&input)];
+        if valid { calls.push(event(COUNTER,2,b"after")); }
+        transaction(source,8,!valid || matches!(consumer,Consumer::Reject),
+                    if valid { payload } else { vec![] },calls)
+    }
+
+    fn sample() -> [Row;2] {
+        [Row { cells:vec![], memo:vec![], live:false },
+         Row { cells:vec![0,u128::MAX], memo:vec![0x81;33], live:true }]
+    }
+
+    #[test]
+    fn canonical_rows_are_observable_through_each_consumer() {
+        for consumer in CONSUMERS {
+            check(&decoding(sample(), Fault::Clean, consumer));
+        }
+    }
+
+    #[test]
+    fn malformed_unread_fields_abort_before_the_next_effect() {
+        for fault in &FAULTS[1..] {
+            for consumer in [Consumer::Discard,Consumer::Project] {
+                check(&decoding(sample(), *fault, consumer));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_canonical_rows_preserve_native_and_wire_values() {
+        campaign("nested-canonical", (row(),row(),prop::sample::select(CONSUMERS.to_vec()))
+            .prop_map(|(a,b,consumer)| decoding([a,b],Fault::Clean,consumer)));
+    }
+
+    #[test]
+    fn generated_recursive_corruptions_revert_before_consumption() {
+        campaign("nested-corruptions", (row(),row(),prop::sample::select(FAULTS[1..].to_vec()),
+            prop::sample::select(CONSUMERS.to_vec()))
+            .prop_map(|(a,b,fault,consumer)| decoding([a,b],fault,consumer)));
+    }
+
+    fn scalar_case(n: u8, signed: i8, address: [u8;20], tag: [u8;3], fault: usize) -> Json {
+        let fields = Token::Tuple(vec![
+            Token::Uint(n.into()), Token::Bool(n != 0), Token::Address(address.into()),
+            Token::Int(ethabi::ethereum_types::U256::from_big_endian(&[
+                vec![if signed < 0 {255} else {0};31], vec![signed as u8]
+            ].concat())), Token::FixedBytes(tag.to_vec()),
+        ]);
+        let mut input = encode(&[Token::Array(vec![fields.clone(),fields])]);
+        let second = 64 + 5*32;
+        match fault {
+            0 => (),
+            1 => input[second+30] = 1,
+            2 => input[second+63] = 2,
+            3 => input[second+64] = 1,
+            4 => input[second+96] ^= 0xff,
+            5 => input[second+131] = 1,
+            _ => unreachable!(),
+        }
+        let source = format!("struct Item {{uint n;bool active;address owner;sint delta;bytes tag;}}
+            (bool ok,bytes raw)=call({},1,{});
+            Item[] items=((uint8,bool,address,int8,bytes3)[]).decode(raw);
+            call({},1,items[0].tag);
+            halt ((uint8,bool,address,int8,bytes3)[]).encode(items);",
+            literal(&ECHO),literal(&input),literal(&COUNTER));
+        let mut calls = vec![event(ECHO,1,&input)];
+        if fault == 0 { calls.push(event(COUNTER,1,&tag)); }
+        transaction(source,4,fault != 0,if fault == 0 { framed(&input) } else { vec![] },calls)
+    }
+
+    #[test]
+    fn second_element_scalar_words_require_canonical_extension_and_padding() {
+        for fault in 0..=5 {
+            check(&scalar_case(255,-128,[0xff;20],[0,1,255],fault));
+        }
+    }
+
+    #[test]
+    fn generated_narrow_abi_fields_validate_before_the_first_projection() {
+        campaign("nested-scalar-words", (any::<u8>(),any::<i8>(),any::<[u8;20]>(),
+            any::<[u8;3]>(),0usize..6).prop_map(|(n,s,a,t,f)| scalar_case(n,s,a,t,f)));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Exit { Commit, Rollback, Bubble, Bounds, BadDecode, Early }
+
+    fn batch(rows: Vec<Row>, to: [u8;20], amount: u64, value: u64, exit: Exit) -> Json {
+        let raw = wire(&rows);
+        let guard = match exit {
+            Exit::Bubble => "if(!ok){revert reply;}",
+            Exit::Bounds => "current[j].cells[len(current[j].cells)];",
+            Exit::BadDecode => "(uint8).decode(slice(request,0,31));",
+            _ => "",
+        };
+        let early = if matches!(exit,Exit::Early) { "if(rows[j].live){revert rows[j].memo;}" } else { "" };
+        let finish = if matches!(exit,Exit::Rollback) { "revert" } else { "halt" };
+        let source = format!("{ROW}{UPDATE}
+            call({},1,'begin');
+            (bool received,bytes input)=call({},0,{});
+            Row[] rows=(Row[]).decode(input);
+            Row[] current=rows;uint i=0;bytes replies=0x;
+            while{{
+                if(i==len(current)){{break;}}
+                uint j=i;i=i+1;
+                {early}
+                if(!rows[j].live){{continue;}}
+                current[j]=update(current[j],callvalue()+j);
+                bytes request=keccak((Row).encode(current[j]));
+                (bool ok,bytes reply)=call({},{amount},request);
+                {guard}
+                replies=concat(replies,concat(bytes(ok),reply));
+            }}
+            call({},0,replies);
+            {finish} (Row[],Row[],bytes,uint256).encode(rows,current,replies,balance(self()));",
+            literal(&COUNTER),literal(&ECHO),literal(&raw),literal(&to),literal(&COUNTER));
+        let mut calls = vec![event(COUNTER,1,b"begin"),event(ECHO,0,&raw)];
+        let mut balance = value-1;
+        let mut counter = 1u128;
+        let mut current = rows.clone();
+        let mut replies = Vec::new();
+        for (j,row) in rows.iter().enumerate().filter(|(_,r)| r.live) {
+            if matches!(exit,Exit::Early) {
+                return transaction(source,value,true,framed(&row.memo),calls);
+            }
+            current[j] = row.updated(u128::from(value)+j as u128);
+            let request = Keccak256::digest(encode(&[current[j].token()])).to_vec();
+            calls.push(event(to,amount,&request));
+            let (ok,reply) = if amount > balance {
+                (false,vec![])
+            } else if to == COUNTER {
+                counter += 1;
+                (true,word(counter))
+            } else if to == REJECT {
+                (false,word(1))
+            } else {
+                (to == ECHO,request)
+            };
+            if ok { balance -= amount; }
+            match exit {
+                Exit::Bubble if !ok => return transaction(source,value,true,framed(&reply),calls),
+                Exit::Bounds | Exit::BadDecode => return transaction(source,value,true,vec![],calls),
+                _ => (),
+            }
+            replies.push(u8::from(ok));
+            replies.extend(reply);
+        }
+        calls.push(event(COUNTER,0,&replies));
+        let array = |items: &[Row]| Token::Array(items.iter().map(Row::token).collect());
+        let output = encode(&[array(&rows),array(&current),Token::Bytes(replies),Token::Uint(balance.into())]);
+        transaction(source,value,matches!(exit,Exit::Rollback),framed(&output),calls)
+    }
+
+    #[test]
+    fn filtered_batches_preserve_input_and_commit_only_successful_subcalls() {
+        let [mut a,b] = sample();
+        a.live = true;
+        for to in [COUNTER,ECHO,FAIL,REJECT] {
+            for exit in [Exit::Commit,Exit::Rollback] {
+                check(&batch(vec![a.clone(),b.clone()],to,3,5,exit));
+            }
+        }
+    }
+
+    #[test]
+    fn failures_at_distinct_stages_have_distinct_payloads_and_call_prefixes() {
+        let [skip,live] = sample();
+        for (exit,to,expected_calls) in [
+            (Exit::Early,ECHO,2), (Exit::Bounds,COUNTER,3), (Exit::BadDecode,COUNTER,3),
+            (Exit::Bubble,FAIL,3), (Exit::Bubble,REJECT,3), (Exit::Rollback,COUNTER,5),
+        ] {
+            let input = batch(vec![skip.clone(),live.clone(),live.clone()],to,2,9,exit);
+            assert_eq!(input["calls"].as_array().unwrap().len(),expected_calls);
+            assert_eq!(input["revert"],true);
+            check(&input);
+        }
+    }
+
+    #[test]
+    fn filtered_or_empty_batches_skip_traps_but_still_finalize() {
+        for rows in [vec![],vec![sample()[0].clone()]] {
+            check(&batch(rows,FAIL,1,2,Exit::BadDecode));
+        }
+    }
+
+    #[test]
+    fn generated_batches_combine_filtering_snapshots_and_effects() {
+        let target = prop::sample::select(vec![COUNTER,ECHO,FAIL,REJECT]);
+        campaign("batch-effects", (prop::collection::vec(row(),0..=3), target,0u64..5,1u64..10,
+            any::<bool>()).prop_map(|(rows,to,amount,value,rollback)|
+                batch(rows,to,amount,value,if rollback { Exit::Rollback } else { Exit::Commit })));
+    }
+
+    #[test]
+    fn generated_first_failures_preserve_only_attempted_calls() {
+        let exit = prop::sample::select(vec![Exit::Bubble,Exit::Bounds,Exit::BadDecode,Exit::Early]);
+        campaign("batch-first-failure", (row(),row(),exit,any::<bool>(),1u64..8)
+            .prop_map(|(mut a,mut b,exit,reject,value)| {
+                a.live = false;
+                b.live = true;
+                let to = match exit {
+                    Exit::Bubble if reject => REJECT,
+                    Exit::Bubble => FAIL,
+                    _ => COUNTER,
+                };
+                batch(vec![a,b.clone(),b],to,1,value,exit)
+            }));
+    }
+
+    fn competing_failures(value: u64, first: usize, second: usize, memo: &[u8]) -> Json {
+        let mut source = format!("bytes memo={};uint[] xs=[callvalue()];",literal(memo));
+        let mut calls = vec![];
+        let mut failure = None;
+        for (index,kind) in [first,second].into_iter().enumerate() {
+            let marker = word(index as u128);
+            source.push_str(&format!("call({},1,bytes(callvalue()-callvalue()+{index}));",literal(&COUNTER)));
+            if failure.is_none() { calls.push(event(COUNTER,1,&marker)); }
+            let (statement,expected) = match kind {
+                0 => ("if(callvalue()==0){revert memo;}",None),
+                1 => ("if(callvalue()!=0){revert memo;}",Some(framed(memo))),
+                2 => ("xs[callvalue()];",Some(vec![])),
+                3 => ("(bool).decode(bytes(callvalue()));",Some(vec![])),
+                4 => ("if(callvalue()!=0){revert callvalue();}",Some(word(value.into()))),
+                _ => unreachable!(),
+            };
+            source.push_str(statement);
+            if failure.is_none() { failure = expected; }
+        }
+        source.push_str(&format!("call({},1,memo);halt keccak(memo);",literal(&ECHO)));
+        if let Some(payload) = failure {
+            transaction(source,value,true,payload,calls)
+        } else {
+            calls.push(event(ECHO,1,memo));
+            transaction(source,value,false,framed(&Keccak256::digest(memo)),calls)
+        }
+    }
+
+    #[test]
+    fn competing_traps_and_explicit_reverts_respect_source_order() {
+        for (first,second) in [(1,2),(2,1),(3,4),(4,3),(0,1),(0,0)] {
+            check(&competing_failures(7,first,second,b"first"));
+        }
+    }
+
+    #[test]
+    fn generated_competing_exits_keep_the_first_failure() {
+        campaign("competing-exits", (3u64..=65535,0usize..5,0usize..5,
+            prop::collection::vec(any::<u8>(),0..66))
+            .prop_map(|(value,a,b,memo)| competing_failures(value,a,b,&memo)));
+    }
+
+    #[test]
+    fn replay_needs_only_the_saved_case_and_preserves_the_expected_effects() {
+        let case = competing_failures(7,0,1,&[0,255]);
+        let record = json!({"campaign":"competing-exits","seed":41,"case":case});
+        let encoded = serde_json::to_vec_pretty(&record).unwrap();
+        let restored: Json = serde_json::from_slice(&encoded).unwrap();
+        let replay = &restored["case"];
+        assert_eq!(replay["payload"],"0200000000ff");
+        assert_eq!(replay["revert"],true);
+        assert_eq!(replay["calls"],json!([event(COUNTER,1,&word(0)),event(COUNTER,1,&word(1))]));
+        check(replay);
+    }
+}

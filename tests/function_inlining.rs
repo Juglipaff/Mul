@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "common/performance.rs"]
+mod perf;
+
 #[path = "common/runtime.rs"]
 mod runtime;
 #[path = "common/analysis.rs"]
@@ -410,125 +414,19 @@ mod properties {
 
 mod performance {
     use super::*;
-    use ethabi::{Token, encode};
-    use revm::primitives::hex;
-    use sha3::{Digest, Keccak256};
     use proptest::prelude::*;
-    use revm::primitives::Address;
-    use serde_json::{Value, json};
-    use std::{collections::BTreeMap, sync::OnceLock};
-
-    mod engine {
-        include!("../benches/performance/engine.rs");
-    }
-
-    mod hand {
-        include!("../benches/performance/hand.rs");
-    }
-
-    mod workloads {
-        include!("../benches/performance/workloads.rs");
-    }
-
-    use engine::Env;
-    use workloads::Case;
-
-    const FUNDS: u128 = 100_001;
-    const RESERVE_IN: u128 = 1_000_000;
-    const RESERVE_OUT: u128 = 2_000_000;
-
-    fn num(n: u128) -> Token {
-        Token::Uint(n.into())
-    }
-
-    fn address(a: Address) -> Token {
-        Token::Address(ethabi::Address::from_slice(a.as_slice()))
-    }
-
-    fn selector(signature: &str) -> Vec<u8> {
-        Keccak256::digest(signature.as_bytes())[..4].to_vec()
-    }
-
-    fn abi(signature: &str, args: &[Token]) -> Vec<u8> {
-        [selector(signature),encode(args)].concat()
-    }
-
-    struct Fixture {
-        env: Env,
-        imports: BTreeMap<String,String>,
-        cases: BTreeMap<String,Case>,
-    }
-
-    fn fixture() -> &'static Fixture {
-        static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let (env, imports) = Env::fixture();
-            let cases = workloads::all(&env).into_iter().map(|c| (c.name.clone(),c)).collect();
-            Fixture {env,imports,cases}
-        })
-    }
-
-    const FIELDS: [&str;6] = ["transaction gas","execution gas","program bytes","calldata gas","EVM steps","peak frame bytes"];
-
-    #[derive(Clone,Copy,Debug)]
-    struct Cost([u64;6]);
-
-    impl Cost {
-        fn read(metrics: &Value) -> Self {
-            Self([&metrics["tx_gas"],&metrics["execution_gas"],&metrics["program"]["bytes"],
-                &metrics["calldata_gas"],&metrics["steps"],&metrics["peak_frame_bytes"]]
-                .map(|v| v.as_u64().expect("benchmark metric")))
-        }
-
-        fn excess(self, limit: Self) -> Vec<String> {
-            FIELDS.iter().zip(self.0).zip(limit.0).filter_map(|((field,value),cap)| {
-                (value>cap).then(|| format!("{field} {value} exceeds {cap}"))
-            }).collect()
-        }
-    }
-
-    fn measure(source: &str, value: u128, expected: &[u8]) -> (Cost,engine::Effects) {
-        let case = Case {
-            name:source.into(),source:source.into(),value,expected:expected.to_vec(),
-            native:vec![],hand:vec![],revert:false,calls:0,
-        };
-        let code = compile(source);
-        let (metrics,effects) = fixture().env.measure(&case,"Mul",Some(&code));
-        (Cost::read(&metrics),effects)
-    }
-
-    fn within(name: &str, actual: Cost, control: Cost, allowance: [u64;6]) {
-        let cap = Cost(std::array::from_fn(|i| control.0[i]+allowance[i]));
-        let issues = actual.excess(cap);
-        assert!(issues.is_empty(),"{name}: {}\nactual {actual:?}, reference {control:?}",issues.join(", "));
-    }
-
-    fn equivalent(source: &str, control: &str, value: u128, expected: Vec<u8>, allowance: [u64;6]) {
-        let (actual,effects) = measure(source,value,&expected);
-        let (baseline,reference) = measure(control,value,&expected);
-        assert_eq!(effects,reference,"{source}");
-        within(source,actual,baseline,allowance);
-    }
+    use crate::perf::{fixture, Case, Env, Cost, measure, within, equivalent};
+    use sha3::{Digest, Keccak256};
 
     #[test]
     fn benchmark_effects_and_regression_limits() {
-        use mulc::{lexer::lex,parser::parse,sema::analyze,codegen::generate_typed};
         let f = fixture();
         let mut failures = vec![];
         let mut count = 0;
-        for row in include_str!("fixtures/benchmark_baseline.txt").lines().skip(1) {
-            let mut columns = row.split_ascii_whitespace();
-            let name = columns.next().unwrap();
-            let baseline = Cost(std::array::from_fn(|_| columns.next().unwrap().parse().unwrap()));
+        for (key, baseline) in &f.baseline {
+            let name = key.as_str();
             let case = &f.cases[name];
-            let ast = parse(&lex(&case.source).unwrap(),case.source.len()).unwrap();
-            let typed = analyze(&ast,"main.mul",&f.imports).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let code = generate_typed(&typed).unwrap();
-            let (_,native) = f.env.measure(case,"Solidity",None);
-            let (manual,reference) = f.env.measure(case,"handwritten",Some(&case.hand));
-            let (actual,effects) = f.env.measure(case,"Mul",Some(&code));
-            assert_eq!(effects,reference,"{name}: V1 effects");
-            assert_eq!(effects,native,"{name}: Solidity effects");
+            let result = f.sample(name);
             let family = name.split('/').next().unwrap();
             let percent = match family {
                 "pair" => 65,
@@ -539,14 +437,14 @@ mod performance {
                 "middle" => 35,
                 _ => 0,
             };
-            let hand = Cost::read(&manual);
+            let hand = Cost::read(&result.manual);
             let limit = Cost(std::array::from_fn(|i| {
                 let old = baseline.0[i];
                 if percent==0 { old+old.div_ceil(100) }
                 else if i==5 { old }
                 else { old-old.saturating_sub(hand.0[i])*percent/100 }
             }));
-            let mut errors = Cost::read(&actual).excess(limit);
+            let mut errors = Cost::read(&result.actual).excess(limit);
             let direct = match family {
                 "affine_function" => Some("affine".to_owned()),
                 "sum_calls" => Some(name.replacen("sum_calls/","sum/",1)),
@@ -554,9 +452,9 @@ mod performance {
             };
             if let Some(other) = direct {
                 let (cost,control) = measure(&f.cases[&other].source,case.value,&case.expected);
-                assert_eq!(effects,control,"{name} vs {other}");
+                assert_eq!(result.effects,control,"{name} vs {other}");
                 let cap = Cost(std::array::from_fn(|i|cost.0[i]+LEAF[i]));
-                errors.extend(Cost::read(&actual).excess(cap));
+                errors.extend(Cost::read(&result.actual).excess(cap));
             }
             if !errors.is_empty() { failures.push(format!("{name}: {}",errors.join(", "))); }
             count+=1;

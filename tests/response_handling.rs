@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "common/performance.rs"]
+mod perf;
+
 #[path = "common/runtime.rs"]
 mod runtime;
 #[path = "common/analysis.rs"]
@@ -530,95 +534,13 @@ mod properties {
 
 mod performance {
     use super::*;
-    use ethabi::{Token, encode};
-    use revm::primitives::hex;
-    use sha3::{Digest, Keccak256};
     use proptest::prelude::*;
-    use revm::primitives::Address;
-    use serde_json::{Value, json};
-    use std::{collections::BTreeMap, sync::OnceLock};
-
-    mod engine {
-        include!("../benches/performance/engine.rs");
-    }
-
-    mod hand {
-        include!("../benches/performance/hand.rs");
-    }
-
-    mod workloads {
-        include!("../benches/performance/workloads.rs");
-    }
-
-    use engine::Env;
-    use workloads::Case;
-
-    const FUNDS: u128 = 100_001;
-    const RESERVE_IN: u128 = 1_000_000;
-    const RESERVE_OUT: u128 = 2_000_000;
-
-    fn num(n: u128) -> Token {
-        Token::Uint(n.into())
-    }
-
-    fn address(a: Address) -> Token {
-        Token::Address(ethabi::Address::from_slice(a.as_slice()))
-    }
-
-    fn selector(signature: &str) -> Vec<u8> {
-        Keccak256::digest(signature.as_bytes())[..4].to_vec()
-    }
-
-    fn abi(signature: &str, args: &[Token]) -> Vec<u8> {
-        [selector(signature),encode(args)].concat()
-    }
-
-    struct Fixture {
-        env: Env,
-        imports: BTreeMap<String,String>,
-        cases: BTreeMap<String,Case>,
-    }
-
-    fn fixture() -> &'static Fixture {
-        static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let (env, imports) = Env::fixture();
-            let cases = workloads::all(&env).into_iter().map(|c| (c.name.clone(),c)).collect();
-            Fixture {env,imports,cases}
-        })
-    }
-
-    const FIELDS: [&str;6] = ["transaction gas","execution gas","program bytes","calldata gas","EVM steps","peak frame bytes"];
-
-    #[derive(Clone,Copy,Debug)]
-    struct Cost([u64;6]);
-
-    impl Cost {
-        fn read(metrics: &Value) -> Self {
-            Self([&metrics["tx_gas"],&metrics["execution_gas"],&metrics["program"]["bytes"],
-                &metrics["calldata_gas"],&metrics["steps"],&metrics["peak_frame_bytes"]]
-                .map(|v| v.as_u64().expect("benchmark metric")))
-        }
-
-        fn excess(self, limit: Self) -> Vec<String> {
-            FIELDS.iter().zip(self.0).zip(limit.0).filter_map(|((field,value),cap)| {
-                (value>cap).then(|| format!("{field} {value} exceeds {cap}"))
-            }).collect()
-        }
-    }
+    use crate::perf::{fixture, Case, Env, Cost, sample, workload};
 
     const IDENTITY: &str = "0x0000000000000000000000000000000000000004";
     const META: [u64;6] = [18_000,15_000,288,3_200,4_600,192];
     const WORD: [u64;6] = [27_000,23_000,416,4_800,7_000,288];
 
-    fn sample(src: &str, value: u128, expected: &[u8], calls: usize) -> (Cost,engine::Effects) {
-        let case=Case {
-            name:format!("response use, value {value}, calls {calls}"),source:src.into(),
-            value,expected:expected.to_vec(),calls,revert:false,hand:vec![],native:vec![],
-        };
-        let (m,effects)=fixture().env.measure(&case,"Mul",Some(&compile(src)));
-        (Cost::read(&m),effects)
-    }
 
     fn compare(src: &str, control: &str, value: u128, expected: &[u8], calls: usize, allowance: [u64;6]) {
         let (actual,effects)=sample(src,value,expected,calls);
@@ -800,18 +722,6 @@ mod performance {
         }
     }
 
-    fn workload(name: &str, src: Option<&str>) -> Cost {
-        let f=fixture();
-        let case=&f.cases[name];
-        let imports:Vec<_>=f.imports.iter().map(|(k,v)|(k.as_str(),v.as_str())).collect();
-        let code=linked(src.unwrap_or(&case.source),&imports);
-        let (_,native)=f.env.measure(case,"Solidity",None);
-        let (_,manual)=f.env.measure(case,"handwritten",Some(&case.hand));
-        let (metrics,effects)=f.env.measure(case,"Mul",Some(&code));
-        assert_eq!(effects,manual,"{name}: handwritten V1 effects");
-        assert_eq!(effects,native,"{name}: Solidity effects");
-        Cost::read(&metrics)
-    }
 
     #[test]
     fn sixteen_balance_reads_meet_transaction_target() {

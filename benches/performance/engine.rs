@@ -68,7 +68,7 @@ fn setup(db: &mut InMemoryDB, to: TxKind, data: &[u8]) -> ExecutionResult {
 }
 
 #[path = "../../tests/common/solidity.rs"]
-mod solidity;
+pub(super) mod solidity;
 
 fn deploy(db: &mut InMemoryDB, artifacts: &Value, name: &str, args: &[Token]) -> (Address,Value) {
     let mut init = hex::decode(solidity::bytecode(artifacts, name)).expect("validated bytecode");
@@ -105,25 +105,20 @@ pub struct Env {
     pub router: Address,
     pub book: Address,
     pub executor: Address,
-    pub deployment: Value,
     vm: InMemoryDB,
     native: InMemoryDB,
 }
 
 impl Env {
-    pub(super) fn comparison_fixture() -> Self {
-        let artifacts = solidity::compile("benches/performance/compile-comparisons.cjs", &["Runner"]);
-        Self::new(&artifacts)
-    }
-
-    pub fn fixture() -> (Self, std::collections::BTreeMap<String, String>) {
+    pub fn fixture() -> (Self, BTreeMap<String, String>, Value) {
         let artifacts = solidity::compile("benches/performance/compile.cjs", &["Runner"]);
         let imports = ["Asset", "Router", "Book"].into_iter()
             .map(|name| (format!("{name}.json"), artifacts[name]["abi"].to_string())).collect();
-        (Self::new(&artifacts), imports)
+        let (env, deployment) = Self::from_artifacts(&artifacts);
+        (env, imports, deployment)
     }
 
-    pub fn new(artifacts: &Value) -> Self {
+    pub fn from_artifacts(artifacts: &Value) -> (Self, Value) {
         let mut db = InMemoryDB::default();
         db.insert_account_info(user(),AccountInfo {balance:U256::from(u128::MAX),..Default::default()});
         let (asset,_) = deploy(&mut db,artifacts,"Asset",&[]);
@@ -143,7 +138,8 @@ impl Env {
             }
         }
         let duplicate_site = duplicate_site(&vm, executor);
-        Self {asset,out,router,book,executor,duplicate_site,vm,native,deployment:json!({"multicall4":v1,"solidity":sol})}
+        let env = Self { asset, out, router, book, executor, duplicate_site, vm, native };
+        (env, json!({"multicall4": v1, "solidity": sol}))
     }
 
     pub fn measure(&self, case: &Case, label: &str, program: Option<&[u8]>) -> (Value,Effects) {

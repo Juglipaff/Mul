@@ -650,8 +650,7 @@ fn abi(key: &str) -> &'static str {
 }
 
 fn compile(source: &str, files: &[(&str, &str)]) -> Vec<u8> {
-    let analysis = resolve("main.mul", source, files)
-        .unwrap_or_else(|e| panic!("{source}\n{e}"));
+    let analysis = support::checked(source, files);
     mulc::codegen::generate_typed(&analysis).unwrap_or_else(|e| panic!("{source}\n{e:#}"))
 }
 

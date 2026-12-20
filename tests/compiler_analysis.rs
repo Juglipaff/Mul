@@ -368,6 +368,375 @@ mod ownership {
     }
 }
 
+mod storage_lifetimes {
+    use super::*;
+    use ethabi::{Token, encode};
+    use revm::primitives::hex;
+    use runtime::{COUNTER, ECHO, FAIL, REJECT};
+
+    fn blobs(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = (items.len() as u32).to_le_bytes().to_vec();
+        for item in items {
+            bytes.extend(framed(item));
+        }
+        bytes
+    }
+
+    fn blob() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![Just(0usize), Just(1), Just(20), Just(31), Just(32), Just(33), 0usize..66]
+            .prop_flat_map(|len| prop::collection::vec(any::<u8>(),len))
+    }
+
+    fn call(to: [u8;20], amount: u64, input: &[u8]) -> Json {
+        json!([hex::encode(to),amount,hex::encode(input)])
+    }
+
+    fn siblings(data: &[u8], other: &[u8], side: bool, reject: bool) -> Json {
+        let exit = if reject { "revert" } else { "halt" };
+        let source = format!("struct Page {{bytes[] parts;bytes note;}}
+            fn split(Page left,Page right,bytes[] child)->(Page first,Page second,bytes[] original){{
+                left.parts[0]=concat(child[0],'L');
+                push(right.parts,left.parts[0]);
+                left.note=right.parts[0];
+                child[0]='C';
+                return (left,right,child);
+            }}
+            bytes a={};bytes b={};bytes[] base=[a,b];
+            Page p=Page(base,b);Page[] pages=[p,p];
+            if(callvalue()!=0){{pages[1].parts[0]=b;}}
+            uint j=callvalue();Page saved=pages[j];
+            (Page x,Page y,bytes[] z)=split(pages[j],pages[j],pages[j].parts);
+            pages[j].parts[0]='P';x.parts[1]=y.parts[2];y.parts[2]='Y';
+            pop(z);push(z,x.note);base[0]='B';
+            {exit} (Page[],Page,Page,Page,bytes[],bytes[]).encode(pages,saved,x,y,z,base);",
+            literal(data),literal(other));
+        let index = usize::from(side);
+        let a = data.to_vec();
+        let b = other.to_vec();
+        let chosen = if side { b.clone() } else { a.clone() };
+        let added = [chosen.as_slice(),b"L"].concat();
+        let array = |items: Vec<Vec<u8>>| Token::Array(items.into_iter().map(Token::Bytes).collect());
+        let page = |parts, note| Token::Tuple(vec![array(parts),Token::Bytes(note)]);
+        let old = page(vec![a,b.clone()],b.clone());
+        let mut pages = vec![old.clone(),old];
+        pages[index] = page(vec![b"P".to_vec(),b.clone()],b.clone());
+        let payload = encode(&[
+            Token::Array(pages),
+            page(vec![chosen.clone(),b.clone()],b.clone()),
+            page(vec![added.clone(),added],chosen.clone()),
+            page(vec![chosen.clone(),b.clone(),b"Y".to_vec()],b.clone()),
+            array(vec![b"C".to_vec(),chosen]),
+            array(vec![b"B".to_vec(),b]),
+        ]);
+        example(source,side.into(),reject,framed(&payload))
+    }
+
+    #[test]
+    fn one_parent_passed_twice_with_its_child_yields_independent_results() {
+        for side in [false,true] {
+            for reject in [false,true] {
+                check(&siblings(b"left",b"right",side,reject));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_sibling_returns_detach_at_every_written_depth() {
+        campaign("page-siblings",(blob(),blob(),any::<bool>(),any::<bool>())
+            .prop_map(|(a,b,side,reject)| siblings(&a,&b,side,reject)));
+    }
+
+    fn nested_exits(rounds: u64, pick: u64, stop: u64, early: bool) -> Json {
+        let source = format!("fn collect(uint n,bytes[] initial)->bytes[]{{
+            bytes[] saved=initial;bytes[] live=initial;uint i=0;
+            while{{if(i==n){{break;}}i=i+1;uint j=0;
+                while{{if(j==3){{break;}}j=j+1;
+                    bytes temp=concat(bytes(i),bytes(j));
+                    live[0]=temp;
+                    if(i=={pick} && j==1){{saved=live;continue;}}
+                    if(j==2){{break;}}
+                    live[1]=temp;
+                }}
+                if(i=={stop}){{if({early}){{return saved;}}break;}}
+                if(i%2==0){{continue;}}
+                live[1]=bytes(i);
+            }}
+            return concat(saved,live);
+        }}
+        bytes[] start=['a','b'];bytes[] result=collect(callvalue(),start);
+        start[0]='after';push(result,start[0]);halt result;");
+        let mut live = vec![b"a".to_vec(),b"b".to_vec()];
+        let mut saved = live.clone();
+        let pair = |i: u64,j: u128| [word(i.into()),word(j)].concat();
+        let end = if stop==0 { rounds } else { rounds.min(stop) };
+        for i in 1..=end {
+            live[0] = pair(i,1);
+            if i==pick {
+                saved = live.clone();
+            } else {
+                live[1] = pair(i,1);
+            }
+            live[0] = pair(i,2);
+            if i != stop && i%2 == 1 { live[1] = word(i.into()); }
+        }
+        if !(early && stop>0 && stop<=rounds) { saved.extend(live); }
+        saved.push(b"after".to_vec());
+        example(source,rounds,false,blobs(&saved))
+    }
+
+    #[test]
+    fn inner_continue_and_break_do_not_release_outer_snapshots() {
+        for (n,pick,stop) in [(0,0,0),(1,1,1),(4,2,3),(4,4,0),(5,3,2),(4,1,4)] {
+            for early in [false,true] {
+                check(&nested_exits(n,pick,stop,early));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_exit_paths_retain_only_the_selected_versions() {
+        campaign("nested-loop-exits",(0u64..6,0u64..7,0u64..7,any::<bool>())
+            .prop_map(|(n,pick,stop,early)| nested_exits(n,pick,stop,early)));
+    }
+
+    fn recursive(depth: u64, data: &[u8]) -> Json {
+        let source = format!("fn unwind(bytes[] xs,uint n)->bytes[]{{
+            bytes[] prior=xs;
+            if(n==0){{xs[0]='leaf';return xs;}}
+            xs[0]=concat(xs[0],bytes(n));
+            bytes[] result=unwind(xs,n-1);
+            xs[0]='discarded';push(result,prior[0]);return result;
+        }}
+        bytes seed={};bytes[] input=[seed];bytes[] output=unwind(input,callvalue());
+        push(output,input[0]);input[0]='new';halt output;",literal(data));
+        let mut path = data.to_vec();
+        let mut ancestors = vec![];
+        for n in (1..=depth).rev() {
+            ancestors.push(path.clone());
+            path.extend(word(n.into()));
+        }
+        ancestors.reverse();
+        let mut expected = vec![b"leaf".to_vec()];
+        expected.extend(ancestors);
+        expected.push(data.to_vec());
+        example(source,depth,false,blobs(&expected))
+    }
+
+    #[test]
+    fn recursive_frames_keep_callers_values_until_last_use() {
+        for depth in [0,1,4] { check(&recursive(depth,b"root")); }
+    }
+
+    #[test]
+    fn generated_recursive_unwind_returns_distinct_ancestor_snapshots() {
+        campaign("recursive-snapshots",(0u64..5,blob()).prop_map(|(n,data)| recursive(n,&data)));
+    }
+
+    fn target_order(index: u64, fail_rhs: bool) -> Json {
+        let source = format!("import lib from 'steps.mul';
+            struct Boxed {{bytes[] values;}}
+            bytes[] seed=['first','second'];Boxed[] rows=[Boxed(seed),Boxed(seed)];
+            Boxed[] old=rows;
+            rows[lib.mark(0,'parent')].values[lib.mark(callvalue(),'child')]=lib.replace(seed[0],{fail_rhs});
+            call({},0,rows[0].values[0]);halt concat(old[0].values,rows[0].values);",literal(&COUNTER));
+        let module = format!("fn record(bytes data){{call({},0,data);}}
+            export fn mark(uint n,bytes label)->uint{{record(label);return n;}}
+            export fn replace(bytes x,bool fail)->bytes{{
+                record(x);if(fail){{revert 'rhs';}}return concat(x,'!');
+            }}",literal(&COUNTER));
+        let mut calls = vec![call(COUNTER,0,b"parent"),call(COUNTER,0,b"child")];
+        let mut values = vec![b"first".to_vec(),b"second".to_vec()];
+        let mut expected = values.clone();
+        let payload = if index>=2 {
+            vec![]
+        } else {
+            calls.push(call(COUNTER,0,b"first"));
+            if fail_rhs {
+                framed(b"rhs")
+            } else {
+                values[index as usize] = b"first!".to_vec();
+                calls.push(call(COUNTER,0,&values[0]));
+                expected.extend(values);
+                blobs(&expected)
+            }
+        };
+        let mut case = example(source,index,index>=2 || fail_rhs,payload);
+        case["imports"] = json!({"steps.mul":module});
+        case["calls"] = Json::Array(calls);
+        case
+    }
+
+    #[test]
+    fn nested_assignment_evaluates_indices_once_before_effectful_rhs() {
+        for index in [0,1,2] {
+            for fail in [false,true] { check(&target_order(index,fail)); }
+        }
+    }
+
+    #[test]
+    fn generated_target_failures_stop_before_later_effects() {
+        let indices = prop_oneof![0u64..3, Just(u64::MAX), any::<u64>()];
+        campaign("assignment-effects", (indices, any::<bool>())
+            .prop_map(|(index, fail)| target_order(index, fail)));
+    }
+
+    fn retained_reply(data: &[u8], to: [u8;20], amount: u64, take: bool, reject: bool) -> Json {
+        let exit = if reject { "revert" } else { "halt" };
+        let source = format!("import ops from 'ops.mul';
+            bytes input={};bytes[] history=[input];bytes[] saved=history;
+            uint before=balance(self());
+            if(callvalue()==9 || ops.send({},input,{amount})){{push(history,'accepted');}}
+            (bool success,bytes response)=ops.fetch({},history[0],{amount});
+            bytes[] retained=[response,history[0]];bytes[] copy=retained;
+            retained[0]=concat(retained[0],'!');
+            call({},1,copy[0]);call({},0,'next');
+            history[0]='changed';
+            {exit} (uint256,uint256,bool,bytes[],bytes[],bytes[],bytes[]).encode(
+                before,balance(self()),success,saved,history,copy,retained);",
+            literal(data),literal(&to),literal(&to),literal(&COUNTER),literal(&REJECT));
+        let module = "fn invoke(address target,bytes x,uint n)->(bool ok,bytes out){
+                (bool status,bytes reply)=call(target,n,x);return (status,reply);
+            }
+            export fn send(address target,bytes x,uint n)->bool{
+                (bool status,bytes unused)=invoke(target,x,n);return status;
+            }
+            export fn fetch(address target,bytes x,uint n)->(bool ok,bytes out){
+                (bool status,bytes reply)=invoke(target,x,n);return (status,reply);
+            }";
+        let value = if take { 10u64 } else { 9 };
+        let success = to==COUNTER || to==ECHO;
+        let mut calls = vec![];
+        let mut history = vec![b"changed".to_vec()];
+        if take { calls.push(call(to,amount,data)); }
+        if !take || success { history.push(b"accepted".to_vec()); }
+        calls.push(call(to,amount,data));
+        let reply = match to {
+            COUNTER => word(if take { 2 } else { 1 }),
+            REJECT => word(1),
+            _ => data.to_vec(),
+        };
+        calls.push(call(COUNTER,1,&reply));
+        calls.push(call(REJECT,0,b"next"));
+        let paid = if success { amount * (1 + u64::from(take)) } else { 0 };
+        let as_array = |parts: Vec<Vec<u8>>| Token::Array(parts.into_iter().map(Token::Bytes).collect());
+        let payload = encode(&[
+            Token::Uint(value.into()), Token::Uint((value-paid-1).into()), Token::Bool(success),
+            as_array(vec![data.to_vec()]),as_array(history),
+            as_array(vec![reply.clone(),data.to_vec()]),
+            as_array(vec![[reply,b"!".to_vec()].concat(),data.to_vec()]),
+        ]);
+        let mut case = example(source,value,reject,framed(&payload));
+        case["imports"] = json!({"ops.mul":module});
+        case["calls"] = Json::Array(calls);
+        case
+    }
+
+    #[test]
+    fn unknown_calls_in_short_circuit_and_tuple_results_preserve_escaped_data() {
+        for to in [COUNTER,ECHO,FAIL,REJECT] {
+            for take in [false,true] {
+                check(&retained_reply(b"original",to,3,take,false));
+                check(&retained_reply(b"original",to,3,take,true));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_imported_effects_observe_balances_and_preserve_prior_replies() {
+        campaign("retained-call-results",(blob(),prop::sample::select(vec![COUNTER,ECHO,FAIL,REJECT]),
+            0u64..=4,any::<bool>(),any::<bool>())
+            .prop_map(|(data,to,n,take,reject)| retained_reply(&data,to,n,take,reject)));
+    }
+
+    fn slices(rounds: u64, save: u64, pick: bool) -> Json {
+        let source = format!("uint[2] pair=[callvalue(),1];uint[2][] a=[pair,pair,pair];
+            uint[2][] left=slice(a,0,2);uint[2][] right=slice(a,1,2);
+            uint[2][] keep=a;uint i=0;
+            while{{if(i==callvalue()){{break;}}
+                if(i=={save}){{if({pick}){{keep=left;}}else{{keep=right;}}}}
+                left[1][0]=i+10;right[0][1]=left[1][0]+1;
+                push(a,right[0]);a[1]=a[len(a)-1];pop(a);
+                i=i+1;
+                if(i%2==0){{continue;}}
+                right[1]=left[1];
+            }}
+            pair[0]=999;halt concat(concat(keep,a),concat(left,right));");
+        let pair = [u128::from(rounds),1];
+        let mut base = vec![pair;3];
+        let mut left = vec![pair;2];
+        let mut right = left.clone();
+        let mut saved = base.clone();
+        for i in 0..rounds {
+            if i==save { saved = if pick { left.clone() } else { right.clone() }; }
+            left[1][0] = u128::from(i)+10;
+            right[0][1] = u128::from(i)+11;
+            base[1] = right[0];
+            if i%2==0 { right[1] = left[1]; }
+        }
+        let all = [saved,base,left,right].concat();
+        let mut payload = (all.len() as u32).to_le_bytes().to_vec();
+        payload.extend(all.into_iter().flatten().flat_map(word));
+        example(source,rounds,false,payload)
+    }
+
+    #[test]
+    fn overlapping_slices_outlive_parent_growth_and_shrink() {
+        for (n,save,side) in [(0,0,false),(1,0,true),(4,2,false),(5,4,true),(5,6,false)] {
+            check(&slices(n,save,side));
+        }
+    }
+
+    #[test]
+    fn generated_fixed_children_keep_their_saved_iteration() {
+        campaign("overlapping-fixed-rows",(0u64..7,0u64..8,any::<bool>())
+            .prop_map(|(n,save,side)| slices(n,save,side)));
+    }
+
+    fn snapshot_after_decode(data: &[u8], index: u64, malformed: bool) -> Json {
+        let source_rows = vec![data.to_vec(),b"next".to_vec()];
+        let mut raw = encode(&[Token::Array(source_rows.iter().cloned().map(Token::Bytes).collect())]);
+        if malformed { *raw.last_mut().unwrap() = 1; }
+        let source = format!("(bool ok,bytes reply)=call({},1,{});
+            bytes[] decoded=(bytes[]).decode(reply);bytes[] saved=decoded;
+            call({},1,'before');uint j=callvalue()-4;
+            bytes part=decoded[j];pop(decoded);push(decoded,part);
+            decoded[0]=concat(decoded[1],'!');reply=0x;
+            call({},1,part);halt concat(saved,decoded);",
+            literal(&ECHO),literal(&raw),literal(&COUNTER),literal(&COUNTER));
+        let mut calls = vec![call(ECHO,1,&raw)];
+        if !malformed { calls.push(call(COUNTER,1,b"before")); }
+        let trap = malformed || index>=2;
+        let payload = if trap {
+            vec![]
+        } else {
+            let selected = source_rows[index as usize].clone();
+            calls.push(call(COUNTER,1,&selected));
+            let mut values = source_rows;
+            values.push([selected.clone(),b"!".to_vec()].concat());
+            values.push(selected);
+            blobs(&values)
+        };
+        let mut case = example(source,4+index,trap,payload);
+        case["calls"] = Json::Array(calls);
+        case
+    }
+
+    #[test]
+    fn validation_precedes_mutation_and_bounds_failure_rolls_back_prior_effects() {
+        for index in 0..3 {
+            for malformed in [false,true] {
+                check(&snapshot_after_decode(b"seed",index,malformed));
+            }
+        }
+    }
+
+    #[test]
+    fn generated_decoded_aliases_survive_response_reuse_and_replacement() {
+        campaign("decoded-aliases",(blob(),0u64..4,any::<bool>())
+            .prop_map(|(data,index,malformed)| snapshot_after_decode(&data,index,malformed)));
+    }
+}
+
 mod validation {
     use super::*;
     use ir::{Block, Builtin, Checks, Expr, Function, Program, Stmt, Target, Value};

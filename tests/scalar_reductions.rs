@@ -147,7 +147,7 @@ mod paired {
     fn rotation_programs() -> &'static [Vec<u8>;2] {
         static PROGRAMS: std::sync::OnceLock<[Vec<u8>;2]> = std::sync::OnceLock::new();
         PROGRAMS.get_or_init(|| {
-            let (env, _) = Env::fixture();
+            let (env, _, _) = Env::fixture();
             let pair = composite_controls::cases(&env).into_iter()
                 .find(|case| case.name.starts_with("reduction/live_rotation/")).unwrap();
             [pair.source, pair.control].map(|source| mulc::compile(&source).unwrap())
@@ -173,7 +173,7 @@ mod paired {
 
     #[test]
     fn runtime_loop_guards_have_comparable_entry_and_marginal_cost() {
-        let (env, _) = Env::fixture();
+        let (env, _, _) = Env::fixture();
         let mut entries = BTreeMap::new();
         for pair in composite_controls::cases(&env) {
             if !pair.name.starts_with("reduction/live_rotation/") { continue; }
@@ -202,7 +202,7 @@ mod paired {
 
     #[test]
     fn entry_and_iteration_costs_are_separate_for_equivalent_loops() {
-        let (env, _) = Env::fixture();
+        let (env, _, _) = Env::fixture();
         let recursive = measure(RECURSIVE, sum, &env);
         let iterative = measure(SUM, sum, &env);
         assert!(iterative[0] <= recursive[0]+30_000);

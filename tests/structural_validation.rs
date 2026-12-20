@@ -15,7 +15,6 @@ mod bytecode;
 
 #[path = "common/runtime.rs"]
 mod runtime;
-#[allow(dead_code)]
 #[path = "common/analysis.rs"]
 mod support;
 
@@ -889,7 +888,7 @@ print(json.dumps(dict(status=result.returncode, stdout=len(result.stdout),
     }
 
     fn compile(source: &str, imports: &[(&str, &str)]) -> Vec<u8> {
-        let analysis = resolve("main.mul", source, imports).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let analysis = support::checked(source, imports);
         mulc::codegen::generate_typed(&analysis).unwrap_or_else(|e| panic!("{source}: {e:#}"))
     }
 

@@ -11,6 +11,17 @@ enum Escape {
     Pinned,
 }
 
+impl Escape {
+    fn for_type(ty: &Ty) -> Option<Self> {
+        match ty {
+            Ty::Bytes => Some(Self::Bytes),
+            Ty::Array(elem, _) if values::width(elem).is_some() => Some(Self::Words),
+            _ if values::width(ty).is_some() => None,
+            _ => Some(Self::Pinned),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Region {
     allocates: bool,
@@ -76,27 +87,20 @@ impl Region {
         region
     }
 
-    fn write(&mut self, scope: &Scope, mut target: &Value) {
-        while let Expr::Index { base, .. } | Expr::Field { base, .. } = &target.value {
-            target = base;
-        }
-        let Some(id) = analysis::root(target) else { return };
-        if values::width(&target.ty).is_some() { return; }
+    fn write(&mut self, scope: &Scope, target: &Value) {
+        let Some((id, ty)) = analysis::storage_root(target) else { return };
+        let Some(mut escape) = Escape::for_type(ty) else { return };
         self.allocates = true;
         let Some(&reg) = scope.vars.get(&id) else { return };
         if let Some(&(_, latest)) = scope.owned_records.get(&id) {
             self.roots.insert(latest, Escape::Pinned);
             return;
         }
-        if !scope.reserved.contains(&id) && !scope.record_views.contains_key(&id) {
-            self.layouts.entry(reg).or_insert_with(|| target.ty.clone());
+        if scope.reserved.contains(&id) {
+            escape = Escape::Pinned;
+        } else if !scope.record_views.contains_key(&id) {
+            self.layouts.entry(reg).or_insert_with(|| ty.clone());
         }
-        let escape = match &target.ty {
-            _ if scope.reserved.contains(&id) => Escape::Pinned,
-            Ty::Bytes => Escape::Bytes,
-            Ty::Array(elem, _) if values::width(elem).is_some() => Escape::Words,
-            _ => Escape::Pinned,
-        };
         self.roots.insert(reg, escape);
     }
 
@@ -141,7 +145,9 @@ impl Region {
             }
             Stmt::Decl { value, .. } | Stmt::TupleDecl { value, .. } => self.inspect(value),
             Stmt::Assign { target, value } => {
-                if matches!(target.ty, Ty::Array(..)) && !matches!(value.value, Expr::Local(_)) {
+                if matches!(target.ty, Ty::Array(..)) && !matches!(value.value, Expr::Local(_))
+                    && !analysis::byte_array(&target.ty)
+                {
                     self.resizes = true;
                 }
                 self.write(scope, target);
@@ -171,13 +177,9 @@ impl Region {
     }
 
     fn result(&mut self, ptr: Reg, ty: &Ty) {
-        let kind = match ty {
-            Ty::Bytes => Escape::Bytes,
-            Ty::Array(elem, _) if values::width(elem).is_some() => Escape::Words,
-            _ if values::width(ty).is_some() => return,
-            _ => Escape::Pinned,
-        };
-        self.roots.insert(ptr,kind);
+        if let Some(kind) = Escape::for_type(ty) {
+            self.roots.insert(ptr, kind);
+        }
     }
 
     fn reclaim(&self, a: &Asm, base: Reg) {
@@ -294,7 +296,7 @@ impl Generator<'_> {
         for ty in region.layouts.values() {
             let row = match ty {
                 Ty::Bytes => continue,
-                Ty::Array(elem, _) if values::width(elem).is_some() => continue,
+                Ty::Array(elem, _) if values::width(elem).is_some() || analysis::byte_array(ty) => continue,
                 Ty::Array(elem, _) => elem.as_ref(),
                 _ => ty,
             };
@@ -355,7 +357,8 @@ impl Generator<'_> {
             a.op(ADD);
             a.store(progress);
             a.dup(progress, 32);
-            a.push_word(8);
+            let interval = if roots.values().any(analysis::byte_array) { 2 } else { 8 };
+            a.push_word(interval);
             a.op(LT);
             a.branch_top(skip);
             a.push_word(0);
@@ -393,7 +396,11 @@ impl Generator<'_> {
                             a.dup(discard, 32);
                             a.op(SUB);
                             a.store_at(slot);
-                            self.copy_record(row, elem, discard, base);
+                            if elem.as_ref() == &Ty::Bytes {
+                                a.append_mem(row, a.add(a.length(row), 32));
+                            } else {
+                                self.copy_record(row, elem, discard, base);
+                            }
                             a.mark(keep);
                             Ok(())
                         })?;

@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "common/performance.rs"]
+mod perf;
+
 #[path = "common/runtime.rs"]
 mod runtime;
 #[path = "common/analysis.rs"]
@@ -288,63 +292,44 @@ mod properties {
 
 mod performance {
     use super::*;
-    use ethabi::{Token, encode};
-    use revm::primitives::hex;
-    use sha3::{Digest, Keccak256};
     use proptest::prelude::*;
-    use revm::primitives::Address;
-    use serde_json::{Value, json};
-    use std::{collections::BTreeMap, sync::OnceLock};
+    use crate::perf::{fixture, Case, Env};
+    use sha3::{Digest, Keccak256};
+    use serde_json::Value;
 
-    mod engine {
-        include!("../benches/performance/engine.rs");
+    mod measurement_contract {
+        use super::{Case, Env, fixture};
+
+        fn context() -> (&'static Env, &'static std::collections::BTreeMap<String,String>) {
+            let f = fixture();
+            (&f.env,&f.imports)
+        }
+
+        include!("common/measurement_checks.rs");
+
+        #[test]
+        fn memory_samples_identify_missing_required_counters() {
+            for field in ["execution_gas","steps","peak_frame_bytes"] {
+                let mut row = serde_json::json!({"execution_gas":0,"steps":0,"peak_frame_bytes":0});
+                row.as_object_mut().unwrap().remove(field);
+                let text = diagnostic(catch_unwind(|| super::Cost::read(&row)).unwrap_err());
+                assert!(text.contains(field), "{field}: {text}");
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn workspace_cost_is_independent_of_transaction_and_copy_volume(
+                execution in any::<u64>(), peak in any::<u64>(), steps in any::<u64>(), noise in any::<u64>(),
+            ) {
+                let row = serde_json::json!({"execution_gas":execution,"steps":steps,"peak_frame_bytes":peak,
+                    "tx_gas":noise,"copied_bytes":noise,"calldata_bytes":noise,"refund":noise});
+                let cost = super::Cost::read(&row);
+                prop_assert_eq!((cost.gas,cost.peak,cost.steps),(execution,peak,steps));
+            }
+        }
     }
 
-    mod hand {
-        include!("../benches/performance/hand.rs");
-    }
-
-    mod workloads {
-        include!("../benches/performance/workloads.rs");
-    }
-
-    use engine::Env;
-    use workloads::Case;
-
-    const FUNDS: u128 = 100_001;
-    const RESERVE_IN: u128 = 1_000_000;
-    const RESERVE_OUT: u128 = 2_000_000;
-
-    fn num(n: u128) -> Token {
-        Token::Uint(n.into())
-    }
-
-    fn address(a: Address) -> Token {
-        Token::Address(ethabi::Address::from_slice(a.as_slice()))
-    }
-
-    fn selector(signature: &str) -> Vec<u8> {
-        Keccak256::digest(signature.as_bytes())[..4].to_vec()
-    }
-
-    fn abi(signature: &str, args: &[Token]) -> Vec<u8> {
-        [selector(signature),encode(args)].concat()
-    }
-
-    struct Fixture {
-        env: Env,
-        imports: BTreeMap<String,String>,
-        cases: BTreeMap<String,Case>,
-    }
-
-    fn fixture() -> &'static Fixture {
-        static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let (env, imports) = Env::fixture();
-            let cases = workloads::all(&env).into_iter().map(|c| (c.name.clone(),c)).collect();
-            Fixture {env,imports,cases}
-        })
-    }
     #[derive(Clone, Copy, Debug)]
     struct Cost {
         peak: u64,
@@ -355,9 +340,9 @@ mod performance {
     impl Cost {
         fn read(m: &Value) -> Self {
             Self {
-                peak: m["peak_frame_bytes"].as_u64().unwrap(),
-                gas: m["execution_gas"].as_u64().unwrap(),
-                steps: m["steps"].as_u64().unwrap(),
+                peak: crate::perf::metrics::metric(m, "peak_frame_bytes"),
+                gas: crate::perf::metrics::metric(m, "execution_gas"),
+                steps: crate::perf::metrics::metric(m, "steps"),
             }
         }
     }
@@ -661,6 +646,98 @@ mod performance {
         for name in ["half","swap_v2","swap_v3","batch/1","batch/4","batch/8"] {
             let case=&fixture().cases[name];
             benchmark_cost(case,&case.source);
+        }
+    }
+
+    mod storage_lifetimes {
+        use super::*;
+
+        fn profile(
+            src: &str, rounds: u128, calls: usize, revert: bool,
+            expected: impl Fn(u128) -> Vec<u8>,
+        ) {
+            let code = compile(src);
+            let sample = |n| measure(&code, src, n, expected(n), calls * n as usize, revert);
+            let (warm, mid, end) = (sample(4), sample(8), sample(rounds));
+            let samples = format!("{src}\n4: {warm:?}, 8: {mid:?}, {rounds}: {end:?}");
+            eprintln!("{samples}");
+            assert!(mid.peak.max(end.peak) <= warm.peak + FOUR_WORDS, "{samples}");
+            for (metric, a, b, c) in [
+                ("gas", warm.gas, mid.gas, end.gas),
+                ("steps", warm.steps, mid.steps, end.steps),
+            ] {
+                assert!(a < b && b < c, "{metric} missing loop work: {samples}");
+                let blocks = (rounds as u64 - 8) / 4;
+                assert!(c - b <= (b - a) * blocks * 11 / 10 + 1024,
+                    "{metric} per iteration increased: {samples}");
+            }
+        }
+
+        fn retained(prefix: &[u8], rounds: u128, capture: u128, revert: bool) {
+            let exit = if revert { "revert" } else { "halt" };
+            let src = format!("fn fetch(bytes prefix,uint i)->(bytes data,bytes tag){{
+                (bool ok,bytes reply)=call({IDENTITY},0,concat(prefix,bytes(i)));
+                if(!ok){{revert;}}return (reply,slice(reply,len(prefix),32));
+            }}
+            bytes seed={};bytes saved=0x;uint i=0;uint total=0;
+            while{{if(i==callvalue()){{break;}}
+                (bytes payload,bytes tag)=fetch(seed,i);
+                total=total+uint(tag);i=i+1;
+                if(i=={capture}){{saved=payload;continue;}}
+                if(i%2==0){{continue;}}
+                total=total+len(payload);
+            }}
+            {exit} concat(saved,bytes(total));", blob(prefix));
+            profile(&src, rounds, 1, revert, |n| {
+                let count = n / 2 - capture % 2;
+                let total = sum(n) + count * (prefix.len() as u128 + 32);
+                bytes(&[prefix.to_vec(), word(capture - 1), word(total)].concat())
+            });
+        }
+
+        #[test]
+        fn escaped_tuple_reply_has_bounded_workspace_through_continue_and_exit() {
+            for revert in [false, true] {
+                retained(&pattern(33), 32, 1, revert);
+                retained(&[], 32, 2, revert);
+            }
+        }
+
+        fn rewritten(prefix: &[u8], rounds: u128) {
+            let src = format!("fn edit(bytes[] row,uint i,bytes seed)->bytes[]{{
+                row[0]=concat(seed,bytes(i));return row;
+            }}
+            bytes seed={};bytes[] row=[seed];bytes[] saved=row;
+            uint i=0;uint total=0;
+            while{{if(i==callvalue()){{break;}}
+                bytes[] prior=row;row=edit(row,i,seed);
+                if(i==1){{saved=prior;}}
+                total=total+len(prior[0]);i=i+1;
+            }}
+            push(row,bytes(total));halt concat(saved,row);", blob(prefix));
+            profile(&src, rounds, 0, false, |n| {
+                let item = |i| [prefix.to_vec(), word(i)].concat();
+                blobs(&[item(0), item(n - 1), word(n * prefix.len() as u128 + (n - 1) * 32)])
+            });
+        }
+
+        #[test]
+        fn dead_argument_versions_release_space_while_one_snapshot_survives() {
+            for width in [0, 20, 31, 32, 33, 96] {
+                rewritten(&pattern(width), 32);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(12))]
+            #[test]
+            fn fixed_live_data_bounds_workspace_and_per_iteration_cost(
+                prefix in prop::collection::vec(any::<u8>(), 0..97),
+                blocks in 4u128..=8, capture in 1u128..=3, revert in any::<bool>(),
+            ) {
+                retained(&prefix, blocks * 4, capture, revert);
+                rewritten(&prefix, blocks * 4);
+            }
         }
     }
 

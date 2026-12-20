@@ -22,8 +22,81 @@ mod benchmark {
             static INSTANCE: OnceLock<Env> = OnceLock::new();
             INSTANCE.get_or_init(|| {
                 let artifacts = crate::dependencies::artifacts("benches/performance/compile.cjs");
-                Env::new(artifacts)
+                Env::from_artifacts(artifacts).0
             })
+        }
+
+        mod release_reports {
+            use super::*;
+            use crate::dependencies::report;
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+
+            fn fixture() -> &'static [u8] {
+                static INPUT: OnceLock<Vec<u8>> = OnceLock::new();
+                INPUT.get_or_init(|| {
+                    let cases = catalog(env()).0.into_iter().map(|c| c.name).collect::<Vec<_>>();
+                    let pairs = comparisons(env()).into_iter().map(|p| p.name).collect::<Vec<_>>();
+                    let standard = report("affine");
+                    let paired = report("scalar_path/reassign/17");
+                    serde_json::to_vec(&json!({
+                        "cases": cases,
+                        "comparisons": pairs,
+                        "standard": standard,
+                        "paired": paired["comparisons"]["scalar_path/reassign/17"],
+                    })).unwrap()
+                })
+            }
+
+            fn check(scenario: &str, args: &[usize]) {
+                let input = fixture();
+                let mut child = Command::new("python3")
+                    .args(["-B", "tests/release_reports.py", scenario])
+                    .args(args.iter().map(usize::to_string))
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                    .spawn().expect("Python 3 required for release workflow tests");
+                child.stdin.take().unwrap().write_all(input).unwrap();
+                let result = child.wait_with_output().unwrap();
+                assert!(result.status.success(), "{scenario} {args:?}\n{}{}",
+                    String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            }
+
+            macro_rules! scenarios {
+                ($($name:ident),+ $(,)?) => {
+                    $(#[test] fn $name() { check(stringify!($name), &[]); })+
+                };
+            }
+
+            scenarios!(
+                accepts_complete_catalog,
+                rejects_historical_catalog,
+                rejects_incomplete_or_filtered_runs,
+                requires_both_collections_and_exact_counts,
+                rejects_inventory_drift_even_with_matching_counts,
+                requires_every_implementation,
+                rejects_malformed_measurements,
+                propagates_runner_and_json_failures,
+            );
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn order_independent_but_sensitive_to_one_changed_name(
+                    seed in any::<u32>(), section in 0usize..2, index in 0usize..597,
+                ) {
+                    check("permuted_inventory", &[seed as usize, section, index]);
+                }
+
+                #[test]
+                fn one_invalid_measurement_anywhere_invalidates_report(
+                    section in 0usize..2, index in 0usize..597, role in 0usize..4,
+                    metric in 0usize..10, corruption in 0usize..7,
+                ) {
+                    check("corrupt_measurement", &[section, index, role, metric, corruption]);
+                }
+            }
         }
 
         fn custom(expected: Vec<u8>, value: u128, revert: bool, calls: usize) -> Case {
@@ -53,6 +126,42 @@ mod benchmark {
         fn input(code: &[u8]) -> Vec<u8> {
             let method = ethabi::short_signature("multicall", &[ethabi::ParamType::Bytes]);
             [method.to_vec(), encode(&[Token::Bytes(code.to_vec())])].concat()
+        }
+
+        #[test]
+        fn measurement_contract_fork_specific_block_fields_never_leak_between_fixtures() {
+            for (expression,cancun,prague) in [("basefee()",0u128,7u128),("gaslimit()",100_000_000,30_000_000)] {
+                let code = mulc::compile(&format!("halt {expression};")).unwrap();
+                let case = custom(word(cancun),0,false,0);
+                let first = sample(&case,&code);
+                let outcome = crate::runtime::execute(&code,0);
+                assert_eq!(outcome,crate::runtime::Outcome::Returned(word(prague)));
+                assert_eq!(sample(&case,&code),first);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn measurement_contract_prague_calldata_floor_does_not_change_cancun_execution(
+                width in 2048u32..4097, revert in any::<bool>(),
+            ) {
+                let code = copy_program(width,0,revert);
+                let payload = vec![0x5e;width as usize];
+                let (row,_) = sample(&custom(payload.clone(),0,revert,0),&code);
+                let data = input(&code);
+                accounting(&row,&data);
+                let tokens: u64 = data.iter().map(|&b| if b==0 {1u64} else {4}).sum();
+                let floor = 21_000+10*tokens;
+                let tx = row["tx_gas"].as_u64().unwrap();
+                prop_assert!(tx < floor);
+                let (outcome,gas) = crate::runtime::execute_measured(&code,0,25_000_000);
+                let expected = if revert { crate::runtime::Outcome::Reverted(payload) }
+                               else { crate::runtime::Outcome::Returned(payload) };
+                prop_assert_eq!(outcome,expected);
+                prop_assert_eq!(gas,floor);
+            }
         }
 
         fn copy_program(width: u32, repeats: usize, revert: bool) -> Vec<u8> {

@@ -1,43 +1,17 @@
+#[allow(dead_code)]
+#[path = "common/performance.rs"]
+mod perf;
+
 #[path = "common/runtime.rs"]
 mod runtime;
-#[path = "../benches/performance/engine.rs"]
-mod engine;
-#[path = "../benches/performance/hand.rs"]
-mod hand;
-#[path = "../benches/performance/workloads.rs"]
-mod workloads;
-
-use engine::Env;
-use workloads::Case;
 use ethabi::{Token, encode};
-use revm::primitives::{Address, hex};
-use serde_json::{Value, json};
-use sha3::{Digest, Keccak256};
-use std::collections::BTreeMap;
+use revm::primitives::hex;
+use serde_json::Value;
+use perf::num;
 use runtime::{Outcome, Outcome::{Returned, Reverted}, execute};
-
-const FUNDS: u128 = 100_001;
-const RESERVE_IN: u128 = 1_000_000;
-const RESERVE_OUT: u128 = 2_000_000;
-
-fn num(n: u128) -> Token {
-    Token::Uint(n.into())
-}
 
 fn word(n: u128) -> Vec<u8> {
     encode(&[num(n)])
-}
-
-fn address(a: Address) -> Token {
-    Token::Address(ethabi::Address::from_slice(a.as_slice()))
-}
-
-fn selector(signature: &str) -> Vec<u8> {
-    Keccak256::digest(signature.as_bytes())[..4].to_vec()
-}
-
-fn abi(signature: &str, args: &[Token]) -> Vec<u8> {
-    [selector(signature),encode(args)].concat()
 }
 
 fn signed(n: i128) -> Vec<u8> {
@@ -512,22 +486,11 @@ mod performance {
     use super::*;
     use super::properties::{Op,Tree,trees};
     use proptest::prelude::*;
-    use std::sync::OnceLock;
-
-    const FIELDS: [&str;6] = ["transaction gas","execution gas","program bytes","calldata gas","EVM steps","peak frame bytes"];
+    use crate::perf::{fixture, Case, Env, metrics::FIELDS};
     type Cost = [u64;6];
 
-    fn cost(m: &Value) -> Cost {
-        [&m["tx_gas"],&m["execution_gas"],&m["program"]["bytes"],&m["calldata_gas"],&m["steps"],&m["peak_frame_bytes"]]
-            .map(|v| v.as_u64().expect("benchmark metric"))
-    }
-
-    struct Fixture {
-        env: Env,
-        imports: BTreeMap<String,String>,
-        workloads: BTreeMap<String,Case>,
-        baseline: BTreeMap<String,Cost>,
-        samples: BTreeMap<String,OnceLock<Sample>>,
+    fn cost(row: &Value) -> Cost {
+        perf::Cost::read(row).0
     }
 
     struct Sample {
@@ -536,48 +499,19 @@ mod performance {
         baseline: Cost,
     }
 
-    fn fixture() -> &'static Fixture {
-        static ONCE: OnceLock<Fixture> = OnceLock::new();
-        ONCE.get_or_init(|| {
-            let (env, imports) = Env::fixture();
-            let workloads: BTreeMap<_,_> = workloads::all(&env).into_iter()
-                .map(|case| (case.name.clone(),case)).collect();
-            let mut baseline = BTreeMap::new();
-            for line in include_str!("fixtures/benchmark_baseline.txt").lines().skip(1) {
-                let mut columns = line.split_ascii_whitespace();
-                let name = columns.next().unwrap();
-                let values: Cost = std::array::from_fn(|_| columns.next().unwrap().parse().unwrap());
-                assert!(columns.next().is_none());
-                assert!(baseline.insert(name.to_owned(),values).is_none(),"duplicate {name}");
-            }
-            assert_eq!(baseline.len(),88);
-            assert!(baseline.keys().eq(workloads.keys()),"benchmark workload manifest changed");
-            let samples = workloads.keys().map(|name| (name.clone(),OnceLock::new())).collect();
-            Fixture {env,imports,workloads,baseline,samples}
-        })
-    }
-
-    fn sample(name: &str) -> &'static Sample {
-        use mulc::{lexer::lex,parser::parse,sema::analyze,codegen::generate_typed};
+    fn sample(name: &str) -> Sample {
         let f = fixture();
-        f.samples[name].get_or_init(|| {
-            let case = &f.workloads[name];
-            let ast = parse(&lex(&case.source).unwrap(),case.source.len()).unwrap();
-            let ir = analyze(&ast,"main.mul",&f.imports).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let code = generate_typed(&ir).unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            let (_,expected) = f.env.measure(case,"Solidity",None);
-            let (manual,reference) = f.env.measure(case,"handwritten",Some(&case.hand));
-            let (actual,effects) = f.env.measure(case,"Mul",Some(&code));
-            assert_eq!(reference,expected,"{name}: handwritten effects");
-            assert_eq!(effects,expected,"{name}: Mul effects");
-            Sample {current:cost(&actual),hand:cost(&manual),baseline:f.baseline[name]}
-        })
+        let result = f.sample(name);
+        Sample {
+            current: cost(&result.actual),
+            hand: cost(&result.manual),
+            baseline: f.baseline[name].0,
+        }
     }
 
     fn budgets(name: &str, current: Cost, ceilings: Cost) -> Vec<String> {
-        FIELDS.iter().enumerate().filter_map(|(i,field)| {
-            (current[i]>ceilings[i]).then(|| format!("{name}: {field} {} exceeds {}",current[i],ceilings[i]))
-        }).collect()
+        perf::Cost(current).excess(perf::Cost(ceilings)).into_iter()
+            .map(|issue| format!("{name}: {issue}")).collect()
     }
 
     fn close_gap(name: &str, percent: u64) {
@@ -780,6 +714,19 @@ mod performance {
 
         fn violations(input: &Value, caps: [u64;6]) -> String {
             super::budgets("sample", super::cost(input), caps).join(", ")
+        }
+
+        #[test]
+        fn measurement_contract_cached_references_keep_all_six_historical_columns() {
+            let f = super::fixture();
+            assert_eq!(f.baseline.len(),88);
+            for line in include_str!("fixtures/benchmark_baseline.txt").lines().skip(1) {
+                let mut fields = line.split_whitespace();
+                let name = fields.next().unwrap();
+                let values = fields.map(|n| n.parse::<u64>().unwrap()).collect::<Vec<_>>();
+                assert_eq!(f.baseline[name].0.as_slice(),values,"{name}");
+                assert_eq!(f.cases[name].name,name);
+            }
         }
 
         #[test]

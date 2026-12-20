@@ -147,11 +147,19 @@ pub(super) fn local(v: &Value) -> Option<Local> {
     match v.value { Expr::Local(id) => Some(id), _ => None }
 }
 
-pub(super) fn root(v: &Value) -> Option<Local> {
-    match &v.value {
-        Expr::Index { base,.. } | Expr::Field { base,.. } => root(base),
-        _ => local(v),
+pub(super) fn storage_root(mut v: &Value) -> Option<(Local, &Ty)> {
+    while let Expr::Index { base, .. } | Expr::Field { base, .. } = &v.value {
+        v = base;
     }
+    local(v).map(|id| (id, &v.ty))
+}
+
+pub(super) fn root(v: &Value) -> Option<Local> {
+    storage_root(v).map(|(id, _)| id)
+}
+
+pub(super) fn byte_array(ty: &Ty) -> bool {
+    matches!(ty, Ty::Array(elem, _) if elem.as_ref() == &Ty::Bytes)
 }
 
 pub(super) fn stable(v: &Value) -> bool {

@@ -728,3 +728,347 @@ mod diagnostics {
     }
 }
 
+mod reference_examples {
+    use super::*;
+    use sha3::{Digest, Keccak256};
+
+    fn framed(bytes: &[u8]) -> Vec<u8> {
+        [(bytes.len() as u32).to_le_bytes().as_slice(), bytes].concat()
+    }
+
+    fn digest_case(data: &[u8], raw: bool, reject: bool) {
+        let digest = Keccak256::digest(data).to_vec();
+        let payload = if raw { digest } else { framed(&digest) };
+        let outcome = if reject { Reverted(payload) } else { Returned(payload) };
+        let exit = if reject { "revert" } else { "halt" };
+        let expr = if raw { "uint(keccak(x))" } else { "keccak(x)" };
+        let value = literal(data);
+        let constant = format!("bytes x={value}; {exit} {expr};");
+        assert_eq!(execute(&compile(&constant), 0), outcome);
+        let dynamic = compile(&format!(
+            "bytes pool={value}; bytes x=slice(pool,0,callvalue()); {exit} {expr};"
+        ));
+        assert_eq!(execute(&dynamic, data.len() as u128), outcome);
+        assert_eq!(execute(&dynamic, data.len() as u128 + 1), Reverted(vec![]));
+    }
+
+    #[test]
+    fn keccak_framing_is_independent_of_evaluation_time_and_exit_kind() {
+        for (n, raw, reject) in [(0,false,false), (20,true,false), (32,false,true), (136,true,true)] {
+            digest_case(&vec![0x42; n], raw, reject);
+        }
+    }
+
+    #[test]
+    fn casts_take_one_operand_and_do_not_convert_composites_or_narrow_integers_to_addresses() {
+        for ty in ["uint", "sint", "bool", "address", "bytes"] {
+            for args in ["", "1,2", "[1,2]", "uint[]()"] {
+                let source = format!("halt {ty}({args});");
+                assert!(mulc::compile(&source).is_err(), "{source}");
+            }
+        }
+        for source in ["halt address(callvalue());", "halt uint256(true);", "halt uint[2]();",
+                       "halt uint[][1]();", "halt uint[](1);", "halt uint[]([]);"] {
+            assert!(mulc::compile(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn imported_records_support_dynamic_outer_arrays_and_fixed_inner_dimensions() {
+        let imports = [("types.mul", "export struct Row {uint n;}")];
+        let code = linked("import t from 'types.mul'; halt len(t.Row[3][]());", &imports);
+        assert_eq!(execute(&code, 0), Returned(word(0)));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn literal_and_checked_runtime_hashes_share_one_payload_contract(
+            data in prop::collection::vec(any::<u8>(), 0..280), raw in any::<bool>(), reject in any::<bool>(),
+        ) {
+            digest_case(&data, raw, reject);
+        }
+
+        #[test]
+        fn scalar_casts_compose_with_calls_and_preserve_widths(
+            n in any::<u128>(), address in any::<[u8; 20]>(),
+        ) {
+            expect("halt uint(sint(callvalue()));", n, Returned(word(n)));
+            expect("halt bytes(bool(callvalue()));", n, Returned(framed(&[u8::from(n != 0)])));
+            let source = format!("bytes x={}; halt bytes(address(x));", literal(&address));
+            expect(&source, n, Returned(framed(&address)));
+        }
+
+        #[test]
+        fn last_dimension_decides_empty_construction(
+            base in prop::sample::select(vec!["uint","sint","bool","address","bytes","Row"]),
+            inner in prop::collection::vec(0u8..5, 0..5), size in 1u8..9,
+        ) {
+            let mut ty = base.to_owned();
+            for n in inner {
+                ty.push_str(&if n == 0 { "[]".into() } else { format!("[{n}]") });
+            }
+            let source = |suffix: &str| format!(
+                "struct Row {{ uint n; }} {ty}{suffix} xs={ty}{suffix}(); halt len(xs);"
+            );
+            expect(&source("[]"), 0, Returned(word(0)));
+            prop_assert!(mulc::compile(&source(&format!("[{}]", size))).is_err(), "fixed outer dimension");
+        }
+
+        #[test]
+        fn runtime_byte_casts_check_exact_operand_size(
+            target in prop::sample::select(vec![("bool",1usize),("address",20),("uint",32),("sint",32)]),
+            offset in -1i32..=1,
+        ) {
+            let (ty, width) = target;
+            let size = (width as i32 + offset) as usize;
+            let bytes = vec![1; 33];
+            let source = format!("halt bytes({ty}(slice({},0,callvalue())));", literal(&bytes));
+            let expected = if offset == 0 { Returned(framed(&bytes[..width])) } else { Reverted(vec![]) };
+            expect(&source, size as u128, expected);
+        }
+    }
+}
+
+mod compiler_limits {
+    use super::*;
+    use mulc::{lexer::lex, parser::parse, sema::SemanticError};
+
+    fn boundary(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(32 << 20).spawn(f).unwrap().join().unwrap();
+    }
+
+    fn syntax(source: &str, valid: bool) {
+        let tokens = lex(source).unwrap();
+        match parse(&tokens, source.len()) {
+            Ok(_) => assert!(valid, "accepted {source}"),
+            Err(error) => {
+                assert!(!valid, "{source}: {error}");
+                assert!(error.expected.contains("nesting"), "{error}");
+                assert!(error.span.start <= error.span.end && error.span.end <= source.len());
+            }
+        }
+    }
+
+    fn parser_depth(n: usize) {
+        syntax(&format!("halt 1{};", "+1".repeat(n)), n <= 64);
+        syntax(&format!("halt x{};", ".field".repeat(n)), n <= 64);
+        syntax(&format!("fn f(uint{} x){{}}", "[]".repeat(n)), n <= 64);
+        syntax(&format!("{}halt;{}", "{".repeat(n), "}".repeat(n)), n < 64);
+        syntax(&format!("halt {}1{};", "(".repeat(n), ")".repeat(n)), n + 2 <= 64);
+    }
+
+    #[test]
+    fn syntax_depth_counts_active_contexts_and_tree_height_separately() {
+        boundary(|| {
+            for n in 61..=65 { parser_depth(n); }
+            syntax(&"halt 1;".repeat(256), true);
+        });
+    }
+
+    fn diagnostic(error: SemanticError, kind: ErrorKind, file: &str, reason: &str) {
+        assert_eq!(error.kind, kind, "{error}");
+        assert_eq!(error.file, file, "{error}");
+        assert!(error.message.contains(reason), "{error}");
+        assert!(error.span.start < error.span.end, "{error}");
+    }
+
+    fn imports(n: usize, siblings: usize) {
+        let mut files = vec![("end.json".to_string(), "[]".to_string())];
+        let mut entry = String::new();
+        for i in 0..siblings {
+            entry.push_str(&format!("import s{i} from 's{i}.mul';"));
+            files.push((format!("s{i}.mul"), String::new()));
+        }
+        for i in 0..n {
+            let next = if i+1 == n { "end.json".into() } else { format!("m{}.mul", i+1) };
+            files.push((format!("m{i}.mul"), format!("import dep from '{next}';")));
+        }
+        entry.push_str("import root from 'm0.mul'; halt;");
+        let refs = files.iter().map(|(k,v)| (k.as_str(),v.as_str())).collect::<Vec<_>>();
+        let result = resolve("main.mul", &entry, &refs);
+        if n <= 64 {
+            result.unwrap();
+        } else {
+            diagnostic(result.err().unwrap(), ErrorKind::InvalidImport, "m63.mul", "depth");
+        }
+    }
+
+    #[test]
+    fn import_depth_excludes_entry_completed_siblings_and_json() {
+        boundary(|| {
+            for depth in [63,64,65] { imports(depth, 70); }
+        });
+    }
+
+    fn abi_depth(records: usize, arrays: usize) {
+        let mut source = "struct T0 {uint x;}".to_string();
+        for i in 1..records {
+            source.push_str(&format!("struct T{i} {{T{} x;}}", i-1));
+        }
+        let ty = format!("T{}{}", records-1, "[]".repeat(arrays));
+        source.push_str(&format!("fn check({ty} v){{({ty}).encode(v);}}"));
+        let result = resolve("main.mul", &source, &[]);
+        if records + arrays <= 64 {
+            result.unwrap();
+        } else {
+            diagnostic(result.err().unwrap(), ErrorKind::InvalidAbiType, "main.mul", "expansion");
+        }
+    }
+
+    #[test]
+    fn record_and_array_paths_share_one_abi_depth_limit() {
+        boundary(|| {
+            for n in [63,64,65] {
+                abi_depth(n, 0);
+                abi_depth(1, n-1);
+            }
+        });
+    }
+
+    fn json_depth(arrays: usize, tuples: usize) {
+        let mut param = serde_json::json!({"type":format!("uint256{}", "[]".repeat(arrays))});
+        for _ in 0..tuples {
+            param = serde_json::json!({"type":"tuple", "components":[param]});
+        }
+        let abi = serde_json::json!([{"type":"function","name":"read","stateMutability":"view",
+                                     "inputs":[param],"outputs":[]}]);
+        let result = resolve("main.mul", "import api from 'api.json'; halt;", &[("api.json",&abi.to_string())]);
+        if arrays + tuples <= 64 {
+            result.unwrap();
+        } else {
+            diagnostic(result.err().unwrap(), ErrorKind::InvalidAbi, "main.mul", "api.json");
+        }
+    }
+
+    #[test]
+    fn json_inputs_count_array_dimensions_and_tuple_edges() {
+        for tuples in [0,1,8] {
+            for n in [63,64,65] { json_depth(n-tuples, tuples); }
+        }
+    }
+
+    fn tree() -> String {
+        let mut source = "struct T0 {uint a;uint b;}".to_string();
+        for i in 1..=12 {
+            source.push_str(&format!("struct T{i} {{T{0} a;T{0} b;}}", i-1));
+        }
+        source
+    }
+
+    fn sites(count: usize, extra: usize) -> String {
+        let mut source = tree();
+        for i in 0..count {
+            source.push_str(&format!("fn f{i}(T12 x){{(T12,uint256).encode(x,0);}}"));
+        }
+        if extra != 0 {
+            source.push_str(&format!("fn tail(){{({}).encode({});}}",
+                vec!["uint256";extra].join(","), vec!["0";extra].join(",")));
+        }
+        source
+    }
+
+    #[test]
+    fn signature_counts_expanded_occurrences_including_cached_fields() {
+        for (args, values, valid) in [("", "", true), (",uint256", ",0", true),
+                                      (",uint256,uint256", ",0,0", false)] {
+            let source = format!("{}fn pack(T12 x){{(T12{args}).encode(x{values});}}", tree());
+            let result = resolve("main.mul", &source, &[]);
+            if valid {
+                result.unwrap();
+            } else {
+                diagnostic(result.err().unwrap(), ErrorKind::InvalidAbiType, "main.mul", "expansion");
+            }
+        }
+    }
+
+    fn total(first: usize, last: usize, extra: usize) {
+        let module = sites(first, 0);
+        let entry = format!("import m from 'm.mul';{}", sites(last, extra));
+        let result = resolve("main.mul", &entry, &[("m.mul", &module)]);
+        if (first+last)*16_384 + extra <= 524_288 {
+            result.unwrap();
+        } else {
+            diagnostic(result.err().unwrap(), ErrorKind::InvalidAbiType, "main.mul", "compilation-wide");
+        }
+    }
+
+    #[test]
+    fn aggregate_expansion_includes_imports_and_resets_for_each_compilation() {
+        total(16,16,0);
+        total(16,16,1);
+        total(0,32,0);
+    }
+
+    #[test]
+    fn imported_json_and_source_signatures_share_the_compilation_budget() {
+        let abi = r#"[{"type":"function","name":"read","stateMutability":"view",
+            "inputs":[{"type":"uint256[]"}],"outputs":[{"type":"bool"}]}]"#;
+        for extra in 0..=2 {
+            let mut source = format!("import api from 'api.json';{}", sites(31,0));
+            source.push_str(&format!("fn finish(T10 x){{(T10,T10,T10,T10{}).encode(x,x,x,x{});}}",
+                ",uint256".repeat(extra), ",0".repeat(extra)));
+            let result = resolve("main.mul", &source, &[("api.json",abi)]);
+            if 4 * 4_095 + extra + 3 <= 16_384 {
+                result.unwrap();
+            } else {
+                diagnostic(result.err().unwrap(), ErrorKind::InvalidAbiType, "main.mul", "compilation-wide");
+            }
+        }
+    }
+
+    #[test]
+    fn generous_cli_input_budgets_do_not_override_syntax_limits() {
+        let source = format!("halt 1{};", "+1".repeat(65));
+        let dir = project(&source, &[]);
+        let output = dir.run(&["--import-root", ".", "--max-source-files", "1000",
+                               "--max-source-bytes", "1000000", "main.mul", "output.bin"]);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && message.contains("nesting"), "{message}");
+        assert!(!dir.0.join("output.bin").exists());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn signature_budget_counts_array_layers_independently_of_element_count(
+            size in 1usize..32, dimensions in 0usize..4, fixed in any::<bool>(),
+        ) {
+            let suffix = if fixed { format!("[{size}]") } else { "[]".to_owned() };
+            let ty = format!("T12{}", suffix.repeat(dimensions));
+            let source = format!("{}fn pack({ty} x){{({ty}).encode(x);}}", tree());
+            let result = resolve("main.mul", &source, &[]);
+            if 16_383 + dimensions <= 16_384 {
+                result.unwrap();
+            } else {
+                diagnostic(result.err().unwrap(), ErrorKind::InvalidAbiType, "main.mul", "expansion");
+            }
+        }
+
+        #[test]
+        fn syntax_limits_apply_at_generated_depths(n in 55usize..75) {
+            boundary(move || parser_depth(n));
+        }
+
+        #[test]
+        fn chain_height_is_independent_of_import_breadth(n in 58usize..70, siblings in 0usize..76) {
+            boundary(move || imports(n, siblings));
+        }
+
+        #[test]
+        fn mixed_abi_depth_is_additive(n in 60usize..70, arrays in 0usize..59, tuples in 0usize..12) {
+            boundary(move || abi_depth(n-arrays, arrays));
+            json_depth(n-tuples, tuples);
+        }
+
+        #[test]
+        fn splitting_repeated_layouts_between_modules_preserves_cost(
+            split in 1usize..31, count in 31usize..34, extra in 0usize..4,
+        ) {
+            total(split, count-split, extra);
+        }
+    }
+}
+

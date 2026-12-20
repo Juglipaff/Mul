@@ -1604,6 +1604,116 @@ mod call_payload_lifetime {
     }
 }
 
+mod guarded_decoding {
+    use super::*;
+
+    fn check_width(bits: u32, value: u128, pivot: u128, reversed: bool) {
+        let decode = format!("(uint{bits}).decode(bytes(callvalue()))");
+        let compare = if reversed {
+            format!("{pivot}<{decode}")
+        } else {
+            format!("{decode}>{pivot}")
+        };
+        let result = || if value < (1u128 << bits) {
+            Returned(vec![u8::from(value > pivot)])
+        } else {
+            Reverted(vec![])
+        };
+        for predicate in [compare.clone(), format!("!(!({compare}))")] {
+            expect(&format!("bool valid={predicate};halt valid;"), &[(value, result())]);
+        }
+    }
+
+    #[test]
+    fn comparison_order_preserves_exact_narrow_integer_limits() {
+        for bits in [8, 16, 24, 64, 120] {
+            let limit = 1u128 << bits;
+            for value in [0, limit - 1, limit, u128::MAX] {
+                for reversed in [true, false] {
+                    check_width(bits, value, limit - 2, reversed);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Encoding {
+        Canonical,
+        OffsetIntoHead,
+        OversizedLength,
+        Truncated,
+        TrailingWord,
+        DirtyPadding,
+    }
+
+    impl Encoding {
+        const CASES: [Self; 6] = [
+            Self::Canonical, Self::OffsetIntoHead, Self::OversizedLength,
+            Self::Truncated, Self::TrailingWord, Self::DirtyPadding,
+        ];
+
+        fn payload(self, data: Vec<u8>) -> Vec<u8> {
+            let mut raw = ethabi::encode(&[ethabi::Token::Bytes(data)]);
+            match self {
+                Self::Canonical => (),
+                Self::OffsetIntoHead => raw[31] = 0,
+                Self::OversizedLength => raw[32] = 1,
+                Self::Truncated => { raw.pop(); }
+                Self::TrailingWord => raw.extend([0u8; 32]),
+                Self::DirtyPadding => *raw.last_mut().unwrap() = 1,
+            }
+            raw
+        }
+    }
+
+    fn check_dynamic(data: Vec<u8>, encoding: Encoding) {
+        let len = data.len();
+        let raw = literal(&encoding.payload(data));
+        for (guard, skipped) in [("callvalue()==0 ||", 1), ("callvalue()!=0 &&", 0)] {
+            let taken = if encoding == Encoding::Canonical { Returned(vec![1]) } else { Reverted(vec![]) };
+            let src = format!("bytes raw={raw};bool valid={guard}
+                len((bytes).decode(raw))=={len};halt valid;");
+            expect(&src, &[(0, Returned(vec![skipped])), (1, taken)]);
+        }
+    }
+
+    #[test]
+    fn unused_payload_still_requires_canonical_offsets_lengths_and_padding() {
+        for width in [0, 1, 31, 32, 33, 63, 64, 65] {
+            for encoding in Encoding::CASES {
+                if width % 32 == 0 && encoding == Encoding::DirtyPadding { continue; }
+                check_dynamic(vec![0xab; width], encoding);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn narrow_comparisons_match_unsigned_range_and_order(
+            bytes in 1u32..16, x in any::<u128>(), pivot in any::<u64>(),
+            valid in any::<bool>(), reversed in any::<bool>(),
+        ) {
+            let bits = bytes * 8;
+            let limit = 1u128 << bits;
+            let value = if valid { x % limit } else { x | limit };
+            check_width(bits, value, u128::from(pivot) % limit, reversed);
+        }
+
+        #[test]
+        fn guarded_dynamic_reads_validate_only_the_taken_branch(
+            data in prop::collection::vec(any::<u8>(), 0..97), mutation in 0usize..Encoding::CASES.len(),
+        ) {
+            let mut encoding = Encoding::CASES[mutation];
+            if encoding == Encoding::DirtyPadding && data.len() % 32 == 0 {
+                encoding = Encoding::Canonical;
+            }
+            check_dynamic(data, encoding);
+        }
+    }
+}
+
 mod decoded_comparisons {
     use super::*;
 

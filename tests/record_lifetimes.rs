@@ -5,10 +5,7 @@ mod benchmark {
     use proptest::prelude::*;
     use std::sync::OnceLock;
 
-    fn fixture() -> &'static (Env, BTreeMap<String, String>) {
-        static DATA: OnceLock<(Env, BTreeMap<String, String>)> = OnceLock::new();
-        DATA.get_or_init(Env::fixture)
-    }
+    include!("common/runtime_fixture.rs");
 
     fn frame(data: &[u8]) -> Vec<u8> {
         [(data.len() as u32).to_le_bytes().to_vec(), data.to_vec()].concat()
@@ -18,10 +15,46 @@ mod benchmark {
         frame(&[word(amount), frame(memo)].concat())
     }
 
+    mod measurement_contract {
+        use super::{Case, Env, fixture};
+
+        fn context() -> (&'static Env, &'static std::collections::BTreeMap<String,String>) {
+            let f = fixture();
+            (&f.0,&f.1)
+        }
+
+        include!("common/measurement_checks.rs");
+
+        #[test]
+        fn copied_volume_and_peak_workspace_are_distinct_from_input_size() {
+            for width in [1u32,33,97,1] {
+                let data = vec![0x5e;width as usize];
+                let mut code = vec![0];
+                code.extend(width.to_be_bytes());
+                code.extend_from_slice(&data);
+                for opcode in [8,2] {
+                    code.extend([0,0,0,0,8,0,0,0,0]);
+                    code.extend(width.to_be_bytes());
+                    code.push(opcode);
+                }
+                let mut case = workload(0,false);
+                case.source.clear();
+                case.expected = data;
+                let (row,_) = context().0.measure(&case,"Mul",Some(&code));
+                let work = super::sample("shared label",&code,case.value,case.expected.clone());
+                assert_eq!(work.copied,i64::from(width));
+                assert_eq!(super::costs("shared label",&code,&case),(work.gas,work.peak));
+                assert_eq!(row["execution_gas"],work.gas);
+                assert_eq!(row["peak_frame_bytes"],work.peak);
+                assert_eq!(row["copied_bytes"],work.copied);
+            }
+        }
+    }
+
     fn costs(name: &str, code: &[u8], case: &Case) -> (i64, i64) {
         let (result, _) = fixture().0.measure(case, "Mul", Some(code));
-        let gas = result["execution_gas"].as_i64().unwrap();
-        let peak = result["peak_frame_bytes"].as_i64().unwrap();
+        let gas = metrics::signed(&result, "execution_gas");
+        let peak = metrics::signed(&result, "peak_frame_bytes");
         eprintln!("{name}: gas={gas} peak={peak}");
         (gas, peak)
     }
@@ -216,7 +249,7 @@ mod benchmark {
             let (actual, observed) = run(pair.source);
             let (reference, expected) = run(pair.control);
             assert_eq!(observed, expected, "{}", pair.name);
-            let extra = |key: &str| actual[key].as_i64().unwrap() - reference[key].as_i64().unwrap();
+            let extra = |key: &str| metrics::signed(&actual,key) - metrics::signed(&reference,key);
             let units = match family.as_str() {
                 "helper_echo" => pair.calls as i64,
                 "continue" => (pair.value & 255) as i64,
@@ -243,9 +276,9 @@ mod benchmark {
         let (metrics, _) = fixture().0.measure(&case, "Mul", Some(code));
         eprintln!("{label} {value}: {metrics}");
         let work = Work {
-            gas: metrics["execution_gas"].as_i64().unwrap(),
-            copied: metrics["copied_bytes"].as_i64().unwrap(),
-            peak: metrics["peak_frame_bytes"].as_i64().unwrap(),
+            gas: metrics::signed(&metrics, "execution_gas"),
+            copied: metrics::signed(&metrics, "copied_bytes"),
+            peak: metrics::signed(&metrics, "peak_frame_bytes"),
         };
         assert!(work.copied > 0 && work.peak > 0);
         work

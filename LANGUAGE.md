@@ -148,7 +148,7 @@ T[]  b = [e1, e2, ..., eK];        // K elements, all typed T
 T[]  empty = T[]();                // empty dynamic array of T
 ```
 
-Array literals `[...]` require at least one element (their element type is inferred from the elements). The empty-dynamic form `T[]()` is required to construct empty arrays.
+Array literals `[...]` require at least one element. The compiler infers the element type from the elements. To construct an empty array, use `T[]()`. The last (outermost) dimension must be dynamic. For example, `uint[2][]()` creates an empty array of pairs. Both `uint[2]()` and `uint[][2]()` are invalid because their outer dimension requires two elements.
 
 **Layout**:
 - `T[N]` with fixed-footprint `T`: `N` copies of `sizeof(T)`, contiguous.
@@ -374,7 +374,7 @@ Per §3.
 
 ### 5.4 Casts
 
-`Type(expr)` per §2.8.
+A scalar cast takes exactly one expression. For example, `bool(callvalue())` tests whether the value is nonzero. The target must be `uint`, `sint`, `bool`, `address` or `bytes`. See §2.8 for allowed conversions and length checks.
 
 ---
 
@@ -647,7 +647,14 @@ Removes the last element of `a`. Reverts if `a` is empty. Decreases its length b
 ### 9.2 Hashing
 
 **`keccak(bytes data) → bytes`**
-Returns `keccak256(data)`. Result is always exactly 32 bytes. Uses Multicall4 `SHA3`.
+Returns the 32-byte Keccak-256 digest of the contents of `data`. The input excludes the Mul length prefix. The compiler can compute the digest at compile time when it knows the input bytes. For runtime inputs, it evaluates the operand once and hashes its contents with Multicall4 `SHA3`. If evaluation reverts, the revert propagates even when the digest would be discarded.
+
+| Expression | Payload delivered by Mul |
+|---|---|
+| `halt keccak(data);` | A framed `bytes` value, with the four-byte little-endian length `20 00 00 00` (hex) followed by the digest |
+| `halt uint(keccak(data));` | The same digest as a raw 32-byte word, with no prefix |
+
+The same framing rules apply to `revert`. Neither form changes the bytes being hashed.
 
 ### 9.3 External calls and deployment
 
@@ -732,6 +739,26 @@ A compiled Mul program executes as a single Multicall4 program. Each invocation 
 
 ---
 
+### 10.5 Compiler limits
+
+The compiler rejects input that exceeds any of these fixed limits. A value exactly at a limit is allowed if it meets the other checks.
+
+| Check | Maximum | What counts |
+|---|---:|---|
+| Parser nesting | 64 | Active syntax contexts, including enclosing statements and expressions. The parser also checks type and expression tree height and the length of postfix chains. |
+| Mul import depth | 64 | Nested `.mul` imports along the active chain, excluding the entry file. Completed sibling imports and JSON files add no levels. |
+| ABI nesting | 64 | Array dimensions and tuple or struct edges along one path from a top-level parameter. A scalar starts at depth zero. |
+| ABI expansion per source signature | 16,384 nodes | Sum of all expanded parameter types in a single signature. |
+| Compilation-wide ABI expansion | 524,288 nodes | All source signature occurrences across modules plus imported JSON ABI layouts. Each compilation starts with a fresh budget. |
+
+Each scalar, array dimension and tuple or struct contributes one node. A fixed array counts its element type once regardless of length. For example, `uint256[100]` costs two nodes. Repeated uses of a struct count its expanded fields each time, even when the compiler reuses a layout. Imported JSON entries count inputs and, for functions, outputs. Reusing the same resolved JSON file does not load it again.
+
+Excessive syntax produces a parse diagnostic. The enclosing statement and expression already use two contexts in `halt (1);`, so at most 62 nested pairs of parentheses fit around the literal. Import resolution reports an excessive chain at the offending import. ABI analysis reports invalid JSON ABI layouts at import and excessive source expansion at the signature that exceeds the limit.
+
+The CLI options `--max-source-files` and `--max-source-bytes` bound the number and total size of input files, including the entry file. Raising either input budget cannot raise the fixed compiler limits. Runtime gas pays for execution after compilation and does not affect these checks.
+
+---
+
 ## 11. Grammar (EBNF)
 
 ```
@@ -807,10 +834,12 @@ primary        = literal
                | qualIdent
                | "(" expr ")"
                | arrayLit
+               | scalarCast
                | emptyArrayLit
                | abiTupleSig ;
+scalarCast     = scalarType "(" expr ")" ;
 arrayLit       = "[" expr { "," expr } "]" ;
-emptyArrayLit  = type "(" ")" ;
+emptyArrayLit  = type "[" "]" "(" ")" ;
 abiTupleSig    = "(" [ solType { "," solType } ] ")" ;
 
 argList        = expr { "," expr } ;

@@ -226,13 +226,6 @@ impl Asm {
         self.release(mark,&[]);
     }
 
-    pub fn result(&self, body: impl FnOnce() -> Reg) -> Reg {
-        let mark = self.checkpoint();
-        let r = body();
-        self.release(mark,&[r]);
-        r
-    }
-
     pub fn isolated(&self, body: impl FnOnce() -> Result<()>) -> Result<()> {
         let mark = self.checkpoint();
         let free = std::mem::take(&mut self.registers.borrow_mut().free);

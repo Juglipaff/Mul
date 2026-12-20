@@ -60,3 +60,67 @@ proptest! {
         prop_assert!(violations(&input,relaxed).is_empty());
     }
 }
+
+mod measurement_contract {
+    use super::{LABELS, metrics, violations};
+    use super::super::{Case, Env, fixture};
+
+    fn context() -> (&'static Env, &'static std::collections::BTreeMap<String,String>) {
+        let f = fixture();
+        (&f.env, &f.imports)
+    }
+
+    include!("measurement_checks.rs");
+
+    const PATHS: [&str;6] = ["tx_gas","execution_gas","program.bytes","calldata_gas","steps","peak_frame_bytes"];
+
+    fn invalid_field(index: usize, replacement: Option<Value>) {
+        let mut row = metrics([0;6]);
+        let path = PATHS[index];
+        let (parent,key) = match path.split_once('.') {
+            Some((outer,inner)) => (&mut row[outer],inner),
+            None => (&mut row,path),
+        };
+        if let Some(value) = replacement {
+            parent[key] = value;
+        } else {
+            parent.as_object_mut().unwrap().remove(key);
+        }
+        let error = catch_unwind(|| violations(&row,[u64::MAX;6])).expect_err("bad field accepted");
+        let text = diagnostic(error);
+        assert!(text.contains(path) || text.contains(LABELS[index]), "expected {path} in {text}");
+    }
+
+    #[test]
+    fn missing_or_malformed_metrics_identify_the_field_even_under_unlimited_caps() {
+        for i in 0..6 {
+            invalid_field(i,None);
+            for bad in [serde_json::json!(null),serde_json::json!(-1),serde_json::json!(true),
+                        serde_json::json!(0.0),serde_json::json!("0"),serde_json::json!([]),serde_json::json!({})] {
+                invalid_field(i,Some(bad));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn unrelated_metrics_cannot_change_budget_decisions(
+            actual in any::<[u64;6]>(), caps in any::<[u64;6]>(), noise in any::<u64>(),
+        ) {
+            let mut row = metrics(actual);
+            let expected = violations(&row,caps);
+            for key in ["bytes","peak","refund","calldata_bytes","copied_bytes","direct_calls","gas"] {
+                row[key] = Value::from(noise);
+            }
+            row["program"]["instructions"] = Value::from(noise);
+            prop_assert_eq!(violations(&row,caps),expected);
+        }
+
+        #[test]
+        fn numeric_strings_cannot_replace_integer_metrics(i in 0usize..6, n in any::<u64>()) {
+            invalid_field(i,Some(Value::from(n.to_string())));
+        }
+    }
+}

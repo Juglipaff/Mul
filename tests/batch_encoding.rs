@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "common/performance.rs"]
+mod perf;
+
 #[path = "common/runtime.rs"]
 mod runtime;
 #[path = "common/analysis.rs"]
@@ -66,6 +70,103 @@ fn series(maker: [u8;20], n: usize) -> Vec<Order> {
 
 fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i|(i*73+11) as u8).collect()
+}
+
+mod packed_consumers {
+    use super::*;
+    use proptest::prelude::*;
+
+    const PLAIN: &str = "(Order[]).encode(orders)";
+    const SELECTED: &str = "b.submitBatch(Order[]).encode(orders)";
+
+    fn producer(data: &[u8], modulus: usize, skip: bool) -> String {
+        let append = "push(orders,Order(self(),i,slice(pool,i%3,(i*17+callvalue())%(len(pool)-1))));";
+        let action = if skip {
+            format!("if(i%{modulus}==0){{continue;}}{append}")
+        } else {
+            format!("if(i%{modulus}!=0){{{append}}}")
+        };
+        format!("bytes pool={};Order[] orders=Order[]();uint i=0;
+            while{{if(i==callvalue()){{break;}}i=i+1;{action}}}", payload(data))
+    }
+
+    fn model(data: &[u8], n: usize, modulus: usize) -> Vec<Order> {
+        (1..=n).filter(|i| i % modulus != 0).map(|i| {
+            let start = i % 3;
+            let len = (17 * i + n) % (data.len() - 1);
+            Order(runtime::VM, i as u128, data[start..start + len].to_vec())
+        }).collect()
+    }
+
+    fn check_consumers(data: &[u8], n: usize, modulus: usize, skip: bool, selector: bool) {
+        let build = producer(data, modulus, skip);
+        let rows = model(data, n, modulus);
+        let (expr, raw) = if selector { (SELECTED, calldata(&rows)) } else { (PLAIN, wire(&rows)) };
+        let digest = Keccak256::digest(&raw).to_vec();
+        let cases = [
+            (format!("halt {expr};"), Returned(frame(&raw))),
+            (format!("revert {expr};"), Reverted(frame(&raw))),
+            (format!("halt len({expr});"), Returned(word(raw.len() as u128))),
+            (format!("halt uint(keccak({expr}));"), Returned(digest)),
+            (format!("bytes first={expr};halt concat(first,{expr});"),
+                Returned(frame(&[raw.as_slice(), raw.as_slice()].concat()))),
+        ];
+        for (tail, expected) in cases {
+            expect(&format!("{build}{tail}"), n as u128, expected);
+        }
+    }
+
+    #[test]
+    fn both_filter_forms_preserve_empty_single_and_gapped_batches() {
+        for (n, modulus) in [(0, 2), (3, 1), (2, 2), (6, 3)] {
+            for skip in [true, false] {
+                for selector in [false, true] {
+                    check_consumers(&pattern(68), n, modulus, skip, selector);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_rows_never_evaluate_their_invalid_slice() {
+        for condition in ["i!=3", "i<3", "i%3!=0"] {
+            let src = format!("bytes pool=0x0102;Order[] orders=Order[]();uint i=0;
+                while{{if(i==callvalue()){{break;}}i=i+1;
+                if({condition}){{push(orders,Order(self(),i,slice(pool,0,i)));}}}}
+                halt {PLAIN};");
+            let rows = [Order(runtime::VM, 1, vec![1]), Order(runtime::VM, 2, vec![1,2])];
+            expect(&src, 3, encoded(&rows));
+            if condition != "i<3" {
+                expect(&src, 4, Reverted(vec![]));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn dynamic_offsets_match_independent_encoding_for_every_consumer(
+            data in prop::collection::vec(any::<u8>(), 2..100),
+            n in 0usize..9, modulus in 1usize..6, skip in any::<bool>(), selector in any::<bool>(),
+        ) {
+            check_consumers(&data, n, modulus, skip, selector);
+        }
+
+        #[test]
+        fn mixed_layouts_and_intervening_mutation_keep_earlier_bytes(
+            n in 1usize..8, width in 2usize..100, skip in any::<bool>(),
+        ) {
+            let data = pattern(width);
+            let build = producer(&data, 2, skip);
+            let mut rows = model(&data, n, 2);
+            let before = wire(&rows);
+            rows[0].2 = b"changed".to_vec();
+            let src = format!("{build}bytes first={PLAIN};orders[0].memo='changed';
+                halt concat(first,{SELECTED});");
+            expect(&src, n as u128, Returned(frame(&[before, calldata(&rows)].concat())));
+        }
+    }
 }
 
 mod batches {
@@ -314,65 +415,13 @@ mod properties {
 
 mod performance {
     use super::*;
-    use revm::primitives::{Address,hex};
     use proptest::prelude::*;
-    use serde_json::{Value,json};
-    use std::{collections::BTreeMap,sync::OnceLock};
-
-    mod engine {
-        include!("../benches/performance/engine.rs");
-
-        pub(super) fn trace(effects: &Effects, sender: Address, calls: &[(Address,Vec<u8>)]) {
-            let expected=calls.iter().map(|(to,data)|(sender,*to,U256::ZERO,data.clone())).collect::<Vec<_>>();
-            assert_eq!(effects.calls,expected,"ordered targets, value and exact calldata");
-        }
-    }
-
-    mod hand {
-        include!("../benches/performance/hand.rs");
-    }
-
-    mod workloads {
-        include!("../benches/performance/workloads.rs");
-    }
-
-    use engine::Env;
-    use workloads::Case;
-
-    const FUNDS: u128 = 100_001;
-    const RESERVE_IN: u128 = 1_000_000;
-    const RESERVE_OUT: u128 = 2_000_000;
-
-    fn num(n: u128) -> Token {
-        Token::Uint(n.into())
-    }
-
-    fn address(a: Address) -> Token {
-        Token::Address(ethabi::Address::from_slice(a.as_slice()))
-    }
-
-    fn selector(signature: &str) -> Vec<u8> {
-        Keccak256::digest(signature.as_bytes())[..4].to_vec()
-    }
-
-    fn abi(signature: &str, args: &[Token]) -> Vec<u8> {
-        [selector(signature),encode(args)].concat()
-    }
-
-    struct Fixture {
-        env: Env,
-        imports: BTreeMap<String,String>,
-        cases: BTreeMap<String,Case>,
-    }
-
-    fn fixture() -> &'static Fixture {
-        static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let (env, imports) = Env::fixture();
-            let cases=workloads::all(&env).into_iter().map(|c|(c.name.clone(),c)).collect();
-            Fixture {env,imports,cases}
-        })
-    }
+    use crate::perf::{fixture, Case, Env, num, selector, abi, address, FUNDS, engine};
+    use ethabi::{Token, encode};
+    use sha3::{Digest, Keccak256};
+    use revm::primitives::Address;
+    use serde_json::Value;
+    use std::sync::OnceLock;
 
     fn linked(src: &str) -> Vec<u8> {
         let files=fixture().imports.iter().map(|(k,v)|(k.as_str(),v.as_str())).collect::<Vec<_>>();
@@ -380,14 +429,7 @@ mod performance {
     }
 
     fn reference(name: &str) -> Value {
-        let f=fixture();
-        let case=&f.cases[name];
-        let (_,native)=f.env.measure(case,"Solidity",None);
-        let (_,manual)=f.env.measure(case,"handwritten",Some(&case.hand));
-        let (cost,actual)=f.env.measure(case,"Mul",Some(&linked(&case.source)));
-        assert_eq!(actual,native,"{name}: Solidity effects");
-        assert_eq!(actual,manual,"{name}: handwritten effects");
-        cost
+        fixture().sample(name).actual.clone()
     }
 
     type Calls=Vec<(Address,Vec<u8>)>;
@@ -434,19 +476,59 @@ mod performance {
         measure(code,"live batch",n,digest(&rows),false,calls)
     }
 
-    fn metric(cost: &Value, key: &str) -> u64 {
-        cost[key].as_u64().expect("benchmark metric")
+    mod measurement_contract {
+        use super::{Case, Env, fixture};
+
+        fn context() -> (&'static Env, &'static std::collections::BTreeMap<String,String>) {
+            let f = fixture();
+            (&f.env,&f.imports)
+        }
+
+        include!("common/measurement_checks.rs");
+
+        #[test]
+        fn absent_batch_cost_identifies_workload_and_field() {
+            for key in ["tx_gas","execution_gas","peak_frame_bytes"] {
+                let error = catch_unwind(|| super::ceiling("orders/7",&serde_json::json!({}),key,u64::MAX));
+                let text = diagnostic(error.unwrap_err());
+                assert!(text.contains(key) && text.contains("orders/7"), "{text}");
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn absolute_and_growth_caps_have_separate_inclusive_boundaries(
+                start in 0u32..1_000_000, gap in 1usize..128, unit in 0u64..1_000, slack in 0u64..128,
+            ) {
+                let row = |v: u64| serde_json::json!({"execution_gas":v,"tx_gas":0,"steps":0});
+                let first = u64::from(start);
+                let allowed = first + unit * gap as u64 + slack;
+                let slope = |v| super::slope("growth",&[(3,row(first)),(3+gap,row(v))],
+                                             "execution_gas",unit,slack);
+                slope(0);
+                slope(allowed);
+                super::ceiling("absolute",&row(allowed),"execution_gas",allowed);
+                let over = catch_unwind(|| slope(allowed+1));
+                prop_assert!(over.is_err());
+                let absolute = catch_unwind(|| super::ceiling("absolute",&row(allowed+1),"execution_gas",allowed));
+                prop_assert!(absolute.is_err());
+            }
+        }
     }
 
+    use crate::perf::metrics::metric;
+
     fn ceiling(name: &str, cost: &Value, key: &str, limit: u64) {
-        let actual=metric(cost,key);
+        let actual = crate::perf::metrics::measured(name, cost, key);
         assert!(actual<=limit,"{name}: {key} {actual} exceeds {limit}");
     }
 
     fn slope(name: &str, samples: &[(usize,Value)], key: &str, per_order: u64, slack: u64) {
         for pair in samples.windows(2) {
             let [(lo,prev),(hi,next)]=pair else { unreachable!() };
-            let growth=metric(next,key) as i128-metric(prev,key) as i128;
+            let growth=crate::perf::metrics::difference(next,prev,key);
             let limit=per_order*(hi-lo) as u64+slack;
             assert!(growth<=limit as i128,"{name} {lo} -> {hi}: {key} grew by {growth}, limit {limit}");
         }
@@ -779,21 +861,10 @@ mod performance {
         fn run(code: &[u8], label: &str, value: usize, output: Vec<u8>) -> Value {
             let cost = measure(code, label, value, output, false, vec![]);
             let tx = abi("multicall(bytes)", &[Token::Bytes(code.to_vec())]);
-            let zeros = tx.iter().filter(|&&b| b == 0).count();
-            let intrinsic = 4 * zeros + 16 * (tx.len() - zeros);
-            assert_eq!(cost["program"]["bytes"], code.len());
-            assert_eq!(cost["program"]["keccak"], hex::encode(Keccak256::digest(code)));
-            assert_eq!(cost["calldata_bytes"], tx.len());
-            assert_eq!(cost["zero_bytes"], zeros);
-            assert_eq!(cost["calldata_gas"], intrinsic);
-            assert_eq!(metric(&cost, "tx_gas") + metric(&cost, "refund"),
-                       21_000 + intrinsic as u64 + metric(&cost, "execution_gas"));
+            crate::perf::metrics::Cost::checked_program(&cost, code, &tx);
             for key in ["direct_calls", "all_calls", "storage_changes", "logs", "refund"] {
                 assert_eq!(metric(&cost, key), 0, "{label} value={value}: {key}");
             }
-            assert!(metric(&cost, "steps") > 0);
-            let peak = metric(&cost, "peak_frame_bytes");
-            assert!(peak > 0 && peak % 32 == 0);
             cost
         }
 
@@ -820,7 +891,38 @@ mod performance {
         }
 
         fn delta(full: &Value, base: &Value, key: &str) -> i128 {
-            i128::from(metric(full, key)) - i128::from(metric(base, key))
+            crate::perf::metrics::difference(full,base,key)
+        }
+
+        proptest! {
+            #[test]
+            fn measurement_contract_signed_phase_costs_telescope(
+                values in any::<[u64;3]>(),
+                key in prop::sample::select(vec!["execution_gas","tx_gas","steps","peak_frame_bytes"]),
+            ) {
+                let [returned,built,encoded] = values.map(|n| serde_json::json!({(key):n}));
+                let construction = delta(&built,&returned,key);
+                let encoding = delta(&encoded,&built,key);
+                prop_assert_eq!(construction,i128::from(values[1])-i128::from(values[0]));
+                prop_assert_eq!(encoding,i128::from(values[2])-i128::from(values[1]));
+                prop_assert_eq!(construction+encoding,delta(&encoded,&returned,key));
+            }
+        }
+
+        impl Incremental {
+            fn check_phases(&self, count: u8, seed: u16, width: usize) {
+                let Self { returned, built, encoded } = self;
+                for key in ["program", "calldata_bytes", "calldata_gas", "zero_bytes"] {
+                    assert_eq!(returned[key], built[key], "{key}");
+                    assert_eq!(built[key], encoded[key], "{key}");
+                }
+                for key in ["execution_gas", "steps", "peak_frame_bytes"] {
+                    let construction = delta(built, returned, key);
+                    let encoding = delta(encoded, built, key);
+                    eprintln!("incremental orders={count} seed={seed} width={} {key}: return={} build={} full={} construction_delta={construction:+} encoding_delta={encoding:+}",
+                        width, returned[key], built[key], encoded[key]);
+                }
+            }
         }
 
         fn incremental(count: u8, seed: u16, memo: &[u8]) -> Incremental {
@@ -833,17 +935,9 @@ mod performance {
             let returned = run(&code, "return only", value(RETURN_ONLY), output.clone());
             let built = run(&code, "construct and return", value(BUILD_ONLY), output.clone());
             let encoded = run(&code, "construct and encode", value(ENCODE), output);
-            for key in ["program", "calldata_bytes", "calldata_gas", "zero_bytes"] {
-                assert_eq!(returned[key], built[key], "{key}");
-                assert_eq!(built[key], encoded[key], "{key}");
-            }
-            for key in ["execution_gas", "steps", "peak_frame_bytes"] {
-                let construction = delta(&built, &returned, key);
-                let encoding = delta(&encoded, &built, key);
-                eprintln!("incremental orders={count} seed={seed} width={} {key}: return={} build={} full={} construction_delta={construction:+} encoding_delta={encoding:+}",
-                    memo.len(), returned[key], built[key], encoded[key]);
-            }
-            Incremental { returned, built, encoded }
+            let phases = Incremental { returned, built, encoded };
+            phases.check_phases(count, seed, memo.len());
+            phases
         }
 
         #[test]

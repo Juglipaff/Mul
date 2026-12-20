@@ -207,7 +207,14 @@ fn compare_programs(
             name: pair.name.clone(), source: String::new(), value: pair.value,
             expected: pair.expected.clone(), calls: pair.calls, revert: pair.revert, hand, native,
         };
-        let native_env = if comparison_runner { EXTRA.get_or_init(Env::comparison_fixture) } else { env };
+        let native_env = if comparison_runner {
+            EXTRA.get_or_init(|| {
+                let artifacts = engine::solidity::compile("benches/performance/compile-comparisons.cjs", &["Runner"]);
+                Env::from_artifacts(&artifacts).0
+            })
+        } else {
+            env
+        };
         assert_eq!(native_env.executor, env.executor);
         row["reference"] = json!(description);
         row["runner"] = json!(if comparison_runner { "comparison" } else { "original" });
@@ -273,7 +280,7 @@ fn report(case: &Case, result: &Value) {
 
 fn main() {
     let filter = std::env::var("MUL_BENCH_FILTER").unwrap_or_default();
-    let (env, imports) = Env::fixture();
+    let (env, imports, deployment) = Env::fixture();
     let mut rows = BTreeMap::new();
     eprintln!("{:<23} {:^30} | {:^30} | {:^30} | {:^17}",
         "workload","Mul","handwritten V1","Solidity","Mul tx ratios");
@@ -334,7 +341,7 @@ fn main() {
         "comparisons":comparisons,"comparison_count":comparisons.len(),
         "schema":1,"evm":"Cancun","solc":"0.8.36+commit.8a079791","optimizer_runs":200,
         "chain_id":31337,"gas_limit":engine::LIMIT,"filter":filter,
-        "deployment":env.deployment,"cases":rows,"count":rows.len(),
+        "deployment":deployment,"cases":rows,"count":rows.len(),
         "rankings":rankings,"mul_pairs":paired(&rows,&controls,"mul"),
         "hand_pairs":paired(&rows,&controls,"hand"),"solidity_pairs":paired(&rows,&controls,"solidity"),
     });

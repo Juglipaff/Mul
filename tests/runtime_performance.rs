@@ -12,10 +12,7 @@ mod benchmark {
     const SUBMIT: &str = "submitBatch((address,uint256,bytes)[])";
     const IDENTITY: &str = "0x0000000000000000000000000000000000000004";
 
-    fn fixture() -> &'static (Env, BTreeMap<String, String>) {
-        static FIXTURE: OnceLock<(Env, BTreeMap<String, String>)> = OnceLock::new();
-        FIXTURE.get_or_init(Env::fixture)
-    }
+    include!("common/runtime_fixture.rs");
 
     fn case(name: &str, value: u128, expected: Vec<u8>, calls: usize, revert: bool) -> Case {
         Case {
@@ -40,9 +37,7 @@ mod benchmark {
         [(bytes.len() as u32).to_le_bytes().to_vec(), bytes.to_vec()].concat()
     }
 
-    fn metric(row: &Value, key: &str) -> u64 {
-        row[key].as_u64().unwrap_or_else(|| panic!("missing {key} in {row}"))
-    }
+    use metrics::metric;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct Cost {
@@ -58,24 +53,9 @@ mod benchmark {
     impl Cost {
         fn read(row: &Value, code: &[u8]) -> Self {
             let input = abi("multicall(bytes)", &[Token::Bytes(code.to_vec())]);
-            let zeroes = input.iter().filter(|&&b| b == 0).count();
-            let cost = Self {
-                tx: metric(row, "tx_gas"),
-                gas: metric(row, "execution_gas"),
-                steps: metric(row, "steps"),
-                peak: metric(row, "peak_frame_bytes"),
-                size: metric(&row["program"], "bytes"),
-                calldata: metric(row, "calldata_gas"),
-                input: metric(row, "calldata_bytes"),
-            };
-            assert_eq!(row["program"]["keccak"], hex::encode(Keccak256::digest(code)));
-            assert_eq!(cost.size, code.len() as u64);
-            assert_eq!(cost.input, input.len() as u64);
-            assert_eq!(row["zero_bytes"], zeroes);
-            assert_eq!(cost.calldata, (16 * input.len() - 12 * zeroes) as u64);
-            assert_eq!(cost.tx + metric(row, "refund"), 21_000 + cost.calldata + cost.gas);
-            assert!(cost.steps > 0 && cost.peak > 0 && cost.peak % 32 == 0);
-            cost
+            let [tx, gas, size, calldata, steps, peak] =
+                metrics::Cost::checked_program(row, code, &input).0;
+            Self { tx, gas, steps, peak, size, calldata, input: metric(row, "calldata_bytes") }
         }
 
         fn overhead(self, base: Self) -> [i128; 6] {
@@ -110,6 +90,55 @@ mod benchmark {
         let (base, expected) = run(control, test);
         assert_eq!(effects, expected, "{} value={}: ordered calls, storage, balances and logs", test.name, test.value);
         (actual, base)
+    }
+
+    mod measurement_isolation {
+        use super::*;
+
+        fn sample(data: &[u8], n: usize, revert: bool) -> (Vec<u8>, Case) {
+            let exit = if revert { "revert" } else { "halt" };
+            let code = program(&format!("bytes pool=0x{};bytes part=slice(pool,0,callvalue());
+                (bool ok,bytes reply)=call({IDENTITY},0,part);
+                if(!ok){{revert;}}{exit} reply;", hex::encode(data)));
+            let input = case("identity round trip", n as u128, frame(&data[..n]), 1, revert);
+            (code, input)
+        }
+
+        fn interleave(data: &[u8], n: usize, other: usize, revert: bool) {
+            let (code, first) = sample(data, n, revert);
+            let (alternate, second) = sample(data, other, !revert);
+            let left = run(&code, &first);
+            let right = run(&alternate, &second);
+            assert_eq!(run(&code, &first), left);
+            assert_eq!(run(&alternate, &second), right);
+            assert_eq!(left.0.overhead(left.0), [0; 6]);
+            let forward = left.0.overhead(right.0);
+            let backward = right.0.overhead(left.0);
+            assert_eq!(forward, backward.map(|v| -v));
+            assert_eq!(forward[3], code.len() as i128 - alternate.len() as i128);
+            assert_eq!(forward[5], forward[0] + forward[4]);
+        }
+
+        #[test]
+        fn same_label_different_outcomes_and_inputs_keep_independent_measurements() {
+            let data: Vec<u8> = (0..=96).collect();
+            for (n, other) in [(0, 97), (31, 32), (33, 1), (64, 64)] {
+                interleave(&data, n, other, false);
+                interleave(&data, other, n, true);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(10))]
+
+            #[test]
+            fn measurement_order_preserves_call_effects_and_signed_deltas(
+                data in prop::collection::vec(any::<u8>(), 33..98),
+                a in 0usize..98, b in 0usize..98, revert in any::<bool>(),
+            ) {
+                interleave(&data, a % (data.len() + 1), b % (data.len() + 1), revert);
+            }
+        }
     }
 
     mod hashing {
@@ -281,6 +310,19 @@ mod benchmark {
             }
         }
 
+        fn check_measurement(row: &Value, label: &str, calls: usize) {
+            let m = &row[label];
+            assert_eq!(m["direct_calls"], calls);
+            if label != "solidity" {
+                assert!(metric(m, "root_mcopy_bytes") >= metric(m, "copied_bytes"));
+                assert!(m["dup_count"].is_u64());
+            }
+            assert!(metric(m, "steps") > 0);
+            assert!(metric(m, "peak_frame_bytes") > 0);
+            assert_eq!(metric(m, "tx_gas") + metric(m, "refund"),
+                21_000 + metric(m, "calldata_gas") + metric(m, "execution_gas"));
+        }
+
         fn equivalent_controls_preserve_observable_behavior(prefix: &str) {
             let (env, imports) = fixture();
             let pairs: Vec<_> = comparisons(env).into_iter().filter(|p| p.name.starts_with(prefix)).collect();
@@ -292,16 +334,7 @@ mod benchmark {
                 assert_eq!(row["payload_bytes"], pair.expected.len());
                 assert_eq!(row["revert"], pair.revert);
                 for label in ["candidate", "control", "hand", "solidity"] {
-                    let m = &row[label];
-                    assert_eq!(m["direct_calls"], pair.calls);
-                    if label != "solidity" {
-                        assert!(metric(m,"root_mcopy_bytes") >= metric(m,"copied_bytes"));
-                        assert!(m["dup_count"].is_u64());
-                    }
-                    assert!(metric(m, "steps") > 0);
-                    assert!(metric(m, "peak_frame_bytes") > 0);
-                    assert_eq!(metric(m, "tx_gas") + metric(m, "refund"),
-                        21_000 + metric(m, "calldata_gas") + metric(m, "execution_gas"));
+                    check_measurement(row, label, pair.calls);
                 }
             }
         }
@@ -742,18 +775,110 @@ mod benchmark {
         }
     }
 
-    fn references() -> BTreeMap<String, [u64; 3]> {
-        let mut lines = REFERENCE.lines();
-        assert_eq!(lines.next(), Some("case tx_gas execution_gas calldata_bytes"));
-        let mut rows = BTreeMap::new();
-        for line in lines {
-            let mut parts = line.split_whitespace();
-            let name = parts.next().unwrap();
-            let values: [u64; 3] = std::array::from_fn(|_| parts.next().unwrap().parse::<u64>().unwrap());
-            assert!(parts.next().is_none() && values.iter().all(|&v| v > 0), "{line}");
-            assert!(rows.insert(name.to_owned(), values).is_none(), "duplicate {name}");
+    mod measurement_contract {
+        use super::{Case, Env, fixture};
+
+        fn context() -> (&'static Env, &'static std::collections::BTreeMap<String,String>) {
+            let f = fixture();
+            (&f.0,&f.1)
         }
-        rows
+
+        include!("common/measurement_checks.rs");
+
+        fn cost([gas,steps,peak,size,calldata,tx]: [u64;6]) -> super::Cost {
+            super::Cost { tx,gas,steps,peak,size,calldata,input:99 }
+        }
+
+        #[test]
+        fn every_reference_maps_exact_names_to_tx_execution_and_input_bytes() {
+            let current = super::references();
+            let expected = super::REFERENCE.lines().skip(1).collect::<Vec<_>>();
+            assert_eq!(expected.len(),472);
+            assert_eq!(current.len(),expected.len());
+            for line in expected.into_iter().rev() {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                let [name,tx,execution,input] = fields[..] else { panic!("{line}") };
+                assert_eq!(current[name],[tx,execution,input].map(|s| s.parse::<u64>().unwrap()),"{name}");
+            }
+            let mut changed = current.clone();
+            changed.clear();
+            assert_eq!(super::references(),current);
+        }
+
+        #[test]
+        fn signed_savings_and_regressions_never_cancel_each_others_caps() {
+            let base = cost([1000,2000,512,100,900,23000]);
+            let at_cap = cost([1010,2020,544,108,1540,23650]);
+            at_cap.bound("equal",base,10,20,32,8);
+            let over = cost([1011,1,545,1,1,1]);
+            let failure = catch_unwind(|| over.bound("compare/17",base,10,20,32,8)).unwrap_err();
+            let message = diagnostic(failure);
+            for fragment in ["compare/17","execution gas","peak","11","33"] {
+                assert!(message.contains(fragment),"{message}");
+            }
+        }
+
+        #[test]
+        fn invalid_accounting_and_wrong_program_identity_are_rejected() {
+            let case = workload(8,false);
+            let code = mulc::compile(&case.source).unwrap();
+            let (row,_) = context().0.measure(&case,"Mul",Some(&code));
+            super::Cost::read(&row,&code);
+            for pointer in ["/program/bytes","/calldata_bytes","/zero_bytes","/calldata_gas",
+                            "/tx_gas","/execution_gas","/refund","/peak_frame_bytes"] {
+                let mut bad = row.clone();
+                let slot = bad.pointer_mut(pointer).unwrap();
+                *slot = Value::from(slot.as_u64().unwrap()+1);
+                assert!(catch_unwind(|| super::Cost::read(&bad,&code)).is_err(),"{pointer}");
+            }
+            let mut other = code.clone();
+            other[0] ^= 1;
+            assert!(catch_unwind(|| super::Cost::read(&row,&other)).is_err());
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn signed_overhead_keeps_all_six_dimensions_without_narrowing(
+                actual in any::<[u64;6]>(), base in any::<[u64;6]>(),
+            ) {
+                let delta = cost(actual).overhead(cost(base));
+                for i in 0..6 {
+                    prop_assert_eq!(delta[i],i128::from(actual[i])-i128::from(base[i]));
+                }
+                prop_assert_eq!(cost(base).overhead(cost(actual)),delta.map(|x| -x));
+                prop_assert_eq!(cost(actual).overhead(cost(actual)),[0;6]);
+            }
+
+            #[test]
+            fn refund_reduces_transaction_charge_without_changing_execution_work(refund in 0u64..=1000) {
+                let case = workload(3,false);
+                let code = mulc::compile(&case.source).unwrap();
+                let (mut row,_) = context().0.measure(&case,"Mul",Some(&code));
+                let before = super::Cost::read(&row,&code);
+                row["refund"] = Value::from(refund);
+                row["tx_gas"] = Value::from(before.tx-refund);
+                let after = super::Cost::read(&row,&code);
+                prop_assert_eq!(after.overhead(before),[0,0,0,0,0,-i128::from(refund)]);
+            }
+
+            #[test]
+            fn current_reference_allowances_round_up_and_keep_one_word_of_input_slack(
+                fields in any::<[u32;3]>(),
+            ) {
+                let values = fields.map(u64::from);
+                let caps = super::limits(values);
+                for i in 0..3 {
+                    let margin = (values[i]+19)/20;
+                    prop_assert_eq!(caps[i]-values[i],if i==2 { margin.max(32) } else { margin });
+                }
+            }
+        }
+    }
+
+    fn references() -> BTreeMap<String, [u64; 3]> {
+        metrics::references(REFERENCE, "case tx_gas execution_gas calldata_bytes")
     }
 
     #[test]
