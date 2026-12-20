@@ -65,11 +65,15 @@ pub fn execute(program: &[u8], value: u128) -> Outcome {
 }
 
 pub fn execute_measured(program: &[u8], value: u128, gas_limit: u64) -> (Outcome, u64) {
+    execute_measured_on(SpecId::PRAGUE, program, value, gas_limit)
+}
+
+pub fn execute_measured_on(spec: SpecId, program: &[u8], value: u128, gas_limit: u64) -> (Outcome, u64) {
     let mut data = ethabi::short_signature("multicall", &[ParamType::Bytes]).to_vec();
     data.extend(ethabi::encode(&[Token::Bytes(program.to_vec())]));
     let mut evm = Evm::builder()
         .with_db(snapshot())
-        .with_spec_id(SpecId::PRAGUE)
+        .with_spec_id(spec)
         .modify_cfg_env(|cfg| cfg.chain_id = 31337)
         .modify_block_env(|block| {
             block.number = U256::from(1000);

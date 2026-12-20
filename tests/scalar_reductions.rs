@@ -129,6 +129,83 @@ mod paired {
     include!("../benches/performance/main.rs");
     use super::{MULTIPLE, RECURSIVE, ROTATE, SUM, fibonacci, sum, totals};
 
+    fn rolling_program(pool: &[u8], mutate: bool) -> Vec<u8> {
+        let source = records::scratch_program(!mutate)
+            .replace(&hex::encode(records::pool()), &hex::encode(pool));
+        mulc::compile(&source).unwrap()
+    }
+
+    fn rolling_frame(pool: &[u8], n: u8, width: u128) -> Vec<u8> {
+        let mut digest = Vec::new();
+        for i in 1..=n {
+            digest = Keccak256::new().chain_update(digest).chain_update(word(i.into()))
+                .chain_update(&pool[..width as usize]).finalize().to_vec();
+        }
+        [(digest.len() as u32).to_le_bytes().to_vec(), digest].concat()
+    }
+
+    fn check_rolling(code: &[u8], pool: &[u8], n: u8, width: u128, pick: u8) {
+        let value = width << 16 | u128::from(pick) << 8 | u128::from(n);
+        let outcome = super::runtime::execute(code, value);
+        if n != 0 && width > pool.len() as u128 {
+            assert_eq!(outcome, super::Reverted(vec![]));
+            return;
+        }
+        let super::Returned(result) = outcome else { panic!("rolling hash unexpectedly reverted") };
+        let framed = rolling_frame(pool, n, width);
+        assert!(result.ends_with(&framed), "rounds={n}, width={width}");
+    }
+
+    #[test]
+    fn rolling_digest_starts_empty_and_checks_full_width_only_inside_the_loop() {
+        let pool = records::pool();
+        for mutate in [false, true] {
+            let code = rolling_program(&pool, mutate);
+            for (n, width) in [(0, 1u128<<64), (1, 0), (2, 255), (3, 256),
+                (255, 256), (1, 257), (4, (1u128<<64) | 1)]
+            {
+                check_rolling(&code, &pool, n, width, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_digest_bounds_the_per_round_cost_across_rate_boundaries() {
+        let (env, _, _) = Env::fixture();
+        let pool = records::pool();
+        let code = rolling_program(&pool, false);
+        let row = [56u32.to_le_bytes().as_slice(), env.executor.as_slice(), &[0;36]].concat();
+        let pair = [2u32.to_le_bytes().to_vec(), row.repeat(2)].concat();
+        let rows = [pair.repeat(2), row].concat();
+        for width in [0, 71, 72, 73, 256] {
+            let [first, last] = [1u8, 81].map(|n| {
+                let payload = [rows.clone(), rolling_frame(&pool, n, width)].concat();
+                let case = Case {
+                    name: "rolling digest".into(), source: records::scratch_program(true),
+                    value: width << 16 | u128::from(n), calls: 0, revert: false,
+                    expected: [(payload.len() as u32).to_le_bytes().to_vec(), payload].concat(),
+                    native: vec![], hand: vec![],
+                };
+                env.measure(&case, "digest", Some(&code)).0["execution_gas"].as_u64().unwrap()
+            });
+            assert!(last <= first + 80*15_000, "width={width}, first={first}, last={last}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+        #[test]
+        fn rolling_digest_uses_each_live_counter_and_selected_prefix(
+            pool in proptest::collection::vec(proptest::arbitrary::any::<u8>(), 23..321),
+            n in 0u8..72, pick in 0u8..72, size in 0u16..1024
+        ) {
+            let width = u128::from(size) % (pool.len() as u128 + 1);
+            for mutate in [false, true] {
+                check_rolling(&rolling_program(&pool, mutate), &pool, n, width, pick);
+            }
+        }
+    }
+
     fn measure(source: &str, model: fn(u128) -> u128, env: &Env) -> [i64; 4] {
         let mut case = Case {
             name: "scalar loop".into(), source: source.into(), value: 0, expected: vec![],

@@ -46,6 +46,15 @@ impl Generator<'_> {
             return Ok(());
         };
         let framed = value.ty == Ty::Bytes;
+        if framed && let Expr::Constant(bytes) = &value.value {
+            let len = u32::try_from(bytes.len())?;
+            let total = len.checked_add(4).context("literal too large")?;
+            a.push_parts(&len.to_le_bytes(), bytes);
+            a.dup(HP, 4);
+            a.push(&total.to_be_bytes());
+            a.op(op);
+            return Ok(());
+        }
         let digest = match &value.value {
             Expr::Cast { value: inner, .. } if values::width(&value.ty) == Some(32) => inner.as_ref(),
             Expr::Cast { value: word, .. } if framed && values::width(&word.ty) == Some(32) => {
@@ -67,7 +76,7 @@ impl Generator<'_> {
         if let Some(width) = values::width(&value.ty) {
             return self.scalar_exit(scope, value, width, op);
         }
-        let result = self.expr(scope, value)?;
+        let result = self.read_operand(scope, value)?;
         let flat = matches!(&value.ty, Ty::Array(inner, None) if values::width(inner) == Some(32));
         let (ptr, size) = if value.ty == Ty::Bytes || flat {
             a.sequence_range(result, flat)
@@ -108,12 +117,24 @@ impl Asm {
     }
 
     pub(super) fn framed_range(&self, result: Reg, count: Reg, words: bool) -> (Reg, Reg) {
-        let start = self.add(result, 28);
+        let start = self.reg();
+        let total = self.reg();
+        self.dup(result, 32);
+        self.push_word(28);
+        self.op(ADD);
+        self.pair(start, 32, SWAP);
         for i in 0..4 { self.pair(count + 31 - i, 1, DUP); }
         self.dup(start, 4);
         self.push(&4u32.to_be_bytes());
         self.op(SWAP);
-        self.pop_top(4);
-        (start, self.add(self.scale(count, words), 4))
+        self.dup(count, 32);
+        if words {
+            self.push_word(32);
+            self.op(MUL);
+        }
+        self.push_word(4);
+        self.op(ADD);
+        self.pair(total, 32, SWAP);
+        (start, total)
     }
 }

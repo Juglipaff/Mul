@@ -103,6 +103,41 @@ fn sum_powers(scope: &Scope, index: Reg, group: &[(Reg, &Value)]) -> Option<Vec<
     (sums.len()+1 == group.len()).then_some(sums)
 }
 
+impl Asm {
+    pub(super) fn rolling_digest(&self, count: Reg, width: Reg, pool: u32, digest: Reg, scratch: u32) {
+        let cursor = pool - 32;
+        debug_assert_eq!(cursor, digest + 32);
+        let range = scratch + 96;
+        let next = self.label();
+        let hash = self.label();
+        self.push_word(1);
+        self.pair(cursor, 32, SWAP);
+        for prefix in [32, 64] {
+            self.dup(width, 32);
+            self.push_word(prefix);
+            self.op(ADD);
+        }
+        self.push(&digest.to_be_bytes());
+        self.dup(scratch + 64, 4);
+        self.push(&cursor.to_be_bytes());
+        self.dup(scratch + 32, 4);
+        self.jump(hash);
+        self.mark(next);
+        self.pair(range, 8, DUP);
+        self.mark(hash);
+        self.op(SHA3);
+        self.dup(cursor, 32);
+        self.push_word(1);
+        self.op(ADD);
+        self.pair(digest, 64, SWAP);
+        self.pair(range + 8, 32, POP);
+        self.dup(count, 32);
+        self.op(LT);
+        self.branch_top(next);
+        self.pair(scratch, 104, POP);
+    }
+}
+
 impl Generator<'_> {
     fn grouped_value(&self, scope: &Scope, value: &Value, depth: u32) -> Result<()> {
         if let Expr::Binary { op: op @ (Token::Plus | Token::Minus | Token::Star), left, right, .. } = &value.value

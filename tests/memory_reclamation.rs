@@ -45,6 +45,212 @@ fn pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 73 + 19) as u8).collect()
 }
 
+mod record_tail {
+    use super::*;
+    use ethabi::{Token, encode, ethereum_types::U256};
+    use proptest::prelude::*;
+
+    type Row = (U256, Vec<u8>);
+
+    fn wire(rows: &[Row]) -> Vec<u8> {
+        encode(&[Token::Array(rows.iter().map(|(amount,memo)| Token::Tuple(vec![
+            Token::Address(runtime::USER.into()), Token::Uint(*amount), Token::Bytes(memo.clone()),
+        ])).collect())])
+    }
+
+    fn source(raw: &[u8], pop: bool) -> String {
+        let (index, edit, trim) = if pop {
+            ("len(rows)-1", "pop(rows);", "")
+        } else {
+            ("len(rows)-1-i", "", "rows=slice(rows,0,len(rows)-i);")
+        };
+        format!("struct Row {{address owner;uint amount;bytes memo;}}
+            struct Result {{Row[] before;Row[] after;}}
+            (bool ok,bytes reply)=call({},0,{});if(!ok){{revert 'echo';}}
+            Row[] rows=(Row[]).decode(reply);Row[] snapshot=rows;
+            uint total=0;uint i=0;
+            while{{if(i==callvalue()){{break;}}total=total+rows[{index}].amount;{edit}i=i+1;}}
+            {trim}push(rows,Row(self(),total,bytes(i)));halt Result(snapshot,rows);",
+            literal(&runtime::ECHO),literal(raw))
+    }
+
+    fn expected(rows: &[Row], removed: usize, kept: usize, seed: u32) -> Outcome {
+        let row = |owner: [u8;20], amount: U256, memo: &[u8]| {
+            let mut word = [0;32];
+            amount.to_big_endian(&mut word);
+            bytes(&[owner.to_vec(),word.to_vec(),bytes(memo)].concat())
+        };
+        let initial = rows.iter().map(|(n,b)| row(runtime::USER,*n,b)).collect::<Vec<_>>();
+        let sum = rows[rows.len()-removed..].iter()
+            .fold(U256::from(seed), |sum,(n,_)| sum.overflowing_add(*n).0);
+        let mut changed = initial[..kept].to_vec();
+        changed.push(row(runtime::VM,sum,&word(removed as u128)));
+        let table = |items: Vec<Vec<u8>>| [(items.len() as u32).to_le_bytes().to_vec(),items.concat()].concat();
+        Returned(bytes(&[table(initial),table(changed)].concat()))
+    }
+
+    #[test]
+    fn removal_preserves_snapshot_and_wraps_the_unsigned_sum() {
+        let input = [(U256::from(13),pattern(33)),(U256::from(2),pattern(32)),(U256::MAX,vec![])];
+        for pop in [false,true] {
+            for rows in [&input[..],&input[..0]] {
+                let code = compile(&source(&wire(rows),pop));
+                for n in 0..=rows.len() {
+                    assert_eq!(execute(&code,n as u128),expected(rows,n,rows.len()-n,0));
+                }
+                for n in [rows.len() as u128 + 1,(1u128<<96)+1,u128::MAX] {
+                    assert_eq!(execute(&code,n),Reverted(vec![]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_padding_is_rejected_even_for_discarded_records() {
+        let mut data = wire(&[(U256::from(9),pattern(1))]);
+        *data.last_mut().unwrap() = 1;
+        for pop in [false,true] {
+            let code = compile(&source(&data,pop));
+            for n in [0,1] { assert_eq!(execute(&code,n),Reverted(vec![])); }
+        }
+    }
+
+    #[test]
+    fn independent_slice_length_and_initial_sum_are_observable() {
+        let rows = [(U256::from(3),pattern(1)),(U256::from(11),pattern(64))];
+        let program = source(&wire(&rows),false)
+            .replace("total=0", "total=7").replace("0,len(rows)-i", "0,len(rows)");
+        run(&program,1,expected(&rows,1,2,7));
+    }
+
+    #[test]
+    fn limits_reading_the_live_table_counter_or_sum_are_recomputed() {
+        let rows = [(3u32,1),(11,64),(0,32),(1,0)].map(|(n,w)| (U256::from(n),pattern(w)));
+        let program = source(&wire(&rows),true).replace("total=0","total=1");
+        for limit in ["len(rows)","(i+1)/2+1","total"] {
+            run(&program.replace("callvalue()",limit),0,expected(&rows,2,2,1));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 20, failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn pop_and_slice_produce_the_same_native_rows(
+            input in prop::collection::vec((any::<[u8;32]>(),prop::collection::vec(any::<u8>(),0..69)),0..9),
+            pick in 0usize..64
+        ) {
+            let rows = input.into_iter().map(|(n,b)| (U256::from_big_endian(&n),b)).collect::<Vec<_>>();
+            let n = pick % (rows.len()+1);
+            let result = expected(&rows,n,rows.len()-n,0);
+            for pop in [false,true] {
+                let code = compile(&source(&wire(&rows),pop));
+                prop_assert_eq!(&execute(&code,n as u128),&result);
+            }
+        }
+    }
+}
+
+mod retained_rows {
+    use super::*;
+    use proptest::prelude::*;
+    use sha3::{Digest, Keccak256};
+
+    const POOL: usize = 288;
+
+    fn source(period: usize, step: usize, suffix: &[u8], skip: bool, before: bool) -> String {
+        let edit = format!("other=xs[i%2];other.memo=concat(other.memo,{});",literal(suffix));
+        let branch = if skip { format!("if(i%{period}==0){{continue;}}{edit}") }
+            else { format!("if(i%{period}!=0){{{edit}}}") };
+        let write = format!("xs[i%2]=Row(self(),i,slice(scratch,32,(i*{step})%(width+1)));");
+        let save = "if(i==pick){saved=xs;}";
+        let update = if before { format!("{save}{write}") } else { format!("{write}{save}") };
+        format!("struct Row {{address maker;uint id;bytes memo;}}
+            struct Result {{Row[] current;Row[] saved;Row other;bytes digest;}}
+            bytes pool={};uint n=callvalue() & 255;uint pick=(callvalue() >> 8) & 255;
+            uint width=callvalue() >> 16;Row[] xs=[Row(self(),0,0x),Row(self(),0,0x)];
+            Row[] saved=xs;Row other=xs[0];bytes digest=0x;uint i=0;
+            while{{if(i==n){{break;}}i=i+1;
+                bytes scratch=concat(bytes(i),slice(pool,0,width));
+                digest=keccak(concat(digest,scratch));
+                {update}{branch}
+            }}halt Result(xs,saved,other,digest);",literal(&pattern(POOL)))
+    }
+
+    fn expected(n: usize, pick: usize, width: usize, period: usize, step: usize, suffix: &[u8]) -> Outcome {
+        if n > 0 && width > POOL { return Reverted(vec![]); }
+        let row = |i: usize, memo: &[u8]| {
+            bytes(&[runtime::VM.to_vec(),word(i as u128),bytes(memo)].concat())
+        };
+        let pool = pattern(POOL);
+        let mut live = vec![row(0,&[]);2];
+        let mut saved = live.clone();
+        let mut other = live[0].clone();
+        let mut digest = Vec::new();
+        for i in 1..=n {
+            digest = Keccak256::new().chain_update(digest).chain_update(word(i as u128))
+                .chain_update(&pool[..width]).finalize().to_vec();
+            let memo = &pool[..(i*step)%(width+1)];
+            live[i%2] = row(i,memo);
+            if i == pick { saved = live.clone(); }
+            if i%period != 0 { other = row(i,&[memo,suffix].concat()); }
+        }
+        let table = |rows: Vec<Vec<u8>>| [2u32.to_le_bytes().to_vec(),rows.concat()].concat();
+        Returned(bytes(&[table(live),table(saved),other,bytes(&digest)].concat()))
+    }
+
+    fn input(n: usize, pick: usize, width: usize) -> u128 {
+        n as u128 | (pick as u128)<<8 | (width as u128)<<16
+    }
+
+    #[test]
+    fn snapshots_and_detached_memos_keep_the_exact_generation() {
+        for skip in [true,false] {
+            let program = compile(&source(3,17,&[255],skip,false));
+            for (n,pick,width) in [(0,0,POOL+1),(1,1,0),(2,1,1),(3,3,31),(4,2,32),(5,0,33),
+                (6,1,255),(7,8,256),(8,3,POOL),(9,9,POOL+1),(16,15,129),(255,255,1)] {
+                assert_eq!(execute(&program,input(n,pick,width)),expected(n,pick,width,3,17,&[255]),
+                    "n={n} pick={pick} width={width} skip={skip}");
+            }
+            assert_eq!(execute(&program,u128::MAX),Reverted(vec![]));
+        }
+    }
+
+    #[test]
+    fn snapshot_taken_before_the_write_excludes_that_iteration() {
+        let program = compile(&source(3,17,&[255],true,true));
+        for pick in [1,2,3,7,8] {
+            assert_eq!(execute(&program,input(8,pick,35)),expected(8,pick-1,35,3,17,&[255]));
+        }
+    }
+
+    #[test]
+    fn last_detached_row_obeys_the_filter_at_counter_boundaries() {
+        for (period,n,pick) in [(1,4,2),(2,8,0),(2,7,1),(255,255,254),(256,255,255)] {
+            let program = compile(&source(period,17,&[255],true,false));
+            assert_eq!(execute(&program,input(n,pick,31)),expected(n,pick,31,period,17,&[255]),
+                "period={period} n={n} pick={pick}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn continued_and_guarded_updates_preserve_all_roots_and_hash_every_chunk(
+            n in 0usize..=16, pick in 0usize..=18, width in 0usize..=POOL+1,
+            period in prop::sample::select(vec![2usize,3,4,7,255,257]), step in 1usize..=64,
+            suffix in prop::collection::vec(any::<u8>(),1..=5),
+        ) {
+            let model = expected(n,pick,width,period,step,&suffix);
+            for skip in [false,true] {
+                let program = compile(&source(period,step,&suffix,skip,false));
+                prop_assert_eq!(&execute(&program,input(n,pick,width)),&model);
+            }
+        }
+    }
+}
+
 mod behavior {
     use super::*;
     use sha3::{Digest, Keccak256};

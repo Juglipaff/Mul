@@ -264,6 +264,27 @@ fn substitute(v: &mut Value, replacements: &[(Local,Value)]) {
     }
 }
 
+fn share_record_limit(prefix: &[Stmt], body: &mut [Stmt]) {
+    let [Stmt::If { condition, then_body, else_branch: None }, steps @ ..] = body else { return };
+    if !matches!(then_body.as_slice(), [Stmt::Break]) || !steps.iter().any(|stmt|
+        matches!(stmt, Stmt::Expr(Value { value: Expr::Call {
+            target: Target::Builtin(Builtin::Push), args, ..
+        }, .. }) if matches!(args[1].value, Expr::Call { target: Target::Constructor, .. }))) {
+        return;
+    }
+    let Expr::Binary { op: Token::EqEq | Token::Ge, right, .. } = &mut condition.value else { return };
+    let Some(limit) = analysis::local(right) else { return };
+    if right.ty != Ty::Uint { return; }
+    let Some((at, source)) = prefix.iter().enumerate().rev().find_map(|(i, stmt)| match stmt {
+        Stmt::Decl { binding, value } if *binding == limit => Some((i, analysis::local(value)?)),
+        _ => None,
+    }) else { return };
+    let changed = |v: &Value, write: bool| write && (references(v, source) || references(v, limit));
+    if !analysis::any_value(&prefix[at+1..], &changed) && !analysis::any_value(steps, &changed) {
+        right.value = Expr::Local(source);
+    }
+}
+
 fn simplify_block(body: &mut Block) {
     let mut out = Vec::new();
     let mut decoded = Vec::new();
@@ -297,7 +318,11 @@ fn simplify_block(body: &mut Block) {
                     if words.is_empty() { v.value=Expr::Constant(data); }
                 }
             }
-            Stmt::Block(b) | Stmt::While(b) => simplify_block(b),
+            Stmt::Block(b) => simplify_block(b),
+            Stmt::While(b) => {
+                share_record_limit(&out, b);
+                simplify_block(b);
+            }
             Stmt::If {then_body,else_branch,..} => {
                 simplify_block(then_body);
                 if let Some(Stmt::Block(b)) = else_branch.as_deref_mut() { simplify_block(b); }
@@ -474,7 +499,30 @@ fn project_column(body: &mut [Stmt]) {
 #[path = "batches.rs"]
 mod batches;
 
+fn split_literal_exit(body: &mut Block) {
+    let [.., Stmt::Decl { binding, value: initial },
+        Stmt::If { condition, then_body, else_branch: None }, exit] = body.as_mut_slice()
+        else { return };
+    let [Stmt::Assign { target, value }] = then_body.as_slice() else { return };
+    if initial.ty != Ty::Bytes || literal(initial).is_none() || analysis::local(target) != Some(*binding)
+        || references(condition, *binding) || references(value, *binding) { return; }
+    let (Stmt::Halt(Some(out)) | Stmt::Revert(Some(out))) = exit else { return };
+    let inner = match &out.value {
+        Expr::Cast { value, .. } => value.as_ref(),
+        _ => &*out,
+    };
+    if analysis::local(inner) != Some(*binding)
+        && !matches!(&inner.value, Expr::Call { target: Target::Builtin(Builtin::Keccak), args, .. }
+            if analysis::local(&args[0]) == Some(*binding)) { return; }
+    let mut changed = exit.clone();
+    analysis::values_mut(&mut changed, &mut |v| inline::substitute(v, &[*binding], std::slice::from_ref(value)));
+    analysis::values_mut(exit, &mut |v| inline::substitute(v, &[*binding], std::slice::from_ref(initial)));
+    then_body[0] = changed;
+    body.remove(body.len() - 3);
+}
+
 fn specialize(body: &mut Block, fields: &Fields) {
+    split_literal_exit(body);
     batches::simplify(body);
     eliminate_size_only_writes(body);
     let mut known=HashMap::new();
@@ -578,3 +626,557 @@ fn eliminate_size_only_writes(body: &mut Block) {
 
 #[path = "packing.rs"]
 mod packing;
+
+enum BatchExit<'a> {
+    Bytes(u8),
+    Digest,
+    Forward(&'a [u8], &'a [u8]),
+    Snapshot(&'a [u8]),
+}
+
+struct SliceBatch<'a> {
+    data: &'a [u8],
+    count: u32,
+    divisor: u32,
+    first: u32,
+    last: u32,
+    start: u32,
+    growing: bool,
+    exit: BatchExit<'a>,
+}
+
+fn operands(v: &Value, token: Token) -> Option<(&Value, &Value)> {
+    let Expr::Binary { op, left, right, .. } = &v.value else { return None };
+    (*op == token).then_some((left, right))
+}
+
+fn small(v: &Value) -> Option<u32> {
+    number(literal(v)?).map(|n| n as u32)
+}
+
+fn input_byte(v: &Value) -> Option<u32> {
+    let (input, mask) = operands(v, Token::BitAnd)?;
+    if small(mask)? != 255 { return None; }
+    let (input, shift) = match operands(input, Token::Shr) {
+        Some((word, amount)) => (word, small(amount)?),
+        None => (input, 0),
+    };
+    if shift > 248 || shift % 8 != 0 || input.ty != Ty::Uint { return None; }
+    matches!(input.value, Expr::Call { target: Target::Builtin(Builtin::CallValue), .. })
+        .then_some(31 - shift/8)
+}
+
+pub(super) struct EmptyRowExit<'a> {
+    pub count: Local,
+    pub initializer: &'a Value,
+    pub index: Local,
+    pub bytes: Vec<u8>,
+    pub op: u8,
+}
+
+pub(super) fn empty_row_exit(body: &[Stmt]) -> Option<EmptyRowExit<'_>> {
+    use sha3::{Digest, Keccak256};
+    let [prefix @ .., Stmt::While(steps), exit] = body else { return None };
+    let counted = mutation::Counted::parse(steps)?;
+    let count = analysis::local(counted.limit)?;
+    let (out, op) = match exit {
+        Stmt::Halt(Some(v)) => (v, RETURN),
+        Stmt::Revert(Some(v)) => (v, REVERT),
+        _ => return None,
+    };
+    let (encoded, hash) = match &out.value {
+        Expr::Cast { value, .. } if out.ty == Ty::Uint => {
+            let Expr::Call { target: Target::Builtin(Builtin::Keccak), args, .. } = &value.value
+                else { return None };
+            (&args[0], true)
+        }
+        _ => (out, false),
+    };
+    let Expr::Call { target: Target::Encode { slots, selector: None }, args, .. } = &encoded.value
+        else { return None };
+    let [Slot::Array(elem, None)] = slots.as_slice() else { return None };
+    if !matches!(elem.as_ref(), Slot::Tuple(_)) { return None; }
+    let rows = analysis::local(&args[0])?;
+    let mut indexed = false;
+    for step in counted.steps {
+        match step {
+            Stmt::Decl { .. } => (),
+            Stmt::Expr(Value { value: Expr::Call { target: Target::Builtin(Builtin::Push), args, .. }, .. })
+                if analysis::local(&args[0]) == Some(rows) => {
+                    analysis::visit(&args[1], &mut |expr| indexed |= matches!(expr, Expr::Index { .. }));
+                }
+            _ => return None,
+        }
+    }
+    if !indexed { return None; }
+    let pure = std::collections::HashSet::new();
+    for stmt in prefix {
+        let Stmt::Decl { value, .. } = stmt else { return None };
+        if !analysis::discardable(value, &pure) { return None; }
+    }
+    let init = |id| prefix.iter().find_map(|stmt| match stmt {
+        Stmt::Decl { binding, value } if *binding == id => Some(value),
+        _ => None,
+    });
+    let initializer = init(count)?;
+    input_byte(initializer)?;
+    if small(init(counted.id)?)? != 0
+        || !matches!(&init(rows)?.value, Expr::Array(items) if items.is_empty()) { return None; }
+    let wire = [word(32), word(0)].concat();
+    let bytes = if hash {
+        Keccak256::digest(wire).to_vec()
+    } else {
+        [(wire.len() as u32).to_le_bytes().to_vec(), wire].concat()
+    };
+    Some(EmptyRowExit { count, initializer, index: counted.id, bytes, op })
+}
+
+fn paired_encoding(v: &Value, id: Local) -> Option<&[Slot]> {
+    let Expr::Call { target: Target::Encode { slots, selector: None }, args, .. } = &v.value else { return None };
+    let [Slot::Array(elem, None)] = slots.as_slice() else { return None };
+    let Slot::Tuple(fields) = elem.as_ref() else { return None };
+    if analysis::local(&args[0])? != id || !matches!(&**fields,
+        [Slot::Bytes, Slot::Uint(8..=256), Slot::Bytes]) { return None; }
+    Some(slots)
+}
+
+impl<'a> BatchExit<'a> {
+    fn parse(tail: &'a [Stmt], id: Local) -> Option<Self> {
+        use analysis::local;
+        match tail {
+            [Stmt::Halt(Some(v))] if paired_encoding(v, id).is_some() => Some(Self::Bytes(RETURN)),
+            [Stmt::Revert(Some(v))] if paired_encoding(v, id).is_some() => Some(Self::Bytes(REVERT)),
+            [Stmt::Halt(Some(Value { value: Expr::Cast { value, .. }, ty: Ty::Uint, .. }))] => {
+                let Expr::Call { target: Target::Builtin(Builtin::Keccak), args, .. } = &value.value else { return None };
+                paired_encoding(&args[0], id)?;
+                Some(Self::Digest)
+            }
+            [Stmt::TupleDecl { bindings, value }, guard, Stmt::Halt(Some(reply))] => {
+                let [ok, bytes] = bindings.as_slice() else { return None };
+                let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value else { return None };
+                if !external::failure_guard(guard, *ok) || local(reply)? != *bytes { return None; }
+                paired_encoding(&args[2], id)?;
+                Some(Self::Forward(literal(&args[0])?, literal(&args[1])?))
+            }
+            [Stmt::Decl { binding, value }, Stmt::Halt(Some(v))]
+                if local(v) == Some(*binding) && paired_encoding(value, id).is_some() => Some(Self::Bytes(RETURN)),
+            [Stmt::Decl { binding, value }, Stmt::If { condition, then_body, else_branch: None }, Stmt::Revert(_)] => {
+                let (len, zero) = operands(condition, Token::Gt)?;
+                let Expr::Call { target: Target::Builtin(Builtin::Len), args, .. } = &len.value else { return None };
+                let [Stmt::Halt(Some(out))] = then_body.as_slice() else { return None };
+                let slots = paired_encoding(value, id)?;
+                if local(&args[0])? != *binding || small(zero)? != 0 { return None; }
+                if local(out) != Some(*binding) && paired_encoding(out, id)? != slots { return None; }
+                Some(Self::Bytes(RETURN))
+            }
+            [Stmt::Decl { binding, value: prior }, Stmt::Assign { target, value }, Stmt::Halt(Some(v))] => {
+                let Expr::Field { base, index: 1 } = &target.value else { return None };
+                let Expr::Index { base, index, .. } = &base.value else { return None };
+                let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &v.value else { return None };
+                if local(base)? != id || small(index)? != 0 || small(value)? > 255
+                    || local(&args[0])? != *binding || paired_encoding(prior, id)? != paired_encoding(&args[1], id)?
+                { return None; }
+                Some(Self::Snapshot(literal(value)?))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn batch_iteration(steps: &[Stmt], index: Local) -> Option<(u32, Local, &Stmt)> {
+    use analysis::local;
+    let (guard, alias, push) = match steps {
+        [push] => return Some((1, index, push)),
+        [Stmt::Decl { binding, value }, push] if local(value) == Some(index) => return Some((1, *binding, push)),
+        [Stmt::If { condition, then_body, else_branch: None }, decl, push]
+            if matches!(then_body.as_slice(), [Stmt::Continue]) =>
+            (operands(condition, Token::NotEq)?, decl, push),
+        [decl, Stmt::If { condition, then_body, else_branch: None }] => {
+            let [push] = then_body.as_slice() else { return None };
+            (operands(condition, Token::EqEq)?, decl, push)
+        }
+        _ => return None,
+    };
+    let Stmt::Decl { binding, value } = alias else { return None };
+    let (i, factor) = operands(value, Token::Slash)?;
+    let divisor = small(factor)?;
+    let (key, mask) = operands(guard.0, Token::BitAnd)?;
+    if !divisor.is_power_of_two() || local(i)? != index || local(key)? != index
+        || small(mask)? != divisor - 1 || small(guard.1)? != 0 { return None; }
+    Some((divisor, *binding, push))
+}
+
+fn byte_slice(v: &Value) -> Option<(Local, &Value, &Value)> {
+    let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &v.value else { return None };
+    if v.ty != Ty::Bytes { return None; }
+    Some((analysis::local(&args[0])?, &args[1], &args[2]))
+}
+
+impl<'a> SliceBatch<'a> {
+    fn parse(body: &'a [Stmt]) -> Option<Self> {
+        use analysis::local;
+        let at = body.iter().position(|s| matches!(s, Stmt::While(_)))?;
+        let (prefix, rest) = body.split_at(at);
+        let [Stmt::While(steps), tail @ ..] = rest else { return None };
+        let [Stmt::If { condition, then_body, else_branch: None }, Stmt::Assign { target, value }, steps @ ..] =
+            steps.as_slice() else { return None };
+        let (i, n) = operands(condition, Token::EqEq)?;
+        let (prev, one) = operands(value, Token::Plus)?;
+        let (index, limit) = (local(i)?, local(n)?);
+        if i.ty != Ty::Uint || !matches!(then_body.as_slice(), [Stmt::Break])
+            || local(target)? != index || local(prev)? != index || small(one)? != 1 { return None; }
+        let (stride, key, push) = batch_iteration(steps, index)?;
+        let Stmt::Expr(Value { value: Expr::Call { target: Target::Builtin(Builtin::Push), args, .. }, .. }) = push
+            else { return None };
+        let rows = local(&args[0])?;
+        let Expr::Call { target: Target::Constructor, args, .. } = &args[1].value else { return None };
+        let [left, serial, right] = args.as_slice() else { return None };
+        let (pool, pos, len) = byte_slice(left)?;
+        let (other, start, end) = byte_slice(right)?;
+        let serial = if let Some((v, mask)) = operands(serial, Token::BitAnd) {
+            if small(mask)? & 255 != 255 { return None; }
+            v
+        } else { serial };
+        if pool != other || local(pos)? != key || local(serial)? != key { return None; }
+        let (base, growing) = match operands(end, Token::Plus) {
+            Some((b, k)) if local(k) == Some(key) => (b, true),
+            Some((k, b)) if local(k) == Some(key) => (b, true),
+            None => (end, false),
+            _ => return None,
+        };
+        let mut params = HashMap::new();
+        let mut source = None;
+        let mut count_source = limit;
+        let mut divisor = stride;
+        for stmt in prefix {
+            let Stmt::Decl { binding, value } = stmt else { return None };
+            if *binding == rows {
+                if !matches!(&value.value, Expr::Array(items) if items.is_empty()) { return None; }
+            } else if *binding == pool {
+                source = Some(literal(value)?);
+            } else if *binding == index {
+                if small(value)? != 0 { return None; }
+            } else if let Some(byte) = input_byte(value) {
+                params.insert(*binding, byte);
+            } else if let Some(alias) = local(value) {
+                params.insert(*binding, *params.get(&alias)?);
+            } else if *binding == limit {
+                let (count, scale) = operands(value, Token::Star)?;
+                if small(scale)? != stride { return None; }
+                count_source = local(count)?;
+                divisor = 1;
+            } else { return None; }
+        }
+        let data = source?;
+        let start = small(start)?;
+        if data.is_empty() || data.len() > 65535 || start as usize > data.len() { return None; }
+        Some(Self { data, count: *params.get(&count_source)?, divisor, first: *params.get(&local(len)?)?,
+            last: *params.get(&local(base)?)?, start, growing, exit: BatchExit::parse(tail, rows)? })
+    }
+}
+
+fn lanes(parts: [u32; 8]) -> [u8; 32] {
+    let mut word = [0; 32];
+    for (dst, lane) in word.chunks_exact_mut(4).zip(parts) {
+        dst.copy_from_slice(&lane.to_be_bytes());
+    }
+    word
+}
+
+impl BatchExit<'_> {
+    fn empty(&self, a: &Asm, base: u32) {
+        match self {
+            Self::Snapshot(_) => a.pair(0, 0, REVERT),
+            Self::Bytes(op) => {
+                a.push(&64u32.to_le_bytes());
+                a.push_word(32);
+                a.push_word(0);
+                a.pair(base, 68, *op);
+            }
+            Self::Digest => {
+                a.push_word(32);
+                a.push_word(0);
+                a.pair(base, 64, SHA3);
+                a.pair(base + 64, 32, RETURN);
+            }
+            Self::Forward(to, amount) => {
+                a.push(&[0;4]);
+                a.push_word(32);
+                a.push_word(0);
+                a.push(to);
+                a.push_parts(amount, &64u32.to_be_bytes());
+                a.op(CALL);
+                a.require_top();
+                a.pair(28, 4, SWAP);
+                Self::framed(a, base, 0, RETURN);
+            }
+        }
+    }
+
+    fn framed(a: &Asm, base: u32, len: Reg, op: u8) {
+        a.push_prefix(len);
+        a.pair(base, 4, SWAP);
+        a.dup(len, 32);
+        a.push_word(4);
+        a.op(ADD);
+        a.pair(len, 32, SWAP);
+        a.push(&base.to_be_bytes());
+        a.dup(len, 4);
+        a.op(op);
+    }
+
+    fn finish(&self, a: &Asm, base: u32, len: Reg, table_size: Reg) {
+        let payload = base + 4;
+        match self {
+            Self::Bytes(op) => Self::framed(a, base, len, *op),
+            Self::Digest => {
+                a.push(&payload.to_be_bytes());
+                a.dup(len, 4);
+                a.op(SHA3);
+                a.pair(0, 32, SWAP);
+                a.pair(0, 32, RETURN);
+            }
+            Self::Forward(to, amount) => {
+                a.push(to);
+                a.push(amount);
+                a.dup(len, 4);
+                a.op(CALL);
+                a.require_top();
+                a.pair(len + 28, 4, SWAP);
+                Self::framed(a, base, len, RETURN);
+            }
+            Self::Snapshot(value) => {
+                a.push(&payload.to_be_bytes());
+                a.dup(len, 4);
+                a.op(DUP);
+                a.dup(len, 32);
+                a.dup(table_size, 32);
+                a.op(ADD);
+                a.push_word(payload + 96);
+                a.op(ADD);
+                a.pair(0, 32, SWAP);
+                a.push(value);
+                a.dup(0, 4);
+                a.push(&32u32.to_be_bytes());
+                a.op(SWAP);
+                a.dup(len, 32);
+                a.push_word(2);
+                a.op(MUL);
+                a.pair(len, 32, SWAP);
+                Self::framed(a, base, len, RETURN);
+            }
+        }
+    }
+}
+
+impl SliceBatch<'_> {
+    fn single(&self, a: &Asm, second: Reg, right: Reg, pad: Reg) {
+        let last = pad + 32;
+        let fill = last + 32;
+        let len = fill + 32;
+        let base = len + 32;
+        a.dup(right, 32);
+        if self.growing {
+            a.push_word(1);
+            a.op(ADD);
+        }
+        a.push_word(0);
+        a.dup(last, 32);
+        a.op(SUB);
+        a.push_word(31);
+        a.op(AND);
+        a.pair(last, 64, DUP);
+        a.op(ADD);
+        a.dup(second, 32);
+        a.op(ADD);
+        a.push_word(128);
+        a.op(ADD);
+        a.push(&[0; 4]);
+        for word in [32, 1, 32, 96, 1] { a.push_word(word); }
+        a.pair(second, 64, DUP);
+        a.push(&33u32.to_be_bytes());
+        a.dup(second + 32, 4);
+        a.op(DUP);
+        a.dup(pad, 8);
+        a.op(DUP);
+        a.dup(last, 32);
+        a.push(&(32 + self.start).to_be_bytes());
+        a.dup(last, 4);
+        a.op(DUP);
+        a.dup(fill, 8);
+        a.op(DUP);
+        self.exit.finish(a, base, len, base + 4);
+    }
+
+    fn emit_offsets(a: &Asm, offset: Reg) {
+        let width_increment = offset - 28;
+        let remaining = offset + 7;
+        let offsets = a.label();
+        a.mark(offsets);
+        a.pair(width_increment, 32, DUP);
+        a.push_parts(&[0xff;28], &0xffe0u32.to_be_bytes());
+        a.op(AND);
+        a.dup(offset, 32);
+        a.op(ADD);
+        a.pair(offset, 32, SWAP);
+        a.push_word(u32::MAX);
+        a.op(AND);
+        a.pair(remaining, 1, DUP);
+        a.branch_top(offsets);
+    }
+
+    fn emit_rows(&self, a: &Asm, row_head: Reg, pad: Reg) {
+        let step = u32::from(self.growing);
+        let ranges = row_head + 64;
+        let remaining = ranges + 29;
+        let next_row = (255 << 16) | 1;
+        let rows = a.label();
+        a.mark(rows);
+        a.push_word(96);
+        a.dup(ranges, 32);
+        a.push(&lanes([1, 0, step, 0, step, 0, 31 * step, next_row]));
+        a.op(ADD);
+        if self.growing {
+            a.push_parts(&[0xff;24], &[0,0,0,31,255,255,255,255]);
+            a.op(AND);
+        }
+        a.pair(ranges, 32, SWAP);
+        a.push_word(255);
+        a.op(AND);
+        a.pair(row_head, 72, DUP);
+        a.op(DUP);
+        a.dup(pad, 8);
+        a.op(DUP);
+        a.push(&[0;28]);
+        a.pair(ranges + 8, 12, DUP);
+        a.op(DUP);
+        a.pair(ranges + 20, 8, DUP);
+        a.op(DUP);
+        a.pair(remaining, 1, DUP);
+        a.branch_top(rows);
+    }
+
+    fn emit(&self, a: &Asm) {
+        let input = 32 + self.data.len() as u32;
+        let count = input + 32;
+        let left = count + 32;
+        let right = left + 32;
+        let second = right + 32;
+        let pad = second + 64;
+        let right_pad = pad + 32;
+        let row_head = right_pad + 32;
+        let ranges = row_head + 64;
+        let table_size = ranges + 32;
+        let offset = table_size + 64 + 28;
+        let base = offset + 32;
+        let byte = |index| {
+            a.push(&[0; 31]);
+            a.pair(input + index, 1, DUP);
+        };
+        a.push(&[0;32]);
+        a.push(self.data);
+        a.op(CALLVALUE);
+        byte(self.count);
+        if self.divisor != 1 {
+            a.push_word(self.divisor);
+            a.op(DIV);
+        }
+        let start = a.label();
+        a.dup(count, 1);
+        a.branch_top(start);
+        self.exit.empty(a, left);
+        a.mark(start);
+        byte(self.first);
+        byte(self.last);
+        a.dup(left, 32);
+        a.dup(count, 32);
+        a.op(ADD);
+        a.push_word(self.data.len() as u32 + 1);
+        a.op(LT);
+        a.require_top();
+        a.dup(right, 32);
+        if self.growing {
+            a.dup(count, 32);
+            a.op(ADD);
+        }
+        a.push_word(self.data.len() as u32 + 1 - self.start);
+        a.op(LT);
+        a.require_top();
+        a.dup(left, 32);
+        a.push_word(159);
+        a.op(ADD);
+        a.push_word(0xffe0);
+        a.op(AND);
+        a.dup(left, 32);
+        a.push_word(0);
+        a.dup(left, 32);
+        a.op(SUB);
+        a.push_word(31);
+        a.op(AND);
+        let batch = a.label();
+        a.dup(count, 32);
+        a.push_word(1);
+        a.op(GT);
+        a.branch_top(batch);
+        self.single(a, second, right, pad);
+        a.mark(batch);
+        a.push_word(0);
+        a.dup(right, 32);
+        a.op(SUB);
+        a.push_word(31);
+        a.op(AND);
+        a.pair(second, 64, DUP);
+        a.push(&32u32.to_be_bytes());
+        a.dup(left, 4);
+        a.dup(right, 4);
+        a.push(&(32 + self.start).to_be_bytes());
+        a.dup(right, 4);
+        a.dup(right_pad, 8);
+        a.push(&[0]);
+        a.dup(count, 1);
+        a.push(&[0,1]);
+        a.dup(count, 32);
+        a.push_word(32);
+        a.op(MUL);
+        let step = u32::from(self.growing);
+        a.dup(second, 32);
+        a.dup(right, 32);
+        a.op(ADD);
+        a.push_word(63 + step);
+        a.op(ADD);
+        let width = table_size + 32;
+        a.push(&lanes([step, 255, 0, 0, 0, 0, 0, 0])[..28]);
+        a.dup(width, 4);
+        a.dup(count, 4);
+        a.push(&[0; 20]);
+        a.dup(table_size, 4);
+        a.push(&[0; 4]);
+        a.push_word(32);
+        a.dup(count, 32);
+        Self::emit_offsets(a, offset);
+        self.emit_rows(a, row_head, pad);
+        a.push(&[0;28]);
+        a.dup(offset, 4);
+        a.push_word(64);
+        a.op(ADD);
+        a.pair(count, 32, SWAP);
+        if matches!(self.exit, BatchExit::Forward(..) | BatchExit::Snapshot(_)) {
+            a.dup(count, 32);
+            a.push_word(base + 4);
+            a.op(ADD);
+            a.pair(0, 32, SWAP);
+            a.dup(0, 4);
+            a.push(&64u32.to_be_bytes());
+            a.op(POP);
+        }
+        self.exit.finish(a, base, count, table_size);
+    }
+}
+
+impl Generator<'_> {
+    pub(super) fn paired_slices(&self, body: &[Stmt]) -> bool {
+        let Some(batch) = SliceBatch::parse(body) else { return false };
+        batch.emit(&self.a);
+        true
+    }
+}

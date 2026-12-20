@@ -96,6 +96,496 @@ fn evens(n: u128) -> Vec<u8> {
     words(&(0..n).filter(|i|i%2==0).collect::<Vec<_>>())
 }
 
+mod streaming_records {
+    use super::*;
+    use proptest::prelude::*;
+    use sha3::{Digest, Keccak256};
+
+    fn retained_rows(rounds: usize, capture: usize, width: usize, factor: usize, suffix: &[u8], change: bool) {
+        let pool = (0..512).map(|i| (i*71 + 3) as u8).collect::<Vec<_>>();
+        let update = if change {
+            format!("live[i%2]=R(self(),i,slice(input,32,(i*{factor})%(width+1)));
+                if(i==pick){{saved=live;}}if(i%3==0){{continue;}}
+                copy=live[i%2];copy.data=concat(copy.data,{});",payload(suffix))
+        } else { String::new() };
+        let src = format!("struct R {{address owner;uint id;bytes data;}}
+            struct Report {{R[] current;R[] old;R item;bytes hash;}}
+            bytes data={};uint n=callvalue()&255;uint pick=(callvalue()>>8)&255;
+            uint width=callvalue()>>16;R[] live=[R(self(),0,0x),R(self(),0,0x)];
+            R[] saved=live;R copy=live[0];bytes digest=0x;uint i=0;
+            while{{if(i==n){{break;}}i=i+1;
+                bytes input=concat(bytes(i),slice(data,0,width));
+                digest=keccak(concat(digest,input));{update}
+            }}halt Report(live,saved,copy,digest);",payload(&pool));
+        let arg = (rounds | capture<<8 | width<<16) as u128;
+        if rounds != 0 && width > pool.len() {
+            run(&src,&[(arg, Reverted(vec![]))]);
+            return;
+        }
+        let record = |id: usize, memo: &[u8]| {
+            bytes(&[runtime::VM.to_vec(),word(id as u128),bytes(memo)].concat())
+        };
+        let mut current = vec![record(0,&[]);2];
+        let mut saved = current.clone();
+        let mut copy = current[0].clone();
+        let mut digest = vec![];
+        for i in 1..=rounds {
+            digest = Keccak256::digest([digest,word(i as u128),pool[..width].to_vec()].concat()).to_vec();
+            if change {
+                let memo = &pool[..i*factor%(width+1)];
+                current[i%2] = record(i,memo);
+                if i == capture { saved = current.clone(); }
+                if i%3 != 0 { copy = record(i,&[memo,suffix].concat()); }
+            }
+        }
+        let report = bytes(&[sequence(&current),sequence(&saved),copy,bytes(&digest)].concat());
+        run(&src,&[(arg,Returned(report))]);
+    }
+
+    #[test]
+    fn retained_native_frames_preserve_memo_and_row_length_carries() {
+        for change in [false,true] {
+            for (rounds, capture, width) in [
+                (0,0,513),(1,1,0),(2,1,33),(3,3,256),(4,7,256),(7,3,512),(1,1,513)
+            ] {
+                retained_rows(rounds,capture,width,255,&[0xee,0xdd],change);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20))]
+        #[test]
+        fn retained_native_frames_keep_independent_row_histories(
+            rounds in 0usize..13, capture in 0usize..14, width in 0usize..=512,
+            factor in 1usize..=300, suffix in prop::collection::vec(any::<u8>(),1..=9),
+            change in any::<bool>()
+        ) {
+            retained_rows(rounds,capture,width,factor,&suffix,change);
+        }
+    }
+
+    fn rows(width: usize, rounds: usize, capture: usize, stride: usize, edit: bool) {
+        let pool: Vec<_> = (0..width).map(|i| (i * 79 + 9) as u8).collect();
+        let amount = if edit { "i" } else { "i+len(chunk)" };
+        let update = if edit { "a[len(a)-1].n=a[len(a)-1].n+len(chunk);" } else { "" };
+        let src = format!("struct R{{bool flag;uint n;bytes data;}}
+            struct Report{{R[] live;R[] saved;bytes combined;}}
+            bytes pool={};R[] a=R[]();R[] copy=R[]();bytes result=0x;uint i=0;
+            while{{if(i==callvalue()){{break;}}if(i=={capture}){{copy=a;}}i=i+1;
+                if(i%{stride}==0){{bytes chunk=slice(pool,0,(7*i)%(len(pool)+1));
+                    push(a,R(i%2==0,{amount},chunk));result=concat(result,chunk);{update}
+                }}
+            }}
+            halt Report(a,copy,result);", payload(&pool));
+        let mut selected = Vec::new();
+        let mut saved = Vec::new();
+        let mut result = Vec::new();
+        for i in 1..=rounds {
+            if i - 1 == capture { saved = selected.clone(); }
+            if i % stride != 0 { continue; }
+            let data = &pool[..(7 * i) % (width + 1)];
+            selected.push(bytes(&[vec![u8::from(i % 2 == 0)], word((i + data.len()) as u128), bytes(data)].concat()));
+            result.extend_from_slice(data);
+        }
+        let expected = bytes(&[sequence(&selected), sequence(&saved), bytes(&result)].concat());
+        let cases = [(rounds as u128, Returned(expected))];
+        run(&src, &cases);
+        if !edit {
+            let append_first = src.replace(
+                "push(a,R(i%2==0,i+len(chunk),chunk));result=concat(result,chunk);",
+                "result=concat(result,chunk);push(a,R(i%2==0,i+len(chunk),chunk));",
+            );
+            assert_ne!(append_first, src);
+            run(&append_first, &cases);
+        }
+    }
+
+    #[test]
+    fn edited_and_direct_rows_keep_native_prefixes_and_snapshots() {
+        for (width, rounds, capture, stride) in [(0, 0, 0, 1), (20, 5, 2, 2), (33, 9, 4, 1), (256, 17, 9, 3)] {
+            for edit in [false, true] {
+                rows(width, rounds, capture, stride, edit);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_filter_and_skipped_divisor_preserve_first_failure() {
+        let src = "struct R{uint k;bytes x;}R[] a=R[]();bytes stream=0x;uint i=0;
+            while{if(i==callvalue()){break;}i=i+1;if(i%callvalue()==0){
+                bytes p=slice(0x0102,0,i);push(a,R(i,p));stream=concat(stream,p);
+                a[len(a)-1].k=a[len(a)-1].k+len(p);
+            }}halt a;";
+        run(src, &[(0, Returned(sequence(&[]))), (3, Reverted(vec![]))]);
+    }
+
+    #[test]
+    fn selected_slices_check_the_offset_only_after_the_filter() {
+        let src = "struct Item{uint n;bytes part;}bytes pool=0x010203;bytes out=0xff;
+            Item[] rows=Item[]();uint offset=callvalue()>>8;uint n=callvalue()&255;uint i=0;
+            while{if(i==n){break;}i=i+1;if(i%2==0){
+                bytes part=slice(pool,offset,i-2);
+                push(rows,Item(i+len(part),part));out=concat(out,part);
+            }}halt out;";
+        run(src, &[
+            (1025, Returned(bytes(&[255]))), (1026, Reverted(vec![])),
+            (770, Returned(bytes(&[255]))), (260, Returned(bytes(&[255,2,3]))),
+            (516, Reverted(vec![])),
+        ]);
+        let observed = src.replace("i%2==0", "len(out)<3 && i%2==0");
+        run(&observed, &[(262, Returned(bytes(&[255,2,3])))]);
+    }
+
+    #[test]
+    fn skipped_rows_still_capture_snapshots_before_the_first_append() {
+        let source = "struct Row{uint n;bytes data;}bytes pool=0xaabb;uint start=callvalue()>>8;
+            Row[] live=[Row(9,0x)];Row[] saved=Row[]();bytes out=0x01;
+            uint i=0;uint n=callvalue()&255;
+            while{if(i==n){break;}if(i==1){saved=live;}i=i+1;
+                if(i%4!=0){continue;}bytes chunk=slice(pool,start,1);
+                push(live,Row(i,chunk));out=concat(out,chunk);
+            }halt len(saved)*100+len(live)*10+len(out);";
+        run(source, &[(768,Returned(word(11))), (771,Returned(word(111))),
+            (772,Reverted(vec![])), (4,Returned(word(122))), (8,Returned(word(133)))]);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn partial_filters_do_not_leak_old_or_future_rows(
+            width in 0usize..97, rounds in 0usize..15, capture in 0usize..16,
+            stride in 1usize..7, edit in any::<bool>(),
+        ) {
+            rows(width, rounds, capture, stride, edit);
+        }
+
+        #[test]
+        fn rolling_hash_uses_exact_previous_digest_and_current_prefix(
+            n in 0u128..14, width in 0usize..36, seed in prop::collection::vec(any::<u8>(), 0..36),
+        ) {
+            let pool: Vec<u8> = (0..33).collect();
+            let source = format!("bytes pool={};uint width={width};uint i=0;bytes digest={};
+                while{{if(i==callvalue()){{break;}}i=i+1;
+                    bytes tmp=concat(bytes(i),slice(pool,0,width));
+                    digest=keccak(concat(digest,tmp));}}halt digest;", literal(&pool), payload(&seed));
+            let outcome = if width > pool.len() && n > 0 {
+                Reverted(vec![])
+            } else {
+                let mut value = seed;
+                for i in 1..=n {
+                    value = Keccak256::digest([value,word(i),pool[..width].to_vec()].concat()).to_vec();
+                }
+                Returned(bytes(&value))
+            };
+            run(&source, &[(n,outcome)]);
+        }
+    }
+
+    #[test]
+    fn rolling_digest_preserves_the_final_counter_and_initial_bytes() {
+        let src = "struct Out{uint i;bytes seed;bytes digest;}
+            bytes seed=0xab;bytes digest=seed;uint n=callvalue();uint i=7;
+            bytes pool=0x0012;uint width=2;
+            while{if(i==n){break;}i=i+1;
+                bytes chunk=concat(bytes(i),slice(pool,0,width));
+                digest=keccak(concat(digest,chunk));
+            }halt Out(i,seed,digest);";
+        let mut hash = vec![0xab];
+        let mut cases = Vec::new();
+        for n in 7u128..16 {
+            if n > 7 { hash = Keccak256::digest([hash,word(n),vec![0,18]].concat()).to_vec(); }
+            cases.push((n,Returned(bytes(&[word(n),bytes(&[0xab]),bytes(&hash)].concat()))));
+        }
+        run(src, &cases);
+    }
+
+    #[test]
+    fn hashed_chunk_remains_readable_by_replaced_rows_and_their_snapshot() {
+        let source = "struct R{uint n;bytes b;}struct Reply{R[] saved;R[] now;bytes hash;}
+            R[] a=[R(0,0x)];R[] saved=a;bytes digest=0x99;uint i=0;
+            while{if(i==callvalue()){break;}i=i+1;
+                bytes tmp=concat(bytes(i),0x010203);
+                digest=keccak(concat(digest,tmp));
+                a[0]=R(i,slice(tmp,32,i));if(i==1){saved=a;}
+            }halt Reply(saved,a,digest);";
+        let row = |n: usize| sequence(&[bytes(&[word(n as u128), bytes(&[1,2,3][..n])].concat())]);
+        let mut digest = vec![0x99];
+        for n in 1..=3 {
+            digest = Keccak256::digest([digest,word(n as u128),vec![1,2,3]].concat()).to_vec();
+        }
+        let expected = bytes(&[row(1),row(3),bytes(&digest)].concat());
+        let cases = [(3,Returned(expected)), (4,Reverted(vec![]))];
+        run(source, &cases);
+        let sliced = source.replace("uint i=0;", "uint i=0;bytes buf=0x01020304;uint width=3;")
+            .replace("bytes(i),0x010203", "bytes(i),slice(buf,0,width)");
+        run(&sliced, &cases);
+        let repeated = sliced.replace("if(i==1)", "if(i<=2)");
+        let expected = bytes(&[row(2),row(3),bytes(&digest)].concat());
+        run(&repeated, &[(3,Returned(expected))]);
+    }
+
+    #[test]
+    fn conditional_memo_edits_keep_equal_tables_and_their_aliases_independent() {
+        let src = "struct R{uint id;bytes memo;}struct Output{R[] current;R[] before;bytes tail;}
+            bytes old=0x01;bytes extra=0x02;bytes next=0x112233;
+            R[] rows=[R(1,old),R(2,extra)];R[] other=[R(1,old),R(2,extra)];R[] saved=other;
+            if((callvalue()&1)!=0){saved=rows;}if((callvalue()&2)!=0){rows[1]=R(2,next);}
+            halt Output(rows,saved,old);";
+        let row = |n, data: &[u8]| bytes(&[word(n),bytes(data)].concat());
+        let table = |last: &[u8]| sequence(&[row(1,&[1]),row(2,last)]);
+        for (program, alternate) in [(src.to_string(),vec![2]),(src.replace("other=[R(1,old),R(2,extra)]",
+            "other=[R(1,old),R(2,old)]"),vec![1])] {
+            let mut cases = Vec::new();
+            for i in 0u128..4 {
+                let live = if i&2==0 {table(&[2])} else {table(&[17,34,51])};
+                let saved = if i&1==0 {table(&alternate)} else {table(&[2])};
+                cases.push((i,Returned(bytes(&[live,saved,bytes(&[1])].concat()))));
+            }
+            run(&program,&cases);
+        }
+    }
+
+    #[test]
+    fn returning_shared_tables_keeps_literal_fields_and_independent_snapshots() {
+        let source = "struct Item{address who;uint n;bytes data;}
+            struct Out{Item[] live;Item[] old;Item sample;bytes sum;}
+            bytes pool=0x010203;uint stop=callvalue();uint width=2;
+            Item[] rows=[Item(self(),11,0x),Item(caller(),22,0xcafe)];
+            Item[] saved=rows;Item sample=rows[1];bytes sum=0x1234;uint i=0;
+            while{if(i==stop){break;}i=i+1;
+                bytes chunk=concat(bytes(i),slice(pool,0,width));
+                sum=keccak(concat(sum,chunk));
+            }halt Out(rows,saved,sample,sum);";
+        let changed = source.replace("}halt Out", "rows[0]=Item(self(),i,0xaa);}halt Out");
+        let item = |addr: &[u8], n, s: &[u8]| bytes(&[addr.to_vec(),word(n),bytes(s)].concat());
+        let first = item(&runtime::VM,11,&[]);
+        let last = item(&runtime::USER,22,&[0xca,0xfe]);
+        let saved = sequence(&[first.clone(),last.clone()]);
+        let mut hash = vec![0x12,0x34];
+        for n in 0u128..=3 {
+            if n != 0 { hash = Keccak256::digest([hash,word(n),vec![1,2]].concat()).to_vec(); }
+            let row = if n == 0 { first.clone() } else { item(&runtime::VM,n,&[0xaa]) };
+            let expected = |rows| Returned(bytes(&[rows,saved.clone(),last.clone(),bytes(&hash)].concat()));
+            run(source,&[(n,expected(saved.clone()))]);
+            run(&changed,&[(n,expected(sequence(&[row,last.clone()])))]);
+            if n == 0 {
+                run(&changed.replace("width=2","width=4"),
+                    &[(n,expected(saved.clone())),(1,Reverted(vec![]))]);
+            }
+        }
+        run(&source.replace("sample=rows[1]", "sample=rows[stop]"), &[(3,Reverted(vec![]))]);
+    }
+
+    #[test]
+    fn cyclic_writes_preserve_untouched_slots_last_captures_and_early_failures() {
+        let src = "struct R {uint n;bytes data;}
+            struct Out {R[] current;R[] saved;R copy;bytes digest;}
+            R[] a=[R(7,0xaa),R(8,0xbb),R(9,0xcc),R(10,0xdd)];
+            R[] saved=a;R other=a[0];bytes pool=0xabcd;uint width=2;
+            uint stop=callvalue();uint i=1;bytes digest=0x01;
+            while{if(i==stop){break;}i=i+1;
+                bytes chunk=concat(bytes(i),slice(pool,0,width));
+                digest=keccak(concat(digest,chunk));
+                a[i%4]=R(2*i,slice(chunk,32,i%(width+1)));
+                if(i%5==2){saved=a;}
+                if(i%7!=3){continue;}
+                other=a[i%4];other.data=concat(other.data,0x1122);
+            }halt Out(a,saved,other,digest);";
+        let row = |n, data: &[u8]| bytes(&[word(n),bytes(data)].concat());
+        let mut live = vec![row(7,&[170]),row(8,&[187]),row(9,&[204]),row(10,&[221])];
+        let mut saved = live.clone();
+        let mut copy = live[0].clone();
+        let mut digest = vec![1];
+        let mut cases = Vec::new();
+        for n in 1usize..=25 {
+            if n > 1 {
+                let data = &[0xab,0xcd][..n%3];
+                digest = Keccak256::digest([digest,word(n as u128),vec![0xab,0xcd]].concat()).to_vec();
+                live[n%4] = row(2*n as u128, data);
+                if n%5 == 2 { saved = live.clone(); }
+                if n%7 == 3 { copy = row(2*n as u128, &[data,&[17,34]].concat()); }
+            }
+            if [1,2,3,4,8,11,15,25].contains(&n) {
+                let result = bytes(&[sequence(&live),sequence(&saved),copy.clone(),bytes(&digest)].concat());
+                cases.push((n as u128, Returned(result)));
+            }
+        }
+        run(src, &cases);
+        run(&src.replace("if(i%7!=3){continue;}", "if(i%7==3){").replace("0x1122);", "0x1122);}"), &cases);
+        run(&src.replace(",R(10,0xdd)", ""), &[(3, Reverted(vec![]))]);
+        run(&src.replace("i%(width+1)", "i%5"), &[(12, Reverted(vec![]))]);
+    }
+
+    #[test]
+    fn rolling_hash_respects_mutating_slices_and_retained_digests() {
+        let src = "struct H{bytes last;bytes first;bytes old;bytes tmp;}
+            bytes seed=0xaabb;bytes hash=seed;bytes first=0x;bytes chunk=0x;
+            bytes pool=0x01020304;uint width=1;uint i=0;
+            while{if(i==callvalue()){break;}i=i+1;
+                bytes tmp=concat(bytes(i),slice(pool,0,width));
+                hash=keccak(concat(hash,tmp));
+                if(i==1){first=hash;chunk=tmp;}width=width+1;
+            }halt H(hash,first,seed,chunk);";
+        let seed = vec![0xaa,0xbb];
+        let mut last = seed.clone();
+        let mut first = Vec::new();
+        let mut chunk = Vec::new();
+        for n in 0usize..=4 {
+            if n != 0 {
+                let tmp = [word(n as u128),vec![1,2,3,4][..n].to_vec()].concat();
+                last = Keccak256::digest([last,tmp.clone()].concat()).to_vec();
+                if n == 1 { first = last.clone(); chunk = tmp; }
+            }
+            let expected = bytes(&[bytes(&last),bytes(&first),bytes(&seed),bytes(&chunk)].concat());
+            run(src, &[(n as u128,Returned(expected))]);
+        }
+        run(src, &[(5,Reverted(vec![]))]);
+    }
+
+    fn repeated_updates(memos: &[Vec<u8>], rounds: &[usize], edited_first: bool) {
+        use ethabi::{encode, ethereum_types::U256, Token};
+        let values: Vec<_> = (0..memos.len()).map(|i| U256::MAX - U256::from(i)).collect();
+        let fields = |i: usize, v: U256| {
+            let mut fields = [Token::Address([0x11 + i as u8;20].into()), Token::Uint(v)];
+            if edited_first { fields.reverse(); }
+            fields
+        };
+        let records = memos.iter().enumerate().map(|(i, memo)| {
+            let mut fields = fields(i, values[i]).to_vec();
+            fields.push(Token::Bytes(memo.clone()));
+            Token::Tuple(fields)
+        }).collect();
+        let input = encode(&[Token::Array(records)]);
+        let layout = if edited_first { "uint amount;address owner;" } else { "address owner;uint amount;" };
+        let source = format!("struct Entry{{{layout}bytes memo;}}
+            (bool ok,bytes raw)=call(0x0000000000000000000000000000000000000004,0,{});
+            if(!ok){{revert;}}Entry[] entries=(Entry[]).decode(raw);Entry[] saved=entries;
+            uint i=0;while{{if(i==callvalue()){{break;}}uint k=i%len(entries);
+            entries[k].amount=entries[k].amount+i;i=i+1;}}halt concat(saved,entries);",payload(&input));
+        let row = |i: usize, v: U256| {
+            let mut parts = [vec![0x11 + i as u8;20],encode(&[Token::Uint(v)])];
+            if edited_first { parts.reverse(); }
+            bytes(&[parts.concat(),bytes(&memos[i])].concat())
+        };
+        let program = compile(&source);
+        for &n in rounds {
+            let expected = if memos.is_empty() && n > 0 {
+                Reverted(vec![])
+            } else {
+                let mut updated = values.clone();
+                for i in 0..n {
+                    let index = i % memos.len();
+                    updated[index] = updated[index].overflowing_add(U256::from(i)).0;
+                }
+                let rows = [&values, &updated].into_iter().flat_map(|state|
+                    state.iter().enumerate().map(|(i, &v)| row(i,v))
+                ).collect::<Vec<_>>();
+                Returned(sequence(&rows))
+            };
+            assert_eq!(execute(&program,n as u128),expected,"rounds={n}, edited_first={edited_first}");
+        }
+    }
+
+    #[test]
+    fn repeated_updates_preserve_original_rows_and_wrap_edited_words() {
+        for first in [false,true] {
+            repeated_updates(&[], &[0,1], first);
+            repeated_updates(&[vec![1]], &[0,1,2,7,8,255], first);
+            let rows = [0,1,31,32,33,63,64,129].map(|n| vec![n as u8;n]);
+            repeated_updates(&rows, &[0,1,7,8,9,15,16,17,32,64,129], first);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 20, failure_persistence: None, ..Default::default() })]
+        #[test]
+        fn repeated_updates_keep_dynamic_siblings_through_partial_cycles(
+            memos in prop::collection::vec(prop::collection::vec(any::<u8>(),0..98),1..10),
+            rounds in 0usize..200, first in any::<bool>()
+        ) {
+            repeated_updates(&memos,&[rounds],first);
+        }
+    }
+
+    #[test]
+    fn decoded_snapshots_preserve_dynamic_fields_and_validate_before_edits() {
+        use ethabi::{Token, encode};
+        let items = [vec![], vec![0x42; 31], vec![0x13; 33]];
+        let raw = encode(&[Token::Array(items.iter().enumerate().map(|(i, b)|
+            Token::Tuple(vec![Token::Bool(true), Token::Uint((i + 1).into()), Token::Bytes(b.clone())])
+        ).collect())]);
+        let prefix = |raw: &[u8]| format!("struct R{{bool ok;uint v;bytes data;}}
+            struct P{{R[] before;R[] after;}}bytes src={};R[] a=(R[]).decode(src);R[] b=a;", payload(raw));
+        let row = |val, b: &[u8]| bytes(&[vec![1],word(val),bytes(b)].concat());
+        let saved: Vec<_> = items.iter().enumerate().map(|(i,b)| row(i as u128 + 1,b)).collect();
+        let edit = "uint i=0;while{if(i==callvalue()){break;}uint k=i%len(a);a[k].v=a[k].v+2;i=i+1;}
+            halt concat(b,a);";
+        let mut rows = saved.clone();
+        rows.extend([row(5,&items[0]),row(4,&items[1]),row(5,&items[2])]);
+        run(&format!("{}{edit}",prefix(&raw)), &[(4,Returned(sequence(&rows)))]);
+        for start in [0usize, 2] {
+            let src = format!("{}{}",prefix(&raw),
+                edit.replace("uint i=0", &format!("uint i={start}")).replace("+2;", "+i;"));
+            let mut values = [1u128,2,3];
+            let mut cases = vec![];
+            for i in start..=17 {
+                let mut both = saved.clone();
+                both.extend(items.iter().enumerate().map(|(k,b)| row(values[k],b)));
+                cases.push((i as u128,Returned(sequence(&both))));
+                values[i%3] += i as u128;
+            }
+            run(&src, &cases);
+        }
+        let empty = encode(&[Token::Array(vec![])]);
+        run(&format!("{}{}",prefix(&empty),edit.replace("+2;", "+i;")),
+            &[(0,Returned(sequence(&[]))), (1,Reverted(vec![]))]);
+        for (action, trim) in [("sum=sum+a[len(a)-1].v;pop(a);",""),
+            ("sum=sum+a[len(a)-1-i].v;","a=slice(a,0,len(a)-i);")]
+        {
+            let src = format!("{}uint sum=7;uint i=0;while{{if(i==callvalue()){{break;}}{action}i=i+1;}}
+                {trim}push(a,R(true,sum,bytes(i)));halt P(b,a);",prefix(&raw));
+            let mut cases = vec![];
+            for n in 0usize..=3 {
+                let mut kept = saved[..3-n].to_vec();
+                kept.push(row(7+(4-n as u128..=3).sum::<u128>(),&word(n as u128)));
+                cases.push((n as u128,Returned(bytes(&[sequence(&saved),sequence(&kept)].concat()))));
+            }
+            cases.push((4,Reverted(vec![])));
+            run(&src, &cases);
+        }
+        for action in ["uint i=0;while{if(i==callvalue()){break;}pop(a);i=i+1;}",
+            "a=slice(a,0,len(a)-callvalue());"]
+        {
+            let src = format!("{}{action}push(a,R(true,42,0x11));halt P(b,a);",prefix(&raw));
+            for n in 0usize..=3 {
+                let mut kept = saved[..3-n].to_vec();
+                kept.push(row(42,&[0x11]));
+                let expected = bytes(&[sequence(&saved),sequence(&kept)].concat());
+                run(&src, &[(n as u128,Returned(expected))]);
+            }
+            run(&src, &[(4,Reverted(vec![]))]);
+        }
+        let mut invalid = raw;
+        *invalid.last_mut().unwrap() = 1;
+        run(&format!("{}{edit}",prefix(&invalid)), &[(0,Reverted(vec![]))]);
+    }
+
+    #[test]
+    fn appending_to_a_row_copy_keeps_the_original_and_sibling_fields() {
+        let source = "struct Row{bytes b;uint id;bytes other;}struct State{Row original;Row changed;}
+            Row[] rows=[Row(0x10,1,0xaa),Row(0x,2,0x0001)];Row copy=rows[0];uint i=0;
+            while{if(i==callvalue()){break;}copy=rows[i];copy.b=concat(copy.b,0x12ff);i=i+1;}
+            halt State(rows[callvalue()-1],copy);";
+        let expected = |id, data: &[u8], rest: &[u8]| {
+            let row = |d: &[u8]| bytes(&[bytes(d),word(id),bytes(rest)].concat());
+            Returned(bytes(&[row(data),row(&[data,&[0x12,0xff]].concat())].concat()))
+        };
+        run(source, &[(1,expected(1,&[0x10],&[0xaa])), (2,expected(2,&[],&[0,1])), (3,Reverted(vec![]))]);
+    }
+}
+
 mod ownership {
     use super::*;
 

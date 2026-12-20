@@ -1,12 +1,41 @@
 mod runtime {
     include!("common/runtime.rs");
     include!("common/observe.rs");
+
+    pub const RESPONDER: [u8; 20] = [0x88;20];
+
+    pub fn execute_reply(program: &[u8], value: u64, reply: &[u8], success: bool) -> Outcome {
+        let mut db = snapshot();
+        let [hi,lo] = u16::try_from(reply.len()).unwrap().to_be_bytes();
+        let mut status = vec![0x61,hi,lo,0x80,0x60,10,0x5f,0x39,0x5f,if success {0xf3} else {0xfd}];
+        status.extend_from_slice(reply);
+        install_bytes(&mut db,RESPONDER,status,0);
+        let mut data = ethabi::short_signature("multicall", &[ParamType::Bytes]).to_vec();
+        data.extend(ethabi::encode(&[Token::Bytes(program.to_vec())]));
+        let result = Evm::builder().with_db(db).with_spec_id(SpecId::PRAGUE)
+            .modify_tx_env(|tx| {
+                tx.caller = Address::from(USER);
+                tx.transact_to = TxKind::Call(Address::from(VM));
+                tx.value = U256::from(value);
+                tx.data = data.into();
+                tx.gas_limit = 20_000_000;
+            }).build().transact().unwrap().result;
+        match result {
+            ExecutionResult::Success { output: Output::Call(raw), .. } => {
+                let result = ethabi::decode(&[ParamType::Bytes], &raw).unwrap();
+                assert_eq!(ethabi::encode(&result), raw.as_ref());
+                Outcome::Returned(result[0].clone().into_bytes().unwrap())
+            }
+            ExecutionResult::Revert { output, .. } => Outcome::Reverted(output.to_vec()),
+            _ => panic!("abnormal exit {result:?}"),
+        }
+    }
 }
 
 use ethabi::Token;
 use proptest::prelude::*;
 use runtime::{Outcome, Outcome::{Returned, Reverted}, execute, execute_measured};
-use revm::primitives::hex;
+use revm::primitives::{SpecId, hex};
 
 const ROW: &str = "struct Row { bytes first; uint id; bytes last; }";
 const ENCODE: &str = "((bytes,uint8,bytes)[]).encode(rows)";
@@ -26,6 +55,105 @@ fn wire(n: usize, width: usize) -> Vec<u8> {
 
 fn frame(raw: &[u8]) -> Vec<u8> {
     [(raw.len() as u32).to_le_bytes().to_vec(), raw.to_vec()].concat()
+}
+
+mod consecutive_frames {
+    use super::*;
+
+    #[allow(dead_code)]
+    mod support {
+        include!("common/analysis.rs");
+    }
+
+    const BOOK: &str = r#"[{"type":"function","name":"submit","stateMutability":"nonpayable",
+        "inputs":[{"name":"items","type":"tuple[]","components":[{"name":"id","type":"uint256"},
+        {"name":"memo","type":"bytes"}]}],"outputs":[]}]"#;
+
+    fn build(advance_first: bool, selector: bool, revert: bool) -> Vec<u8> {
+        let push = "push(items,Item(i+seed,slice(data,seed+i,width)));";
+        let update = if advance_first { format!("i=i+1;{push}") } else { format!("{push}i=i+1;") };
+        let exit = if revert { "revert" } else { "halt" };
+        let request = if selector { "book.submit(Item[]).encode(items)" } else { REQUEST };
+        let source = format!("import book from 'Book.json';{ITEMS}
+            bytes data=0x{};uint n=callvalue() & 255;
+            uint width=(callvalue() >> 8) & 255;uint seed=callvalue() >> 16;
+            Item[] items=Item[]();uint i=0;
+            while{{if(i==n){{break;}}{update}}}{exit} {request};", hex::encode(pool()));
+        mulc::codegen::generate_typed(&support::checked(&source, &[("Book.json",BOOK)])).unwrap()
+    }
+
+    fn expected(n: usize, width: usize, seed: u128, advance: bool, selector: bool, revert: bool) -> Outcome {
+        let data = pool();
+        let mut rows = Vec::new();
+        for i in 0..n {
+            let Ok(id) = usize::try_from(seed + i as u128 + u128::from(advance)) else {
+                return Reverted(vec![]);
+            };
+            let Some(payload) = data.get(id..id.saturating_add(width)) else { return Reverted(vec![]) };
+            rows.push(Token::Tuple(vec![Token::Uint(id.into()),Token::Bytes(payload.to_vec())]));
+        }
+        let mut raw = Vec::new();
+        if selector {
+            use ethabi::ParamType::{Array,Bytes,Tuple,Uint};
+            raw.extend(ethabi::short_signature("submit",&[Array(Box::new(Tuple(vec![Uint(256),Bytes])))]));
+        }
+        raw.extend(ethabi::encode(&[Token::Array(rows)]));
+        if revert { Reverted(frame(&raw)) } else { Returned(frame(&raw)) }
+    }
+
+    #[test]
+    fn empty_rows_keep_the_last_inclusive_slice_position_and_skip_unused_bounds() {
+        for advance in [false,true] {
+            for (selector, revert) in [(false,false),(true,true)] {
+                let program = build(advance,selector,revert);
+                for (n,width,seed) in [(0,255,1u128<<80),(1,0,192),(1,0,193),(4,0,189),
+                    (4,0,190),(1,1,191),(4,31,158),(4,32,157),(4,33,156),(2,0,1u128<<80)] {
+                    let actual = execute(&program,value(n,width) | (seed<<16));
+                    assert_eq!(actual,expected(n,width,seed,advance,selector,revert),
+                        "n={n}, width={width}, seed={seed}, advance={advance}, selector={selector}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_exits_preconditions_and_narrow_fields_keep_their_checks() {
+        let data = (0..320).map(|i| i as u8).collect::<Vec<_>>();
+        let build = |before: &str, exit: &str| {
+            mulc::compile(&format!("{ITEMS}{before} bytes data=0x{};uint n=callvalue() & 255;
+                uint width=(callvalue() >> 8) & 255;uint seed=callvalue() >> 16;
+                Item[] items=Item[]();uint i=0;
+                while{{if(i==n){{break;}}push(items,Item(i+seed,slice(data,seed+i,width)));i=i+1;}}
+                {exit}",hex::encode(&data))).unwrap()
+        };
+        let conditional = build("",&format!("if(n==1){{halt {REQUEST};}}"));
+        assert_eq!(execute(&conditional,0),Returned(vec![]));
+        assert_eq!(execute(&conditional,4),Returned(vec![]));
+        assert_eq!(execute(&conditional,1),expected(1,0,0,false,false,false));
+        let checked = build("uint x=1/callvalue();",&format!("halt {REQUEST};"));
+        assert_eq!(execute(&checked,0),Reverted(vec![]));
+        let narrow = build("","halt ((uint8,bytes)[]).encode(items);");
+        assert_eq!(execute(&narrow,2 | (255 << 16)),Reverted(vec![]));
+        let full = build("",&format!("halt {REQUEST};"));
+        let rows = (64u64..319).map(|id| Token::Tuple(vec![
+            Token::Uint(id.into()),Token::Bytes(vec![]),
+        ])).collect();
+        let raw = ethabi::encode(&[Token::Array(rows)]);
+        assert_eq!(execute(&full,255 | (64 << 16)),Returned(frame(&raw)));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, failure_persistence: None, ..Default::default() })]
+        #[test]
+        fn consecutive_slice_frames_keep_row_offsets_and_padding(
+            n in 0usize..17, width in prop_oneof![Just(0usize),0usize..=129],
+            seed in 0u128..=200, advance in any::<bool>(), selector in any::<bool>(), revert in any::<bool>()
+        ) {
+            let program = build(advance,selector,revert);
+            let actual = execute(&program,value(n,width) | (seed<<16));
+            prop_assert_eq!(actual,expected(n,width,seed,advance,selector,revert));
+        }
+    }
 }
 
 fn build(exit: &str) -> Vec<u8> {
@@ -59,8 +187,9 @@ fn reader(raw: &[u8], exit: &str) -> Vec<u8> {
 }
 
 fn cost(code: &[u8], value: u128, expected: Outcome) -> u64 {
-    let (outcome, gas) = execute_measured(code, value, 20_000_000);
-    assert_eq!(outcome, expected);
+    assert_eq!(execute(code, value), expected, "Prague outcome");
+    let (outcome, gas) = runtime::execute_measured_on(SpecId::CANCUN, code, value, 20_000_000);
+    assert_eq!(outcome, expected, "Cancun outcome");
     gas
 }
 
@@ -359,17 +488,32 @@ proptest! {
     }
 }
 
-fn execution(code: &[u8], gas: u64) -> i128 {
+fn calldata_tokens(code: &[u8]) -> u64 {
     let mut input = ethabi::short_signature("multicall", &[ethabi::ParamType::Bytes]).to_vec();
     input.extend(ethabi::encode(&[Token::Bytes(code.to_vec())]));
-    let tokens = input.iter().map(|&byte| if byte == 0 { 1u64 } else { 4 }).sum::<u64>();
-    let floor = 21_000 + tokens*10;
-    assert!(gas > floor, "Prague calldata floor masks execution: tx={gas} floor={floor}");
-    i128::from(gas - 21_000 - tokens*4)
+    input.iter().map(|&byte| if byte == 0 { 1 } else { 4 }).sum()
+}
+
+fn execution(code: &[u8], cancun_gas: u64) -> i128 {
+    let intrinsic = 21_000 + 4 * calldata_tokens(code);
+    i128::from(cancun_gas.checked_sub(intrinsic).expect("gas below Cancun intrinsic cost"))
 }
 
 fn measured(code: &[u8], arg: u128, output: Outcome) -> i128 {
     execution(code,cost(code,arg,output))
+}
+
+#[test]
+fn execution_is_measurable_below_the_prague_calldata_floor() {
+    let data = vec![0xff; 4096];
+    let code = mulc::compile(&format!("halt 0x{};", hex::encode(&data))).unwrap();
+    let expected = Returned(frame(&data));
+    let (outcome, prague) = execute_measured(&code, 0, 20_000_000);
+    assert_eq!(outcome, expected);
+    let tokens = calldata_tokens(&code);
+    assert_eq!(prague, 21_000 + 10 * tokens);
+    let gas = measured(&code, 0, expected);
+    assert!(gas > 0 && gas < i128::from(6 * tokens));
 }
 
 #[derive(Clone,Copy,Debug)]
@@ -734,8 +878,10 @@ fn runtime_hash_and_both_call_forms_match_prebuilt_inputs() {
                 "calls":[[echo,0,hex::encode(&raw)]],"revert":false,"value":arg,
                 "payload":hex::encode(frame(&raw)),
             });
-            let (result,gas) = runtime::observe(code,arg);
-            assert_eq!(result,runtime::model(&expected));
+            let expected = runtime::model(&expected);
+            assert_eq!(runtime::observe(code, arg).0, expected, "Prague effects");
+            let (result, gas) = runtime::observe_on(SpecId::CANCUN, code, arg);
+            assert_eq!(result, expected, "Cancun effects");
             execution(code,gas)
         };
         let call_control = observed(&pre_call)-ready;
@@ -860,5 +1006,328 @@ proptest! {
         let mut alias = raw.clone();
         alias.copy_within(64..96,96);
         prop_assert_eq!(execute(&read(&alias),arg),Reverted(vec![]));
+    }
+}
+
+mod paired_tails {
+    use super::*;
+    use sha3::{Digest, Keccak256};
+    use std::sync::OnceLock;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Selection {
+        Dense,
+        Branch,
+        Skip,
+    }
+
+    fn source(selection: Selection, last: &str, id: &str, exit: &str) -> String {
+        let push = format!("push(rows,Row(slice(data,k,a),{id},slice(data,7,{last})));");
+        let step = match selection {
+            Selection::Dense => format!("uint k=i;{push}"),
+            Selection::Branch => format!("uint k=i/2;if((i & 1)==0){{{push}}}"),
+            Selection::Skip => format!("if((i & 1)!=0){{continue;}}uint k=i/2;{push}"),
+        };
+        format!("{ROW}bytes data=0x{};
+            uint n=callvalue() & 255;uint a=(callvalue() >> 8) & 255;uint b=(callvalue() >> 16) & 255;
+            Row[] rows=Row[]();uint i=0;
+            while{{if(i==n){{break;}}i=i+1;{step}}}{exit}",hex::encode(&replay_pool()[..256]))
+    }
+
+    fn code(selection: Selection, exit: &str) -> Vec<u8> {
+        mulc::compile(&source(selection, "b+k", "k & 255", exit)).unwrap()
+    }
+
+    fn rows(n: usize, a: usize, b: usize, growing: bool) -> Option<Vec<Token>> {
+        let bytes = replay_pool();
+        let data = &bytes[..256];
+        (1..=n).map(|k| {
+            let end = 7+b+if growing {k} else {0};
+            Some(Token::Tuple(vec![
+                Token::Bytes(data.get(k..k+a)?.to_vec()),
+                Token::Uint((k as u64).into()),
+                Token::Bytes(data.get(7..end)?.to_vec()),
+            ]))
+        }).collect()
+    }
+
+    fn encode(rows: Vec<Token>) -> Vec<u8> {
+        ethabi::encode(&[Token::Array(rows)])
+    }
+
+    #[test]
+    fn scaled_scan_bounds_are_not_selected_row_counts_when_used_as_widths() {
+        for (first, last) in [("limit","b+k"), ("a","limit+k"), ("limit","limit")] {
+            let src = source(Selection::Skip,last,"k & 255",&format!("halt {ENCODE};"))
+                .replace("Row[] rows=", "uint limit=n*2;Row[] rows=")
+                .replace("i==n","i==limit")
+                .replace("slice(data,k,a)",&format!("slice(data,k,{first})"));
+            let program = mulc::compile(&src).unwrap();
+            for n in [1, 4, 17] {
+                let left = if first == "limit" { 2*n } else { 3 };
+                let right = if last == "b+k" { 5 } else { 2*n };
+                let expected = encode(rows(n,left,right,last.ends_with("+k")).unwrap());
+                assert!(execute(&program,tail_argument(n,3,5)) == Returned(frame(&expected)),
+                    "first={first} last={last} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_execution_charges_at_most_fifty_thousand_gas_per_extra_row() {
+        let mut excess = Vec::new();
+        for (expr,growing) in [("b",false),("b+k",true)] {
+            let program = mulc::compile(&source(Selection::Dense,expr,"k & 255",&format!("halt {ENCODE};"))).unwrap();
+            for (a,b) in [(0,0),(0,33),(31,32),(32,63),(33,0),(65,129)] {
+                let run = |n| measured(&program,tail_argument(n,a,b),
+                    Returned(frame(&encode(rows(n,a,b,growing).unwrap()))));
+                let small = run(8);
+                let large = run(24);
+                let delta = large-small;
+                eprintln!("right={expr} widths={a}/{b} eight={small} twenty_four={large} per_row={}",delta/16);
+                if delta > 16*50_000 { excess.push((expr,a,b,delta)); }
+            }
+        }
+        assert!(excess.is_empty(),"marginal gas above 800,000 for 16 additional rows: {excess:?}");
+    }
+
+    #[test]
+    fn offset_and_padding_progressions_cross_multiple_words_without_drift() {
+        for (expr,growing) in [("b",false),("b+k",true)] {
+            let program = mulc::compile(&source(Selection::Dense,expr,"k & 255",&format!("halt {ENCODE};"))).unwrap();
+            for (n,a,b) in [(0,255,255),(1,255,249),(1,255,250),(31,0,1),(32,32,31),
+                (33,31,0),(64,65,32),(65,191,184),(65,192,0),(65,0,185)]
+            {
+                let expected = rows(n,a,b,growing)
+                    .map_or_else(|| Reverted(vec![]),|r| Returned(frame(&encode(r))));
+                let actual = execute(&program,tail_argument(n,a,b));
+                assert!(actual == expected, "n={n} a={a} b={b} right={expr}");
+            }
+        }
+    }
+
+    #[test]
+    fn consumers_after_selection_see_the_scanned_count_and_the_exact_selected_payload() {
+        let exit = format!("bytes packed={ENCODE};halt concat(bytes(i),packed);");
+        for form in [Selection::Skip,Selection::Branch] {
+            let src = source(form,"b+k","k & 255",&exit)
+                .replace("Row[] rows=", "uint limit=2*n;Row[] rows=").replace("i==n","i==limit");
+            let program = mulc::compile(&src).unwrap();
+            for (n,a,b) in [(0,255,255),(1,255,248),(3,0,33),(8,33,0),(9,248,1),(9,0,241)] {
+                let count = ethabi::encode(&[Token::Uint(((2*n) as u64).into())]);
+                let expected = rows(n,a,b,true).map_or_else(|| Reverted(vec![]),|r|
+                    Returned(frame(&[count,encode(r)].concat())));
+                assert_eq!(execute(&program,tail_argument(n,a,b)),expected,"{form:?} n={n} a={a} b={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn boundaries_survive_hash_helper_reuse_and_refusal() {
+        let builder = |exit: &str| code(Selection::Dense,exit);
+        let hash = builder(&format!("halt uint(keccak({ENCODE}));"));
+        let refuse = builder(&format!("revert {ENCODE};"));
+        let twice = builder(&format!("bytes snap={ENCODE};if(len(snap)>0){{halt {ENCODE};}}revert;"));
+        let helper = mulc::compile(&source(Selection::Dense,"b+k","k & 255","halt serialize(rows);")
+            .replacen(ROW,&format!("{ROW}fn serialize(Row[] xs)->bytes{{return ((bytes,uint8,bytes)[]).encode(xs);}}"),1)).unwrap();
+        for (n,a,b) in [(0,255,255),(1,255,248),(2,255,0),(2,0,248),(7,0,31),
+            (8,31,32),(8,32,63),(8,33,0),(8,248,241),(9,248,0),(9,0,241)]
+        {
+            let value = tail_argument(n,a,b);
+            let Some(items) = rows(n,a,b,true) else {
+                for program in [&hash,&refuse,&twice,&helper] {
+                    assert_eq!(execute(program,value),Reverted(vec![]),"n={n} a={a} b={b}");
+                }
+                continue;
+            };
+            let raw = encode(items);
+            assert_eq!(execute(&hash,value),Returned(Keccak256::digest(&raw).to_vec()));
+            assert_eq!(execute(&refuse,value),Reverted(frame(&raw)));
+            for program in [&twice,&helper] {
+                assert_eq!(execute(program,value),Returned(frame(&raw)));
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_calls_never_run_after_a_bad_selected_slice() {
+        let counter = hex::encode(runtime::COUNTER);
+        let echo = hex::encode(runtime::ECHO);
+        let exit = format!("(bool ok,bytes response)=call(0x{echo},0,{ENCODE});
+            if(!ok){{revert 'echo';}}(bool paid,bytes note)=call(0x{counter},1,0xcc);
+            if(!paid){{revert 'pay';}}halt response;");
+        let programs = [Selection::Branch,Selection::Skip].map(|form| code(form,&exit));
+        for (scanned,a,b) in [(1,255,255),(3,255,248),(4,255,0),(4,0,248),
+            (9,252,245),(10,252,0),(10,0,245),(15,33,65)]
+        {
+            let arg = tail_argument(scanned,a,b) as u64;
+            let model = match rows(scanned/2,a,b,true) {
+                Some(tokens) => {
+                    let raw = encode(tokens);
+                    serde_json::json!({"value":arg, "calls":[[echo,0,hex::encode(&raw)],[counter,1,"cc"]],
+                        "payload":hex::encode(frame(&raw)),"revert":false})
+                }
+                None => serde_json::json!({"value":arg,"calls":[],"payload":"","revert":true}),
+            };
+            for program in &programs {
+                assert_eq!(runtime::observe(program,arg).0,runtime::model(&model),"scanned={scanned} a={a} b={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_checks_run_at_encoding_while_slice_checks_run_at_construction() {
+        let counter = hex::encode(runtime::COUNTER);
+        let exit = format!("(bool paid,bytes note)=call(0x{counter},1,0xab);
+            if(!paid){{revert 'pay';}}if((callvalue() >> 24)!=0){{halt note;}}halt {ENCODE};");
+        let program = mulc::compile(&source(Selection::Dense,"b+k","254+k",&exit)).unwrap();
+        let note = ethabi::encode(&[Token::Uint(1u64.into())]);
+        for (a,b,skip) in [(31,32,false),(31,32,true),(255,0,true),(0,248,true)] {
+            let value = tail_argument(2,a,b) as u64 | ((skip as u64)<<24);
+            let valid = rows(2,a,b,true).is_some();
+            let model = serde_json::json!({
+                "value":value, "calls":if valid {vec![(counter.clone(),1,"ab")]} else {vec![]},
+                "payload": if valid && skip {hex::encode(frame(&note))} else {String::new()},
+                "revert":!valid || !skip,
+            });
+            assert_eq!(runtime::observe(&program,value).0,runtime::model(&model),"a={a} b={b} skip={skip}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn independently_padded_tails_match_dense_and_odd_scan_lengths(
+            n in 0usize..=12, a in 0usize..=255, b in 0usize..=255, odd in any::<bool>(),
+        ) {
+            static CODES: OnceLock<[Vec<u8>;3]> = OnceLock::new();
+            let programs = CODES.get_or_init(|| [Selection::Dense,Selection::Skip,Selection::Branch]
+                .map(|form| code(form,&format!("halt {ENCODE};"))));
+            for (left,right) in [(a,b),(b,a)] {
+                let expected = rows(n,left,right,true).map_or_else(|| Reverted(vec![]),|r| Returned(frame(&encode(r))));
+                for (i,program) in programs.iter().enumerate() {
+                    let scanned = if i==0 {n} else {2*n+usize::from(odd)};
+                    let result = execute(program,tail_argument(scanned,left,right));
+                    prop_assert_eq!(&result,&expected);
+                }
+            }
+        }
+
+        #[test]
+        fn resizing_either_tail_keeps_the_old_encoding_and_rebases_later_rows(
+            n in 1usize..=5, a in 0usize..=65, b in 0usize..=65, pick in 0usize..7,
+            width in prop::sample::select(vec![0usize,1,31,32,33,63,64,65,129]), first in any::<bool>(),
+        ) {
+            let field = if first {"first"} else {"last"};
+            let change = vec![0xb7; width];
+            let program = code(Selection::Dense,&format!("bytes saved={ENCODE};
+                rows[callvalue() >> 24].{field}=0x{};halt concat(saved,{ENCODE});",hex::encode(&change)));
+            let mut items = rows(n,a,b,true).unwrap();
+            let before = encode(items.clone());
+            let expected = if let Some(Token::Tuple(parts)) = items.get_mut(pick) {
+                parts[if first {0} else {2}] = Token::Bytes(change);
+                Returned(frame(&[before,encode(items)].concat()))
+            } else { Reverted(vec![]) };
+            let arg = tail_argument(n,a,b) | ((pick as u128)<<24);
+            prop_assert_eq!(execute(&program,arg),expected);
+        }
+
+        #[test]
+        fn changing_widths_do_not_share_offsets_between_different_source_buffers(
+            n in 0usize..=7, left in 0usize..=256, right in 0usize..=257,
+            stride in 1usize..=5, seed in 0usize..=255,
+        ) {
+            let left_data = replay_pool();
+            let right_data: Vec<u8> = left_data.iter().rev().copied().collect();
+            let src = format!("{ROW}bytes one=0x{};bytes two=0x{};uint stop=callvalue() & 255;
+                uint a=(callvalue() >> 8) & 65535;uint b=(callvalue() >> 24) & 65535;
+                uint step=(callvalue() >> 40) & 255;uint base=callvalue() >> 48;
+                Row[] rows=Row[]();uint i=0;while{{if(i==stop){{break;}}i=i+1;
+                    if(i%step!=0){{continue;}}
+                    push(rows,Row(slice(one,base+i,a+i),i & 255,slice(two,i,b-i%3)));
+                }}halt {ENCODE};",hex::encode(&left_data),hex::encode(&right_data));
+            static CODE: OnceLock<Vec<u8>> = OnceLock::new();
+            let program = CODE.get_or_init(|| mulc::compile(&src).unwrap());
+            let input = n as u128 | ((left as u128)<<8) | ((right as u128)<<24)
+                | ((stride as u128)<<40) | ((seed as u128)<<48);
+            let selected: Option<Vec<_>> = (1..=n).filter(|i| i%stride==0).map(|i| {
+                let b = right.checked_sub(i%3)?;
+                Some(Token::Tuple(vec![Token::Bytes(left_data[seed+i..seed+left+2*i].to_vec()),
+                    Token::Uint((i as u64).into()),Token::Bytes(right_data[i..i+b].to_vec())]))
+            }).collect();
+            let expected = selected.map_or_else(|| Reverted(vec![]),|r| Returned(frame(&encode(r))));
+            prop_assert_eq!(execute(program,input),expected);
+        }
+    }
+}
+
+mod reply_extent {
+    use super::*;
+
+    fn data(shape: usize, n: usize, before: usize, a: usize, b: usize, tag: u8) -> Vec<u8> {
+        let row = |id: u8| Token::Tuple(vec![Token::Bytes(vec![3;a]),Token::Uint(id.into()),Token::Bytes(vec![5;b])]);
+        let items = (0..n).map(|i| row(tag+i as u8)).collect();
+        let token = match shape {
+            0 => Token::Array(items),
+            1 => Token::FixedArray(items),
+            _ => Token::Array(vec![Token::Array(vec![row(12);before]),Token::Array(items)]),
+        };
+        ethabi::encode(&[token])
+    }
+
+    fn program(shape: usize) -> Vec<u8> {
+        let bytes = data(shape,3,0,33,7,1);
+        let (suffix,index) = [("[]","xs[0]"),("[3]","xs[0]"),("[][]","xs[1][0]")][shape];
+        mulc::compile(&format!("{ROW}bytes input=0x{};
+            if(callvalue()==2){{input=0x{};}}if(callvalue()==3){{input=0x{};}}
+            (bool paid,bytes note)=call(caller(),1,0x);if(!paid){{revert 'pay';}}
+            (bool ok,bytes reply)=call(0x{},0,input);if(!ok){{revert 'echo';}}
+            Row{suffix} xs=((bytes,uint8,bytes){suffix}).decode(reply);halt {index}.id;",
+            hex::encode(&bytes),hex::encode(&bytes[..bytes.len()-32]),hex::encode([bytes,vec![0;32]].concat()),
+            hex::encode(runtime::RESPONDER))).unwrap()
+    }
+
+    #[test]
+    fn validation_uses_actual_response_after_the_call_and_checks_every_row() {
+        for shape in 0..3 {
+            let code = program(shape);
+            let bytes = data(shape,3,0,33,7,74);
+            let table = [64,32,192][shape];
+            let mut dirty = bytes.clone();
+            dirty[table+96+62] = 1;
+            for selected in 1..=3 {
+                assert_eq!(runtime::execute_reply(&code,selected,&bytes,true),
+                    Returned(ethabi::encode(&[Token::Uint(74u64.into())])));
+                for bad in [&[][..],&bytes[..bytes.len()-1],&bytes[..bytes.len()-32],&dirty] {
+                    assert_eq!(runtime::execute_reply(&code,selected,bad,true),Reverted(vec![]));
+                }
+            }
+            assert_eq!(runtime::execute_reply(&code,1,&bytes,false),Reverted(frame(b"echo")));
+            assert_eq!(runtime::execute_reply(&code,0,&bytes,true),Reverted(frame(b"pay")));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn changed_lengths_counts_and_nested_boundaries_require_canonical_extents(
+            shape in 0usize..3, count in 1usize..=5, before in 0usize..=3,
+            a in 0usize..=66, b in 0usize..=66, tag in 1u8..200, selection in 1u64..=3,
+        ) {
+            static CODES: std::sync::OnceLock<[Vec<u8>;3]> = std::sync::OnceLock::new();
+            let code = &CODES.get_or_init(|| [0,1,2].map(program))[shape];
+            let raw = data(shape,if shape==1 {3} else {count},before,a,b,tag);
+            let actual = |bytes: &[u8]| runtime::execute_reply(code,selection,bytes,true);
+            prop_assert_eq!(actual(&raw),Returned(ethabi::encode(&[Token::Uint(tag.into())])));
+            prop_assert_eq!(actual(&raw[..raw.len()-32]),Reverted(vec![]));
+            prop_assert_eq!(actual(&[raw.clone(),vec![0;32]].concat()),Reverted(vec![]));
+            if shape==2 {
+                let mut alias = raw;
+                alias.copy_within(64..96,96);
+                prop_assert_eq!(actual(&alias),Reverted(vec![]));
+            }
+        }
     }
 }

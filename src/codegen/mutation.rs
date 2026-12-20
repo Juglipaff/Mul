@@ -390,7 +390,135 @@ fn record_field(target: &Value) -> Option<(Local, &Value, bool, usize)> {
     Some((local(base)?, index, *check_bounds, *field))
 }
 
+fn last_field(target: &Value, id: Local) -> Option<usize> {
+    let (array, index, _, field) = record_field(target)?;
+    let Expr::Binary { op: Token::Minus, left, right, .. } = &index.value else { return None };
+    let Expr::Call { target: Target::Builtin(Builtin::Len), args, .. } = &left.value else { return None };
+    (array == id && local(&args[0]) == Some(id) && integer(right) == Some(1)).then_some(field)
+}
+
+pub(super) fn updated_item(id: Local, stream: Local, item: &Value, edit: &Stmt) -> Option<Value> {
+    let Stmt::Assign { target, value } = edit else { return None };
+    let field = last_field(target, id)?;
+    let mut update = value.clone();
+    let Expr::Binary { op: Token::Plus | Token::Minus | Token::Star, left, right, .. } = &mut update.value
+        else { return None };
+    if last_field(left, id)? != field || !expressions::stackable(right)
+        || analysis::references(right, id) || analysis::references(right, stream)
+        || !(scalar(right) || matches!(&right.value, Expr::Call { target: Target::Builtin(Builtin::Len), .. }))
+    { return None; }
+    let mut row = item.clone();
+    let Expr::Call { target: Target::Constructor, args, .. } = &mut row.value else { return None };
+    if !args.iter().all(|arg| expressions::stackable(arg) || local(arg).is_some()) { return None; }
+    **left = args.get(field)?.clone();
+    args[field] = update;
+    Some(row)
+}
+
+fn indexed_increment<'a>(actions: &'a [Stmt], id: Local, fields: &[Ty]) -> Option<(u32, &'a Value)> {
+    let [init @ Stmt::Decl { .. }, Stmt::While(body)] = actions else { return None };
+    let counted = Counted::parse(body)?;
+    if !counted.zero_based(std::slice::from_ref(init)) { return None; }
+    let (table, column, heap::WordFold::AddIndex) = heap::WordFold::parse(counted.steps, counted.id)?
+        else { return None };
+    if table != id || fields.get(column)? != &Ty::Uint { return None; }
+    let offset = fields[..column].iter().try_fold(0, |n, ty| Some(n + values::width(ty)?))?;
+    Some((offset, counted.limit))
+}
+
+fn trims_records(body: &[Stmt], id: Local) -> bool {
+    body.iter().all(|stmt| match stmt {
+        Stmt::While(inner) => trims_records(inner, id),
+        Stmt::Expr(Value { value: Expr::Call { target: Target::Builtin(Builtin::Pop), args, .. }, .. })
+            if local(&args[0]) == Some(id) => true,
+        _ => abi::record_access(std::slice::from_ref(stmt), id, None),
+    })
+}
+
 impl Generator<'_> {
+    pub(super) fn native_record_snapshot(&self, scope: &Scope, body: &[Stmt]) -> Result<bool> {
+        if self.literal_snapshot(scope, body) { return Ok(true); }
+        let [Stmt::Decl { binding, value }, Stmt::Decl { binding: saved, value: source },
+            steps @ .., Stmt::Halt(Some(exit))] = body else { return Ok(false) };
+        if local(source) != Some(*binding) || analysis::escapes(steps, &[*saved]) { return Ok(false); }
+        let Expr::Call { target: Target::Decode { slots, selector: None }, args, .. } = &value.value
+            else { return Ok(false) };
+        let [crate::abi::Slot::Array(elem, None)] = slots.as_slice() else { return Ok(false) };
+        let Some(fields) = abi::record_fields(elem) else { return Ok(false) };
+        let Some(raw) = local(&args[0]) else { return Ok(false) };
+        let Ty::Array(row, None) = &value.ty else { return Ok(false) };
+        if !self.fields.contains_key(row.as_ref()) || fields.iter().filter(|t| t.dynamic()).count() != 1 {
+            return Ok(false);
+        }
+        let Expr::Call { target, args, .. } = &exit.value else { return Ok(false) };
+        if args.len() != 2 || local(&args[0]) != Some(*saved) || local(&args[1]) != Some(*binding) {
+            return Ok(false);
+        }
+        let (actions, trim, append) = match target {
+            Target::Builtin(Builtin::Concat) if abi::record_access(steps, *binding, Some(fields)) =>
+                (steps, None, None),
+            Target::Constructor => {
+                let Some((last, actions)) = steps.split_last() else { return Ok(false) };
+                let Some((dst, item)) = push(last) else { return Ok(false) };
+                if dst != *binding || analysis::references(item, *binding) { return Ok(false); }
+                let (actions, trim) = match actions {
+                    [rest @ .., Stmt::Assign { target, value: Value { value: Expr::Call {
+                        target: Target::Builtin(Builtin::Slice), args, .. }, .. } }]
+                        if local(target) == Some(*binding) && local(&args[0]) == Some(*binding)
+                            && integer(&args[1]) == Some(0) && expressions::stackable(&args[2]) =>
+                        (rest, Some(&args[2])),
+                    _ => (actions, None),
+                };
+                if !trims_records(actions, *binding) { return Ok(false); }
+                (actions, trim, Some(item))
+            }
+            _ => return Ok(false),
+        };
+        let a = &self.a;
+        a.isolated(|| {
+            let input = scope.vars[&raw];
+            let (_, count, len) = a.validate_records(input, fields, false);
+            let original = a.add(input, 64);
+            let mut inner = scope.clone();
+            let width = fields.len() as u32 * 32;
+            inner.record_views.insert(*binding, width);
+            use values::SnapshotExit;
+            if append.is_none()
+                && let Some((offset, limit)) = indexed_increment(actions, *binding, &self.fields[row.as_ref()])
+            {
+                let stop = self.read_operand(scope, limit)?;
+                let exit = SnapshotExit::AddIndex { offset, stop, length: len };
+                return self.exit_record_snapshot(original, count, row, exit);
+            }
+            if let Some(item) = append
+                && let Some(kept) = self.reduce_record_tail(&mut inner, *binding, original, count, actions, trim)?
+            {
+                let last = self.replacement_value(&inner, item)?;
+                return self.exit_record_snapshot(original, count, row, SnapshotExit::Append { last, kept });
+            }
+            let current = a.copy(HP);
+            a.append_mem(original, a.bin(len, SUB, a.num(32)));
+            inner.vars.insert(*binding, current);
+            for stmt in actions { self.statement(&mut inner, stmt)?; }
+            if let Some(n) = trim {
+                let size = self.read_operand(&inner, n)?;
+                a.dup(size, 32);
+                a.load_word(current);
+                a.push_word(1);
+                a.op(ADD);
+                a.op(LT);
+                a.require_top();
+                a.write(current, size, 32);
+            }
+            let exit = if let Some(item) = append {
+                let last = self.replacement_value(&inner, item)?;
+                SnapshotExit::Append { last, kept: a.length(current) }
+            } else { SnapshotExit::Concat { current } };
+            self.exit_record_snapshot(original, count, row, exit)
+        })?;
+        Ok(true)
+    }
+
     pub(super) fn record_loop(&self, scope: &Scope, body: &Block) -> Result<bool> {
         for stmt in body {
             let Stmt::Assign { target, .. } = stmt else { continue };
@@ -492,10 +620,36 @@ impl Generator<'_> {
         Ok(Some(a.take()))
     }
 
-    fn replacement_value(&self, scope: &Scope, value: &Value) -> Result<Reg> {
+    pub(super) fn replacement_value(&self, scope: &Scope, value: &Value) -> Result<Reg> {
         let Expr::Call { target: Target::Constructor, args, .. } = &value.value
             else { return self.expr(scope, value) };
-        if args.len() > 16 || !args.iter().all(|v| scalar(v) || (v.ty == Ty::Bytes
+        if let Some((tail, fields)) = args.split_last()
+            && args.len() <= 16 && fields.iter().all(scalar)
+            && tail.ty == Ty::Bytes
+            && matches!(tail.value, Expr::Call { target: Target::Builtin(Builtin::Slice), .. })
+        {
+            let a = &self.a;
+            let (payload, len) = self.hash_range(scope, tail)?;
+            let row = a.copy(HP);
+            let header = a.add(row, (args.len() as u32 + 1) * 32);
+            a.push_word(args.len() as u32);
+            for (i, field) in fields.iter().enumerate() {
+                self.stack(scope, field, 32, (i as u32 + 1) * 32)?;
+            }
+            a.dup(header, 32);
+            a.dup(len, 32);
+            a.dup(payload, 4);
+            a.dup(len, 4);
+            a.op(DUP);
+            a.dup(header, 32);
+            a.push_word(32);
+            a.op(ADD);
+            a.dup(len, 32);
+            a.op(ADD);
+            a.store(HP);
+            return Ok(row);
+        }
+        if args.len() > 16 || !args.iter().all(|v| expressions::stackable(v) || local(v).is_some() || (v.ty == Ty::Bytes
             && matches!(&v.value, Expr::Cast { value, .. } if scalar(value)))) {
             return self.expr(scope, value);
         }
@@ -504,18 +658,20 @@ impl Generator<'_> {
         let mut size = (args.len() as u32 + 1)*32;
         a.push_word(args.len() as u32);
         for (i, arg) in args.iter().enumerate() {
-            if let Expr::Cast { value, .. } = &arg.value {
+            if arg.ty == Ty::Bytes && let Expr::Cast { value, .. } = &arg.value {
                 a.dup(row, 32);
                 a.push_word(size);
                 a.op(ADD);
                 size += 32 + values::width(&value.ty).context("missing scalar width")?;
+            } else if let Some(id) = local(arg) {
+                a.dup(scope.vars[&id], 32);
             } else {
                 self.stack(scope, arg, 32, (i as u32+1)*32)?;
             }
         }
         let mut depth = (args.len() as u32 + 1)*32;
         for arg in args {
-            if let Expr::Cast { value, .. } = &arg.value {
+            if arg.ty == Ty::Bytes && let Expr::Cast { value, .. } = &arg.value {
                 let width = values::width(&value.ty).context("missing scalar width")?;
                 a.push_word(width);
                 self.stack(scope, value, width, depth+32)?;
@@ -524,6 +680,37 @@ impl Generator<'_> {
         }
         a.bump(size);
         Ok(row)
+    }
+
+    fn append_record_field(&self, dst: Reg, ty: &Ty, field: usize, suffix: &[u8]) -> Result<()> {
+        let a = &self.a;
+        let words = self.fields[ty].len() as u32 + 1;
+        a.isolated(|| {
+            let first = a.read_words(dst, words);
+            let bytes = first + (field as u32 + 1) * 32;
+            let len = a.length(bytes);
+            let payload = a.add(bytes, 32);
+            a.dup(HP, 32);
+            a.push_word(words * 32);
+            a.op(ADD);
+            a.store(bytes);
+            a.set(dst, HP);
+            a.pair(first, words * 32, DUP);
+            a.dup(len, 32);
+            a.push_word(suffix.len() as u32);
+            a.op(ADD);
+            a.dup(payload, 4);
+            a.dup(len, 4);
+            a.op(DUP);
+            a.push(suffix);
+            a.dup(bytes, 32);
+            a.dup(len, 32);
+            a.op(ADD);
+            a.push_word(32 + suffix.len() as u32);
+            a.op(ADD);
+            a.store(HP);
+            Ok(())
+        })
     }
 
     pub(super) fn replace_child(&self, scope: &Scope, prefix: &[Stmt], target: &Value, value: &Value,
@@ -536,6 +723,17 @@ impl Generator<'_> {
         if scope.record_views.contains_key(&id) || scope.reserved.contains(&id)
             || scope.owned_records.contains_key(&id) {
             return Ok(false);
+        }
+        if scope.jumps.is_some() && value.ty == Ty::Bytes
+            && let Expr::Field { index, .. } = &target.value
+            && let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &value.value
+            && let Expr::Field { base: source, index: field } = &args[0].value
+            && index == field && local(source) == Some(id)
+            && let Expr::Constant(suffix) = &args[1].value
+            && !suffix.is_empty() && suffix.len() <= 256 && self.fields[&base.ty].len() <= 16
+        {
+            self.append_record_field(scope.vars[&id], &base.ty, *index, suffix)?;
+            return Ok(true);
         }
         let fresh = private == Some(id) || prefix.iter().rev().find_map(|stmt| match stmt {
             Stmt::Decl { binding, value } if *binding == id =>
@@ -558,7 +756,7 @@ impl Generator<'_> {
         } else {
             None
         };
-        let rhs = if private == Some(id) { self.replacement_value(scope, value)? }
+        let rhs = if private == Some(id) || scope.jumps.is_some() { self.replacement_value(scope, value)? }
             else { self.expr(scope, value)? };
         let address = if let Some(i) = index {
             if !fresh { a.detach(ptr, false); }
@@ -585,6 +783,17 @@ impl Generator<'_> {
 
     pub(super) fn edit_inserted(&self, scope: &Scope, prefix: &[Stmt], stmt: &Stmt) -> Result<bool> {
         let Stmt::Assign { target, value } = stmt else { return Ok(false) };
+        if scope.jumps.is_some() && matches!(value.ty, Ty::Struct { .. })
+            && let Some(dst) = local(target) && !scope.reserved.contains(&dst)
+            && let Expr::Index { base, index, check_bounds } = &value.value
+            && let Some(src) = local(base) && !scope.record_views.contains_key(&src)
+            && expressions::stackable(index)
+        {
+            self.stack(scope, index, 32, 0)?;
+            self.a.stack_element(scope.vars[&src], *check_bounds, 0);
+            self.a.store(scope.vars[&dst]);
+            return Ok(true);
+        }
         if values::width(&target.ty).is_none() && self.replace_child(scope, prefix, target, value, None)? {
             return Ok(true);
         }

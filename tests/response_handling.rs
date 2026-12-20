@@ -327,6 +327,22 @@ mod abi {
     }
 
     #[test]
+    fn boolean_failure_guard_short_circuits_only_unsuccessful_calls() {
+        let body = "if(!ok || !api.get(address).decode(ret)){revert 33;}halt 7;";
+        for raw in [vec![], vec![1; 31], word(0), word(1), word(2), vec![0; 33]] {
+            api(&reply(&raw, false, body), Reverted(word(33)));
+            let expected = if raw == word(1) {
+                Returned(word(7))
+            } else if raw == word(0) {
+                Reverted(word(33))
+            } else {
+                Reverted(vec![])
+            };
+            api(&reply(&raw, true, body), expected);
+        }
+    }
+
+    #[test]
     fn malformed_success_reverts_but_failed_call_takes_error_path() {
         let body="if(!ok){revert ret;}uint n=api.get(uint256).decode(ret);halt n+1;";
         api(&reply(b"bad",false,body),Reverted(bytes(b"bad")));

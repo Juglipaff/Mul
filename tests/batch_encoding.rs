@@ -72,12 +72,136 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i|(i*73+11) as u8).collect()
 }
 
+mod indexed_batches {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn source(shift: u8, exit: &str) -> String {
+        format!("struct Item {{uint id;bytes memo;}}
+            bytes pool={};uint[] starts=[0,0,31,63];uint[] widths=[0,31,32,33];
+            uint n=(callvalue()>>{shift})&255;uint salt=callvalue()>>32;
+            Item[] rows=Item[]();uint i=0;
+            while{{if(i==n){{break;}}uint k=(i+salt)%len(widths);
+                push(rows,Item(salt+i,slice(pool,starts[k],widths[k])));i=i+1;}}
+            {exit}", literal(&pattern(96)))
+    }
+
+    const RETURN: &str = "halt (Item[]).encode(rows);";
+    const DIGEST: &str = "halt uint(keccak((Item[]).encode(rows)));";
+
+    #[test]
+    fn empty_batches_skip_only_lookup_and_slice_work_inside_the_loop() {
+        for exit in [RETURN, DIGEST] {
+            let invalid = source(0, exit).replace("[0,0,31,63]", "[97,0,31,63]");
+            let empty = encode(&[Token::Array(vec![])]);
+            let expected = if exit == RETURN { frame(&empty) } else { Keccak256::digest(&empty).to_vec() };
+            expect(&invalid, 0, Returned(expected));
+            expect(&invalid, 1, Reverted(vec![]));
+            let checked = source(0, exit).replace("callvalue()>>32", "17/callvalue()");
+            expect(&checked, 0, Reverted(vec![]));
+        }
+    }
+
+    #[test]
+    fn empty_batches_retain_the_exit_kind_and_any_existing_rows() {
+        let reject = source(8, "revert (Item[]).encode(rows);");
+        expect(&reject, 255, Reverted(frame(&encode(&[Token::Array(vec![])]))));
+        let seeded = source(0, RETURN).replace("rows=Item[]()", "rows=[Item(91,0x61)]");
+        let first = Token::Tuple(vec![Token::Uint(91.into()), Token::Bytes(vec![0x61])]);
+        expect(&seeded, 0, Returned(frame(&encode(&[Token::Array(vec![first])]))));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn count_byte_alone_selects_empty_or_rotated_rows(
+            lane in 0u8..4, n in prop_oneof![Just(0u8), 1u8..10],
+            salt in any::<u64>(), noise in any::<u32>()
+        ) {
+            let shift = lane*8;
+            let value = (salt as u128)<<32 | (noise as u128 & !(255u128<<shift)) | (n as u128)<<shift;
+            let bank = pattern(96);
+            let rows = (0..n).map(|i| {
+                let id = u128::from(salt) + u128::from(i);
+                let (start, end) = [(0,0),(0,31),(31,63),(63,96)][(id%4) as usize];
+                Token::Tuple(vec![Token::Uint(id.into()), Token::Bytes(bank[start..end].to_vec())])
+            }).collect();
+            let wire = encode(&[Token::Array(rows)]);
+            expect(&source(shift, RETURN), value, Returned(frame(&wire)));
+            expect(&source(shift, DIGEST), value, Returned(Keccak256::digest(&wire).to_vec()));
+        }
+    }
+}
+
 mod packed_consumers {
     use super::*;
     use proptest::prelude::*;
 
     const PLAIN: &str = "(Order[]).encode(orders)";
     const SELECTED: &str = "b.submitBatch(Order[]).encode(orders)";
+
+    fn edited_batch(n: usize, index: usize, width: usize, selected: bool, reject: bool) {
+        let pool = pattern(97);
+        let encoding = if selected { SELECTED } else { PLAIN };
+        let exit = if reject { "revert" } else { "halt" };
+        let make = format!("bytes pool={};uint n=callvalue()&255;uint slot=callvalue()>>8;
+            Order[] orders=Order[]();uint i=0;while{{if(i==n){{break;}}
+            push(orders,Order(self(),i,slice(pool,i,{width})));i=i+1;}}", payload(&pool));
+        let src = format!("{make}bytes old={encoding};orders[slot].amount=slot+100;
+            {exit} concat(old,{encoding});");
+        let value = (index as u128) << 8 | n as u128;
+        if index >= n {
+            expect(&src, value, Reverted(vec![]));
+            return;
+        }
+        let mut rows: Vec<Order> = (0..n).map(|i| {
+            Order(runtime::VM, i as u128, pool[i..i+width].to_vec())
+        }).collect();
+        let encode = |orders: &[Order]| if selected { calldata(orders) } else { wire(orders) };
+        let before = encode(&rows);
+        rows[index].1 = index as u128 + 100;
+        let expected = frame(&[before.clone(), encode(&rows)].concat());
+        let measure = |source: &str, expected| {
+            let (outcome, gas) = runtime::execute_measured(&compile(source), value, 20_000_000);
+            assert_eq!(outcome, expected, "{source}");
+            gas
+        };
+        let single = measure(&format!("{make}halt {encoding};"), Returned(frame(&before)));
+        let both = measure(&src, if reject { Reverted(expected) } else { Returned(expected) });
+        assert!(both <= 2 * single + 200_000, "{src} {single} -> {both}");
+    }
+
+    #[test]
+    fn edited_scalar_snapshots_preserve_offsets_and_share_packing_work() {
+        for (n, index, width) in [(0,0,0), (1,0,32), (8,0,0), (8,3,31), (8,7,33), (8,8,32)] {
+            for selected in [true, false] {
+                edited_batch(n, index, width, selected, !selected);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn arbitrary_scalar_replacements_leave_original_payload_unchanged(
+            n in 0usize..10, index in 0usize..10, width in 0usize..66,
+            selected in any::<bool>(), reject in any::<bool>(),
+        ) {
+            edited_batch(n, index, width, selected, reject);
+        }
+    }
+
+    #[test]
+    fn narrow_replacement_is_checked_before_joining_snapshots() {
+        let src = "struct Item {bytes left;uint value;bytes right;}
+            bytes pool='abcdefgh';uint n=callvalue()&255;Item[] xs=Item[]();uint i=0;
+            while{if(i==n){break;}i=i+1;push(xs,Item(slice(pool,0,i),i&255,slice(pool,i,1)));}
+            bytes snap=((bytes,uint8,bytes)[]).encode(xs);
+            xs[0].value=256;halt concat(snap,((bytes,uint8,bytes)[]).encode(xs));";
+        expect(src, 2, Reverted(vec![]));
+    }
 
     fn producer(data: &[u8], modulus: usize, skip: bool) -> String {
         let append = "push(orders,Order(self(),i,slice(pool,i%3,(i*17+callvalue())%(len(pool)-1))));";
@@ -124,6 +248,212 @@ mod packed_consumers {
                     check_consumers(&pattern(68), n, modulus, skip, selector);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn slice_limits_follow_the_current_pool_and_start_at_each_push() {
+        let pool = pattern(256);
+        for (offset, init) in [
+            ("start", ""),
+            ("255", ""),
+            ("start", "if(callvalue()>0){start=257;}"),
+            ("start", "if(callvalue()>0){pool=0x010203;}"),
+        ] {
+            let src = format!("bytes pool={};uint start=(callvalue()>>8)&255;
+                uint n=callvalue()&255;{init}Order[] orders=Order[]();uint i=0;
+                while{{if(i==n){{break;}}push(orders,Order(self(),i,slice(pool,{offset},i)));
+                i=i+1;}}halt {PLAIN};", payload(&pool));
+            for n in 0..=3 {
+                let value = 255 << 8 | n;
+                if n > 2 || (!init.is_empty() && n > 0) {
+                    expect(&src, value, Reverted(vec![]));
+                } else {
+                    let rows: Vec<_> = (0..n).map(|i| {
+                        Order(runtime::VM, i, pool[255..255+i as usize].to_vec())
+                    }).collect();
+                    expect(&src, value, encoded(&rows));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counted_batches_match_the_abi_across_small_and_large_offset_tables() {
+        let pool = pattern(33);
+        for encoding in [PLAIN, SELECTED] {
+            let src = format!("bytes pool={};uint n=callvalue()&255;
+                Order[] orders=Order[]();uint i=0;while{{if(i>=n){{break;}}
+                push(orders,Order(self(),i,slice(pool,0,i%34)));i=i+1;}}
+                halt {encoding};", payload(&pool));
+            let code = compile(&src);
+            for n in [0, 1, 13, 31, 32, 33, 83] {
+                let expected: Vec<_> = (0..n).map(|i| {
+                    Order(runtime::VM, i, pool[..(i%34) as usize].to_vec())
+                }).collect();
+                let bytes = if encoding == PLAIN { wire(&expected) } else { calldata(&expected) };
+                assert_eq!(execute(&code,n), Returned(frame(&bytes)), "{n} {encoding}");
+            }
+        }
+    }
+
+    #[test]
+    fn unrepresentable_batch_sizes_revert_before_reserving_offsets() {
+        let src = format!("bytes pool='abc';uint n=1<<callvalue();
+            Order[] orders=Order[]();uint i=0;while{{if(i==n){{break;}}
+            push(orders,Order(self(),i,slice(pool,0,i%4)));i=i+1;}}
+            halt {PLAIN};");
+        let code = compile(&src);
+        for bits in [25, 27, 40, 251, 255] {
+            assert_eq!(execute(&code, bits), Reverted(vec![]), "{bits}");
+        }
+    }
+
+    #[test]
+    fn batches_checked_after_the_push_include_the_final_row() {
+        let src = format!("bytes pool='abc';uint n=callvalue()&255;Order[] orders=Order[]();
+            uint i=0;while{{push(orders,Order(self(),i,slice(pool,0,i%4)));
+            if(i==n){{break;}}i=i+1;}}halt {PLAIN};");
+        for n in [0, 1, 8] {
+            let expected: Vec<_> = (0..=n).map(|i| {
+                Order(runtime::VM, i, b"abc"[..(i%4) as usize].to_vec())
+            }).collect();
+            expect(&src, n, encoded(&expected));
+        }
+    }
+
+    #[test]
+    fn two_slice_rows_keep_padding_and_reject_overflowing_lengths() {
+        let pool = pattern(256);
+        let raw = format!("bytes pool={};uint n=callvalue()&255;
+            uint width=(callvalue()>>8)&255;uint offset=(callvalue()>>16)&255;
+            Pair[] rows=Pair[]();uint i=0;while{{if(i==n){{break;}}i=i+1;
+            uint index=i;push(rows,Pair(slice(pool,index,width),index&255,
+                slice(pool,offset,(width+index)-2)));}}
+            halt ((bytes,uint8,bytes)[]).encode(rows);", payload(&pool));
+        let src = format!("struct Pair {{bytes a;uint b;bytes c;}}{raw}");
+        let code = compile(&src);
+        for (n,width,offset) in [(0,0,255),(1,0,0),(5,31,222),(5,31,223),(8,32,3),
+                                  (7,33,7),(2,255,0),(1,1,255)] {
+            let value = n | (width<<8) | (offset<<16);
+            let mut rows = Vec::new();
+            for index in 1..=n {
+                if width + index > 256 || width + index < 2 || offset + width + index > 258 {
+                    break;
+                }
+                rows.push(Token::Tuple(vec![
+                    Token::Bytes(pool[index as usize..(index+width) as usize].to_vec()),
+                    Token::Uint(index.into()),
+                    Token::Bytes(pool[offset as usize..(offset+width+index-2) as usize].to_vec()),
+                ]));
+            }
+            let expected = if rows.len() == n as usize {
+                Returned(frame(&encode(&[Token::Array(rows)])))
+            } else {
+                Reverted(vec![])
+            };
+            assert_eq!(execute(&code, value), expected, "{n} {width} {offset}");
+        }
+    }
+
+    #[test]
+    fn indexed_slice_descriptors_follow_runtime_selection_and_current_contents() {
+        let data = pattern(161);
+        for update in ["", "if(n>4){widths[1]=3;}", "if(n>4){starts[1]=159;}"] {
+            let src = format!("bytes data={};uint[] starts=[4,32,0,1,40];
+                uint[] widths=[0,33,32,1,65];uint n=callvalue()&255;uint salt=callvalue()>>8;
+                {update} Order[] orders=Order[]();uint i=0;while{{if(i==n){{break;}}
+                uint k=(salt+i)%len(widths);push(orders,Order(self(),salt+i,
+                    slice(data,starts[k],widths[k])));i=i+1;}}halt {SELECTED};", payload(&data));
+            let code = compile(&src);
+            for (n, salt) in [(0,3),(1,1),(3,1),(5,4),(12,6),(24,7)] {
+                let mut rows = Vec::new();
+                for i in 0..n {
+                    let key = (salt+i)%5;
+                    let mut start = [4,32,0,1,40][key];
+                    let mut len = [0,33,32,1,65][key];
+                    if n > 4 && key == 1 {
+                        if update.contains("widths") { len = 3; }
+                        if update.contains("starts") { start = 159; }
+                    }
+                    let Some(bytes) = data.get(start..start+len) else { break };
+                    rows.push(Order(runtime::VM, (salt+i) as u128, bytes.to_vec()));
+                }
+                let expected = if rows.len() == n { Returned(frame(&calldata(&rows))) } else { Reverted(vec![]) };
+                let (out, gas) = runtime::execute_measured(&code, (salt << 8 | n) as u128, 20_000_000);
+                assert_eq!(out, expected, "{n} {salt} {update}");
+                if update.is_empty() && n >= 12 {
+                    assert!(gas <= 280_000 + 105_000 * n as u64, "{n} {salt} gas={gas}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_rows_validate_last_slice_and_skip_checks_for_empty_arrays() {
+        let data = pattern(137);
+        for advance in [false,true] {
+            let before = if advance { "i=i+1;" } else { "" };
+            let after = if advance { "" } else { "i=i+1;" };
+            let src = format!("struct Slice {{uint offset;bytes data;}}
+                bytes pool={};uint n=callvalue()&255;uint width=(callvalue()>>8)&255;
+                uint start=callvalue()>>16;Slice[] rows=Slice[]();uint i=0;
+                while{{if(i==n){{break;}}{before}
+                    push(rows,Slice(start+i,slice(pool,start+i,width)));{after}}}
+                halt (Slice[]).encode(rows);",payload(&data));
+            let code = compile(&src);
+            for (n, width, start) in [(0,255,900),(1,0,137),(1,1,136),(5,0,133),
+                                     (5,1,132),(6,32,100),(7,33,99),(9,31,2),(8,0,3)] {
+                let mut rows = Vec::new();
+                for i in 0..n {
+                    let offset = start+i+usize::from(advance);
+                    let Some(body) = data.get(offset..offset+width) else { break };
+                    rows.push(Token::Tuple(vec![Token::Uint((offset as u64).into()), Token::Bytes(body.to_vec())]));
+                }
+                let expected = if rows.len()==n { Returned(frame(&encode(&[Token::Array(rows)]))) }
+                    else { Reverted(vec![]) };
+                let value = (n | (width<<8) | (start<<16)) as u128;
+                assert_eq!(execute(&code,value), expected, "{n} {width} {start} {advance}");
+            }
+        }
+    }
+
+    #[test]
+    fn aliasing_the_loop_index_and_limit_preserves_late_slice_failures() {
+        let bytes = pattern(96);
+        let source = format!("bytes data={};uint n=callvalue()&63;uint limit=n;
+            uint width=callvalue()>>8;Order[] orders=Order[]();uint i=0;
+            while{{if(i==limit){{break;}}i=i+1;uint j=i;
+            push(orders,Order(self(),j,slice(data,j,width)));}}halt {SELECTED};", payload(&bytes));
+        let code = compile(&source);
+        for (n,width) in [(0,100),(1,95),(2,95),(33,63),(34,63),(63,33),(63,34)] {
+            let value = ((width<<8)|n) as u128;
+            let out = execute(&code,value);
+            if n > 0 && n + width > bytes.len() {
+                assert_eq!(out, Reverted(vec![]));
+            } else {
+                let rows: Vec<_> = (1..=n).map(|i| {
+                    Order(runtime::VM, i as u128, bytes[i..i+width].to_vec())
+                }).collect();
+                assert_eq!(out, Returned(frame(&calldata(&rows))));
+            }
+        }
+    }
+
+    #[test]
+    fn copied_limits_are_snapshots_before_and_during_record_loops() {
+        for (before, inside, count) in [
+            ("", "", 5), ("n=3;", "", 5), ("", "n=3;", 5),
+            ("limit=3;", "", 3), ("", "limit=3;", 3),
+        ] {
+            let source = format!("bytes data='abcdef';uint n=callvalue();uint limit=n;
+                {before}Order[] orders=Order[]();uint i=0;
+                while{{if(i==limit){{break;}}{inside}i=i+1;
+                push(orders,Order(self(),i,slice(data,i,1)));}}halt {PLAIN};");
+            let expected: Vec<_> = (1..=count).map(|i| {
+                Order(runtime::VM, i as u128, vec![b"abcdef"[i]])
+            }).collect();
+            expect(&source,5,encoded(&expected));
         }
     }
 
@@ -441,6 +771,113 @@ mod performance {
         let (cost,effects)=e.measure(&case,"Mul",Some(code));
         engine::trace(&effects,e.executor,&calls);
         cost
+    }
+
+    fn selected_program(filtered: bool, exit: &str) -> Vec<u8> {
+        let skip = if filtered { "if(i%4==1){continue;}" } else { "" };
+        linked(&format!("import b from 'Book.json';{ORDER}
+            uint n=callvalue()&255;uint width=(callvalue()>>8)&255;
+            uint offset=(callvalue()>>16)&255;uint scale=(callvalue()>>24)&255;
+            bytes data={};Order[] rows=Order[]();uint i=0;while{{if(i==n){{break;}}
+            i=i+1;uint trim=scale*i%(width+1);uint amount=i+42;{skip}
+            push(rows,Order(self(),amount,slice(data,offset,width-trim)));}}{exit}",payload(&pattern(138))))
+    }
+
+    #[test]
+    fn empty_selected_batches_skip_all_record_and_source_preparation() {
+        let bytes = calldata(&[]);
+        for (exit, expected, cap) in [
+            ("halt b.submitBatch(Order[]).encode(rows);", frame(&bytes), 20_000),
+            ("halt uint(keccak(b.submitBatch(Order[]).encode(rows)));", Keccak256::digest(&bytes).to_vec(), 29_000),
+        ] {
+            for (filtered,n) in [(false,0),(true,1)] {
+                let code = selected_program(filtered, exit);
+                let cost = measure(&code, "empty selection", n|0xffff00, expected.clone(), false, vec![]);
+                let gas = cost["execution_gas"].as_u64().unwrap();
+                assert!(gas <= cap, "{filtered} {exit} {gas} > {cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn selected_tails_include_only_valid_indices_across_large_offset_tables() {
+        for (n, filtered) in [(2,true),(5,true),(41,false),(57,true)] {
+            let rows = (1..=n).filter(|i| !filtered || i%4 != 1)
+                .map(|i| Order(runtime::VM,i+42,pattern(33))).collect::<Vec<_>>();
+            let code = selected_program(filtered,"halt b.submitBatch(Order[]).encode(rows);");
+            assert_eq!(execute(&code,n|33<<8),Returned(frame(&calldata(&rows))));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn selected_tails_respect_skipped_slices_and_abi_padding(
+            n in 0usize..18, width in 0usize..137, offset in 0usize..139, scale in 0usize..129,
+            filtered in any::<bool>(), mode in 0u8..3
+        ) {
+            let exit = ["halt b.submitBatch(Order[]).encode(rows);",
+                "revert b.submitBatch(Order[]).encode(rows);",
+                "halt uint(keccak(b.submitBatch(Order[]).encode(rows)));"][mode as usize];
+            let data=pattern(138);
+            let input=n | width<<8 | offset<<16 | scale<<24;
+            let rows=(1..=n).filter(|i| !filtered || i%4!=1).map(|i| {
+                let end=offset+width-scale*i%(width+1);
+                Some(Order(runtime::VM,(i+42) as u128,data.get(offset..end)?.to_vec()))
+            }).collect::<Option<Vec<_>>>();
+            let expected=match rows {
+                None => Reverted(vec![]),
+                Some(rows) if mode==2 => Returned(Keccak256::digest(calldata(&rows)).to_vec()),
+                Some(rows) if mode==1 => Reverted(frame(&calldata(&rows))),
+                Some(rows) => Returned(frame(&calldata(&rows))),
+            };
+            prop_assert_eq!(execute(&selected_program(filtered,exit),input as u128),expected);
+        }
+    }
+
+    #[test]
+    fn empty_indexed_batches_skip_table_setup_for_return_and_hash() {
+        let pool = pattern(290);
+        let builder = format!("struct Item {{uint id;bytes memo;}}
+            bytes data={};uint[] offsets=[0,1,2,17,53,75];uint[] widths=[0,31,32,33,65,129];
+            uint n=callvalue()&255;uint salt=callvalue()>>8;Item[] rows=Item[]();uint i=0;
+            while{{if(i==n){{break;}}uint k=(i+salt)%len(widths);
+            push(rows,Item(salt+i,slice(data,offsets[k],widths[k])));i=i+1;}}", payload(&pool));
+        let empty = encode(&[Token::Array(vec![])]);
+        for (exit, expected, cap) in [
+            ("halt (Item[]).encode(rows);", frame(&empty), 58_500),
+            ("halt uint(keccak((Item[]).encode(rows)));", Keccak256::digest(&empty).to_vec(), 111_350)
+        ] {
+            let code = linked(&format!("{builder}{exit}"));
+            let cost = measure(&code, "empty indexed batch", 0, expected, false, vec![]);
+            let gas = cost["execution_gas"].as_u64().unwrap();
+            eprintln!("{exit} {gas}");
+            assert!(gas <= cap, "{exit} {gas} > {cap}");
+        }
+    }
+
+    #[test]
+    fn increasing_offsets_and_widths_are_bounded_by_the_last_selected_row() {
+        let data = pattern(96);
+        let code = linked(&format!("struct Item {{bytes left;uint id;bytes right;}}
+            bytes data={};uint n=callvalue()&63;uint a=(callvalue()>>8)&255;
+            uint b=(callvalue()>>16)&255;Item[] rows=Item[]();uint i=0;
+            while{{if(i==n){{break;}}i=i+1;uint k=i;
+                push(rows,Item(slice(data,k,a),k,slice(data,3,b+k)));}}
+            halt (Item[]).encode(rows);", payload(&data)));
+        for (n,a,b) in [(0,255,255),(1,95,92),(2,95,0),(2,0,92),(33,63,60),(34,62,60),(34,63,59)] {
+            let expected = if n > 0 && (n+a>96 || n+b>93) {
+                Reverted(vec![])
+            } else {
+                let rows = (1..=n).map(|i| Token::Tuple(vec![
+                    Token::Bytes(data[i..i+a].to_vec()), Token::Uint((i as u64).into()),
+                    Token::Bytes(data[3..3+b+i].to_vec()),
+                ])).collect();
+                Returned(frame(&encode(&[Token::Array(rows)])))
+            };
+            assert_eq!(execute(&code,(n | a<<8 | b<<16) as u128), expected, "{n} {a} {b}");
+        }
     }
 
     fn program(body: &str) -> Vec<u8> {

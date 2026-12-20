@@ -2,6 +2,13 @@ use super::*;
 use Token::*;
 
 impl Generator<'_> {
+    pub(super) fn read_operand(&self, scope: &Scope, node: &Value) -> Result<Reg> {
+        match node.value {
+            Expr::Local(id) => Ok(scope.vars[&id]),
+            _ => self.expr(scope, node),
+        }
+    }
+
     pub(super) fn args(&self, scope: &Scope, args: &[Value]) -> Result<Vec<Reg>> {
         args.iter().map(|arg| self.expr(scope,arg)).collect()
     }
@@ -19,7 +26,9 @@ impl Generator<'_> {
         }
         let mark = a.checkpoint();
         let result = match &node.value {
-            Expr::Constant(data) => if *ty==Ty::Bytes { a.blob(data) } else { a.raw(data) },
+            Expr::Constant(data) => if *ty == Ty::Bytes {
+                a.seed_blob(data).unwrap_or_else(|| a.blob(data))
+            } else { a.raw(data) },
             Expr::Local(id) => a.copy(*scope.vars.get(id).context("missing local")?),
             Expr::Array(items) if items.iter().all(stackable) => {
                 let ptr = a.copy(HP);
@@ -38,7 +47,7 @@ impl Generator<'_> {
                 if wire && *ty == Ty::Bytes { address } else { a.length(address) }
             }
             Expr::Field { base,.. } | Expr::Index { base,.. } => {
-                let ptr = self.expr(scope,base)?;
+                let ptr = self.read_operand(scope,base)?;
                 let i = self.index(scope,node,ptr)?;
                 a.read(a.element(ptr,i),32)
             }
@@ -46,8 +55,12 @@ impl Generator<'_> {
                 && let Expr::Call { target: Target::Builtin(crate::ir::Builtin::Keccak), args, .. } = &value.value =>
                 self.hash_bytes(scope, &args[0])?,
             Expr::Cast { value,check_width } => {
-                let r = self.expr(scope,value)?;
                 let from = &value.ty;
+                let r = if from != ty && (*from == Ty::Bytes || *ty == Ty::Bytes) {
+                    self.read_operand(scope, value)?
+                } else {
+                    self.expr(scope, value)?
+                };
                 if from == ty {
                     r
                 } else if *ty==Ty::Bytes {
@@ -55,7 +68,12 @@ impl Generator<'_> {
                 } else {
                     let raw = if *from==Ty::Bytes {
                         let n = values::width(ty).context("target width")?;
-                        if *check_width { a.require(a.bin(a.length(r),EQ,a.num(n))); }
+                        if *check_width {
+                            a.load_word(r);
+                            a.push_word(n);
+                            a.op(EQ);
+                            a.require_top();
+                        }
                         a.read(a.add(r,32),n)
                     } else { r };
                     if *ty==Ty::Bool { a.zero(a.zero(raw)) } else { raw }

@@ -241,6 +241,406 @@ mod layouts {
     }
 }
 
+mod wire_projections {
+    use super::*;
+    use ethabi::{Token, encode};
+    use proptest::prelude::*;
+
+    fn entry(i: u128, left: &[u8], right: &[u8]) -> Token {
+        Token::Tuple(vec![blob(left), uint(i), blob(right)])
+    }
+
+    fn source(raw: &[u8], suffix: &str, exit: &str) -> String {
+        format!("struct Item {{bytes a;uint id;bytes b;}}
+            (bool ok,bytes input)=call({},0,{});if(!ok){{revert;}}
+            Item{suffix} items=((bytes,uint8,bytes){suffix}).decode(input);{exit}",
+            literal(&runtime::ECHO), payload(raw))
+    }
+
+    #[test]
+    fn selected_reply_extent_is_checked_before_projection_or_forwarding() {
+        let raw = encode(&[Token::Array((1..=5).map(|i| row(i,&pattern(33))).collect())]);
+        let trailing = [raw.clone(),word(0)].concat();
+        let short = &raw[..raw.len()-1];
+        for target in [runtime::ECHO, runtime::COUNTER, runtime::FAIL] {
+            for exit in ["halt rows[0].id;", "halt reply;", "halt (R[]).encode(rows);"] {
+                let code = compile(&format!("struct R {{uint id;bytes note;}}
+                    bytes request={};if(callvalue()==1){{request={};}}if(callvalue()==2){{request={};}}
+                    (bool ok,bytes reply)=call({},0,request);if(!ok){{revert;}}
+                    R[] rows=(R[]).decode(reply);{exit}",
+                    payload(&raw),payload(&trailing),payload(short),literal(&target)));
+                let good = if exit.contains("[0]") { word(1) } else { bytes(&raw) };
+                assert_eq!(execute(&code,0), if target == runtime::ECHO { Returned(good) } else { Reverted(vec![]) });
+                for value in [1,2] {
+                    let (actual,cost) = runtime::execute_measured_on(revm::primitives::SpecId::CANCUN,
+                        &code,value,20_000_000);
+                    assert_eq!(actual,Reverted(vec![]));
+                    if target == runtime::ECHO {
+                        let mut data=ethabi::short_signature("multicall",&[ethabi::ParamType::Bytes]).to_vec();
+                        data.extend(encode(&[blob(&code)]));
+                        let intrinsic = 21_000 + data.iter().map(|b| if *b==0 {4} else {16}).sum::<u64>();
+                        let gas=cost-intrinsic;
+                        assert!(gas<=50_000, "{exit} variant={value} gas={gas}");
+                    }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(18))]
+
+        #[test]
+        fn selected_reply_count_and_last_offset_are_runtime_values(
+            count in 1usize..9, first in 0usize..99, last in 0usize..130, change in 0usize..3
+        ) {
+            let default=encode(&[Token::Array(vec![row(1,b"x"),row(2,b"")])]);
+            let rows=(0..count).map(|i| row(i as u128+9,&pattern(if i+1==count {last} else {first}))).collect();
+            let raw=encode(&[Token::Array(rows)]);
+            let mut bad=raw.clone();
+            match change {
+                0 => bad.extend(word(0)),
+                1 => bad[32] = 0x80,
+                _ => bad[32*(count+1)] = 0x80,
+            }
+            let code=compile(&format!("struct R {{uint id;bytes note;}}
+                bytes request={};if(callvalue()==1){{request={};}}if(callvalue()==2){{request={};}}
+                (bool ok,bytes reply)=call({},0,request);if(!ok){{revert;}}
+                R[] rows=(R[]).decode(reply);halt rows[0].id;",
+                payload(&default),payload(&raw),payload(&bad),literal(&runtime::ECHO)));
+            prop_assert_eq!(execute(&code,0),Returned(word(1)));
+            prop_assert_eq!(execute(&code,1),Returned(word(9)));
+            prop_assert_eq!(execute(&code,2),Reverted(vec![]));
+        }
+    }
+
+    #[test]
+    fn checked_empty_replies_validate_every_word_before_returning_or_reverting() {
+        let records = Token::Array(vec![]);
+        let packet = Token::Tuple(vec![records.clone(), blob(b"")]);
+        for (ty, token) in [("R[]", records), ("Packet", packet)] {
+            let raw = encode(&[token]);
+            let program = |target: &[u8], data: &[u8], exit: &str| {
+                compile(&format!("struct R{{uint value;bytes memo;}}
+                    struct Packet{{R[] rows;bytes note;}}
+                    (bool ok,bytes reply)=call({},0,{});if(!ok){{revert;}}
+                    {ty} rows=({ty}).decode(reply);{exit}", literal(target), payload(data)))
+            };
+            let exits = [
+                ("halt reply;".to_string(), Returned(bytes(&raw))),
+                (format!("halt ({ty}).encode(rows);"), Returned(bytes(&raw))),
+                (format!("revert ({ty}).encode(rows);"), Reverted(bytes(&raw))),
+            ];
+            for (exit, expected) in exits {
+                assert_eq!(execute(&program(&runtime::ECHO, &raw, &exit), 0), expected);
+                assert_eq!(execute(&program(&runtime::FAIL, &raw, &exit), 0), Reverted(vec![]));
+                for at in 0..raw.len()/32 {
+                    let mut bad = raw.clone();
+                    bad[at*32] ^= 0x80;
+                    assert_eq!(execute(&program(&runtime::ECHO, &bad, &exit), 0), Reverted(vec![]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checked_empty_counts_reject_extra_words_before_scalar_exits() {
+        let raw = encode(&[Token::Array(vec![])]);
+        for exit in ["halt len(rows);", "halt callvalue();"] {
+            let src = |data: &[u8]| format!("struct R{{uint id;bytes memo;}}
+                (bool ok,bytes input)=call({},0,{});if(!ok){{revert;}}
+                R[] rows=(R[]).decode(input);{exit}", literal(&runtime::ECHO), payload(data));
+            run(&src(&raw), &[(0, Returned(word(0)))]);
+            for n in [1, 32, 96] {
+                run(&src(&[raw.clone(), vec![0;n]].concat()), &[(0, Reverted(vec![]))]);
+            }
+        }
+    }
+
+    #[test]
+    fn checked_singleton_responses_validate_dynamic_payloads_and_lengths() {
+        for width in [0, 1, 31, 32, 33, 96] {
+            let raw = encode(&[Token::Array(vec![row(42, &vec![0xab; width])])]);
+            let verify = |input: &[u8], expected| {
+                let src = format!("struct R{{uint id;bytes memo;}}
+                    (bool ok,bytes reply)=call({},0,{});if(!ok){{revert;}}
+                    R[] rows=(R[]).decode(reply);halt (R[]).encode(rows);",
+                    literal(&runtime::ECHO), payload(input));
+                run(&src, &[(0,expected)]);
+            };
+            verify(&raw, Returned(bytes(&raw)));
+            verify(&replace_word(&raw, 2, 64), Reverted(vec![]));
+            verify(&replace_word(&raw, 5, u128::MAX), Reverted(vec![]));
+            verify(&[raw, word(0)].concat(), Reverted(vec![]));
+        }
+    }
+
+    #[test]
+    fn singleton_groups_between_neighbors_and_at_the_end_keep_distinct_tail_bases() {
+        let first = Token::Array(vec![entry(5, b"abc", &[0x22; 33])]);
+        let last = Token::Array(vec![entry(8, &[0x42; 32], b"tail")]);
+        let raw = encode(&[Token::Array(vec![first, Token::Array(vec![]), last])]);
+        for (index, expected) in [(0, vec![0x22; 33]), (2, b"tail".to_vec())] {
+            let exit = format!("halt items[{index}][callvalue()].b;");
+            run(&source(&raw, "[][]", &exit), &[(0,Returned(bytes(&expected))), (1,Reverted(vec![]))]);
+            for delta in [1, 64, 128, 160] {
+                let mut bad = raw.clone();
+                let n = bad.len();
+                bad[n - delta] ^= 0x80;
+                run(&source(&bad, "[][]", &exit), &[(0,Reverted(vec![]))]);
+            }
+        }
+    }
+
+    #[test]
+    fn reject_an_inconsistent_final_extent_without_walking_every_preceding_row() {
+        let gas = |count: usize, change: isize| {
+            let mut raw = encode(&[Token::Array((0..count)
+                .map(|i| row(i as u128, &[0x55; 33])).collect())]);
+            raw.resize(raw.len().checked_add_signed(change).unwrap(), 0);
+            let src = format!("struct R{{uint id;bytes note;}}
+                (bool ok,bytes reply)=call({},0,{});if(!ok){{revert;}}
+                R[] rows=(R[]).decode(reply);halt rows[0].id;",
+                literal(&runtime::ECHO), payload(&raw));
+            let (actual, used) = runtime::execute_measured(&compile(&src), 0, 20_000_000);
+            assert_eq!(actual, Reverted(vec![]));
+            used
+        };
+        for change in [-32, -1, 32] {
+            let short = gas(1, change);
+            let long = gas(12, change);
+            assert!(long <= short + 100_000, "change={change}, short={short}, long={long}");
+        }
+    }
+
+    #[test]
+    fn multi_tail_arrays_reject_whole_word_extent_faults_independently_of_row_count() {
+        for fixed in [false, true] {
+            let measure = |count: usize, change: isize| {
+                let rows = (0..count).map(|i| entry(i as u128, &[1; 33], &[2; 7])).collect();
+                let (token, suffix) = if fixed {
+                    (Token::FixedArray(rows), format!("[{count}]"))
+                } else {
+                    (Token::Array(rows), "[]".to_owned())
+                };
+                let mut raw = encode(&[token]);
+                raw.resize(raw.len().checked_add_signed(change).unwrap(), 0);
+                let program = compile(&source(&raw, &suffix, "halt items[0].id;"));
+                let (actual, gas) = runtime::execute_measured(&program, 0, 20_000_000);
+                assert_eq!(actual, Reverted(vec![]));
+                gas
+            };
+            for change in [-32, 32] {
+                let small = measure(2, change);
+                let large = measure(12, change);
+                assert!(large <= small + 100_000, "fixed={fixed} change={change} {small} -> {large}");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_tail_record_boundaries_and_padding_are_checked_even_for_unread_rows() {
+        for fixed in [false, true] {
+            let rows = vec![entry(7, b"a", &[]), entry(8, &[], &[2; 33]), entry(9, &[1; 32], b"b")];
+            let (token, suffix, table) = if fixed {
+                (Token::FixedArray(rows), "[3]", 1)
+            } else {
+                (Token::Array(rows), "[]", 2)
+            };
+            let raw = encode(&[token]);
+            let read = |data: &[u8], expected| {
+                run(&source(data, suffix, "halt items[2].id;"), &[(0, expected)]);
+            };
+            read(&raw, Returned(word(9)));
+            for at in [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 13, 16, 18, 19, 21] {
+                let mut bad = raw.clone();
+                let start = (table + at) * 32;
+                bad[start..start + 32].fill(0xff);
+                read(&bad, Reverted(vec![]));
+            }
+            for at in [7, 15, 22] {
+                let mut dirty = raw.clone();
+                dirty[(table + at + 1) * 32 - 1] = 1;
+                read(&dirty, Reverted(vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn record_table_rejects_overflow_gaps_and_aliases_even_when_the_last_extent_matches() {
+        let raw = encode(&[Token::Array(vec![row(3, &[]), row(4, &[0xff; 32]), row(5, &[7; 33])])]);
+        let read = |data: &[u8], expected| {
+            let src = format!("struct R{{uint id;bytes note;}}
+                (bool ok,bytes reply)=call({},0,{});if(!ok){{revert;}}
+                R[] rows=(R[]).decode(reply);halt rows[2].note;",
+                literal(&runtime::ECHO), payload(data));
+            run(&src, &[(0, expected)]);
+        };
+        read(&raw, Returned(bytes(&[7; 33])));
+        for (at, value) in [(1, u128::MAX), (2, 64), (2, 128), (3, 96), (3, 191), (4, u128::MAX),
+            (6, 96), (7, 1), (10, u128::MAX), (14, u128::MAX)] {
+            read(&replace_word(&raw, at, value), Reverted(vec![]));
+        }
+        for at in [2, 3, 4, 7, 10, 14] {
+            let mut wrapped = raw.clone();
+            wrapped[at*32..(at+1)*32].fill(0xff);
+            read(&wrapped, Reverted(vec![]));
+        }
+    }
+
+    #[test]
+    fn nested_reads_scale_with_occupied_and_empty_groups() {
+        let nested = |empty: usize| {
+            let mut groups = vec![Token::Array(vec![]); empty];
+            groups.push(Token::Array(vec![entry(9, b"x", b"y")]));
+            let raw = encode(&[Token::Array(groups)]);
+            let src = source(&raw, "[][]", &format!("halt items[{empty}][callvalue()].id;"));
+            let (actual, gas) = runtime::execute_measured(&compile(&src), 0, 20_000_000);
+            assert_eq!(actual, Returned(word(9)));
+            gas
+        };
+        let zero = nested(0);
+        let eight = nested(8);
+        assert!(eight <= zero + 350_000, "empty=0 {zero}, empty=8 {eight}");
+    }
+
+    #[test]
+    fn updating_all_unrestricted_words_keeps_each_tail_and_validates_the_whole_packet() {
+        let records = |inc: u128| Token::Array(vec![entry(4+inc, b"a", b"b"), entry(9+inc, &[7; 33], b"")]);
+        let packet = |inc| Token::Tuple(vec![records(inc), blob(b"note")]);
+        for (root, ty, tokens, expected) in [
+            ("xs", "Item[]", records(0), records(3)),
+            ("xs.rows", "Batch", packet(0), packet(3)),
+        ] {
+            let raw = encode(&[tokens]);
+            let prefix = |raw: &[u8]| format!("struct Item{{bytes a;uint id;bytes b;}}
+                struct Batch{{Item[] rows;bytes note;}}
+                (bool ok,bytes input)=call({},0,{});if(!ok){{revert;}}
+                {ty} xs=({ty}).decode(input);", literal(&runtime::ECHO), payload(raw));
+            let body = format!("uint i=0;while{{if(i==len({root})){{break;}}
+                {root}[i].id={root}[i].id+3;i=i+1;}}");
+            let exit = format!("halt ({ty}).encode(xs);");
+            let measure = |update: &str, want: &[u8]| {
+                let code = compile(&format!("{}{update}{exit}", prefix(&raw)));
+                let (actual, gas) = runtime::execute_measured(&code, 0, 20_000_000);
+                assert_eq!(actual, Returned(bytes(want)));
+                gas
+            };
+            assert!(measure(&body, &encode(&[expected])) <= measure("", &raw) + 100_000);
+            run(&format!("{}{body}halt input;", prefix(&raw)), &[(0, Returned(bytes(&raw)))]);
+            let mut dirty = raw;
+            *dirty.last_mut().unwrap() ^= 1;
+            run(&format!("{}{body}{exit}", prefix(&dirty)), &[(0, Reverted(vec![]))]);
+        }
+    }
+
+    #[test]
+    fn summing_fields_and_byte_lengths_reuses_the_validation_pass() {
+        let rows: Vec<_> = (1..=5).map(|i| entry(i, &vec![5; i as usize], &[9; 33])).collect();
+        let others = Token::Array(vec![entry(99, b"x", b"y")]);
+        for (token, suffix, path) in [
+            (Token::FixedArray(rows.clone()), "[5]", "items"),
+            (Token::Array(rows.clone()), "[]", "items"),
+            (Token::Array(vec![others.clone(), Token::Array(rows), others]), "[][]", "items[1]"),
+        ] {
+            let raw = encode(&[token]);
+            let exit = format!("uint total=7;uint i=0;while{{if(i==len({path})){{break;}}
+                total=total+len({path}[i].b)+{path}[i].id+len({path}[i].a);i=i+1;}}halt total;");
+            let measure = |end: &str| {
+                let code = compile(&source(&raw, suffix, end));
+                let (actual, gas) = runtime::execute_measured(&code, 0, 20_000_000);
+                assert_eq!(actual, Returned(word(202)));
+                gas
+            };
+            let validation = measure("halt 202;");
+            let sum = measure(&exit);
+            assert!(sum <= validation + 200_000, "{suffix}: sum {sum}, validation {validation}");
+            let reordered = exit.replace("uint total=7;uint i=0;", "uint i=0;uint total=7;");
+            assert!(measure(&reordered) <= validation + 200_000);
+            let mut dirty = raw;
+            *dirty.last_mut().unwrap() ^= 1;
+            run(&source(&dirty, suffix, &exit), &[(0, Reverted(vec![]))]);
+        }
+    }
+
+    #[test]
+    fn grouped_reductions_keep_empty_missing_and_different_groups_distinct() {
+        let raw = encode(&[Token::Array(vec![Token::Array(vec![]),
+            Token::Array(vec![entry(9, b"abc", b"x")]), Token::Array(vec![entry(15, b"xy", b"")])])]);
+        for (group, read, expected) in [
+            (0, 0, Returned(word(8))), (1, 1, Returned(word(26))),
+            (1, 2, Returned(word(38))), (3, 3, Reverted(vec![])),
+        ] {
+            let exit = format!("uint total=8;uint i=0;while{{if(i==len(items[{group}])){{break;}}
+                total=total+items[{read}][i].id+items[{read}][i].id;i=i+1;}}halt total;");
+            run(&source(&raw, "[][]", &exit), &[(0, expected)]);
+        }
+    }
+
+    #[test]
+    fn nested_and_fixed_record_reads_bound_the_cost_of_extra_rows() {
+        for (nested, cap) in [(false, 1_000_000), (true, 1_100_000)] {
+            let measure = |n: u128| {
+                let rows = (1..=n).map(|i| entry(i, &[], &[0x44; 3])).collect();
+                let (token, suffix, path) = if nested {
+                    (Token::Array(vec![Token::Array(vec![]), Token::Array(rows)]), "[][]".to_string(), "items[1]")
+                } else {
+                    (Token::FixedArray(rows), format!("[{n}]"), "items")
+                };
+                let raw = encode(&[token]);
+                let code = compile(&source(&raw, &suffix, &format!("halt {path}[callvalue()].id;")));
+                let (actual, gas) = runtime::execute_measured(&code, n - 1, 20_000_000);
+                assert_eq!(actual, Returned(word(n)));
+                gas
+            };
+            let extra = measure(5) - measure(1);
+            assert!(extra <= cap, "nested={nested}, four extra rows used {extra} gas, limit {cap}");
+        }
+    }
+
+    #[test]
+    fn late_invalid_group_precedes_effectful_index_evaluation() {
+        let groups = Token::Array(vec![Token::Array(vec![entry(1, b"a", b"b")]),
+            Token::Array(vec![]), Token::Array(vec![entry(2, &[], b"c")])]);
+        let raw = encode(&[groups]);
+        let run_case = |data: &[u8], expected| {
+            let code = source(data, "[][]", "halt items[0][index()].id;");
+            run(&format!("fn index()->uint{{revert 'index';}}{code}"), &[(0, expected)]);
+        };
+        run_case(&raw, Reverted(bytes(b"index")));
+        let mut dirty = raw.clone();
+        *dirty.last_mut().unwrap() = 1;
+        run_case(&dirty, Reverted(vec![]));
+        run_case(&replace_word(&raw, 4, 96), Reverted(vec![]));
+        run_case(&raw[..raw.len()-1], Reverted(vec![]));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+        #[test]
+        fn multiple_tails_keep_independent_offsets_and_require_exact_consumption(
+            a in prop::collection::vec(any::<u8>(), 0..68),
+            b in prop::collection::vec(any::<u8>(), 0..68),
+            empty in 0usize..3,
+        ) {
+            let mut groups = vec![Token::Array(vec![]); empty];
+            groups.push(Token::Array(vec![entry(9, &a, &b), entry(10, &b, &a)]));
+            let raw = encode(&[Token::Array(groups)]);
+            let path = format!("items[{empty}][callvalue()]");
+            for (field, first, second) in [("a", &a, &b), ("b", &b, &a)] {
+                run(&source(&raw, "[][]", &format!("halt {path}.{field};")), &[
+                    (0, Returned(bytes(first))), (1, Returned(bytes(second))), (2, Reverted(vec![])),
+                ]);
+            }
+            let encode_again = "halt ((bytes,uint8,bytes)[][]).encode(items);";
+            run(&source(&raw, "[][]", encode_again), &[(0, Returned(bytes(&raw)))]);
+            let mut extended = raw;
+            extended.extend(word(0));
+            run(&source(&extended, "[][]", encode_again), &[(0, Reverted(vec![]))]);
+        }
+    }
+}
+
 mod canonical {
     use super::*;
     use ethabi::{Token,encode};

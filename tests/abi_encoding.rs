@@ -78,6 +78,69 @@ fn replace_word(raw: &[u8], index: usize, value: u128) -> Vec<u8> {
     changed
 }
 
+mod wire_snapshots {
+    use super::*;
+    use ethabi::Token;
+    use proptest::prelude::*;
+
+    fn check(widths: &[usize], rounds: usize, position: usize, has_flag: bool) {
+        let mut fields = vec!["address owner;", "uint amount;"];
+        if has_flag { fields.push("bool active;"); }
+        fields.insert(position, "bytes memo;");
+        let mut raw = Vec::new();
+        let mut amounts = Vec::new();
+        let mut memos = Vec::new();
+        for (i, &width) in widths.iter().enumerate() {
+            let memo = (0..width).map(|j| (i*29+j*17) as u8).collect::<Vec<_>>();
+            let amount = (1u128 << 103) + i as u128;
+            let mut row = vec![Token::Address([i as u8+1;20].into()), uint(amount)];
+            if has_flag { row.push(Token::Bool(i%2==0)); }
+            row.insert(position, blob(&memo));
+            raw.push(Token::Tuple(row));
+            amounts.push(amount);
+            memos.push(memo);
+        }
+        let source = format!("struct Row {{{}}}
+            (bool ok,bytes data)=call(0x0000000000000000000000000000000000000004,0,{});
+            if(!ok){{revert;}}Row[] rows=(Row[]).decode(data);Row[] saved=rows;
+            uint i=0;while{{if(i==callvalue()){{break;}}uint k=i%len(rows);
+                rows[k].amount=rows[k].amount+i;i=i+1;}}
+            halt concat(saved,rows);", fields.concat(), literal(&ethabi::encode(&[Token::Array(raw)])));
+        let native = |i: usize, amount: &u128| {
+            let mut row = vec![vec![i as u8+1;20], word(*amount)];
+            if has_flag { row.push(vec![u8::from(i%2==0)]); }
+            row.insert(position, bytes(&memos[i]));
+            bytes(&row.concat())
+        };
+        let mut output = amounts.iter().enumerate().map(|(i,n)| native(i,n)).collect::<Vec<_>>();
+        for i in 0..rounds { amounts[i%widths.len()] += i as u128; }
+        output.extend(amounts.iter().enumerate().map(|(i,n)| native(i,n)));
+        run(&source, &[(rounds as u128, Returned(sequence(&output)))]);
+    }
+
+    #[test]
+    fn native_lengths_cross_word_and_byte_boundaries_in_field_order() {
+        check(&[], 0, 0, true);
+        check(&[], 0, 2, false);
+        check(&[0; 5], 22, 2, false);
+        check(&[0,1,31,32,33,198,199,255,256,257], 19, 2, false);
+        for position in 0..4 {
+            check(&[0,1,31,32,33,198,199,255,256,257], 19, position, true);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+        #[test]
+        fn original_and_edited_rows_retain_independent_framing(
+            widths in prop::collection::vec(0usize..400,1..10), rounds in 0usize..22, position in 0usize..4,
+        ) {
+            check(&widths, rounds, position, true);
+            check(&widths, rounds, 2, false);
+        }
+    }
+}
+
 mod encoding {
     use super::*;
     use ethabi::{Token,Uint};

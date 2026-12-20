@@ -73,6 +73,10 @@ pub fn model(case: &Value) -> Observation {
 }
 
 pub fn observe(program: &[u8], value: u64) -> (Observation, u64) {
+    observe_on(SpecId::PRAGUE, program, value)
+}
+
+pub fn observe_on(spec: SpecId, program: &[u8], value: u64) -> (Observation, u64) {
     let mut db = snapshot();
     install(&mut db, COUNTER, "5f54600101805f555f5260205fa060205ff3", 0);
     install(&mut db, REJECT, "5f54600101805f555f5260205fa060205ffd", 0);
@@ -82,7 +86,7 @@ pub fn observe(program: &[u8], value: u64) -> (Observation, u64) {
     let run = Evm::builder()
         .with_db(db)
         .with_external_context(&mut trace)
-        .with_spec_id(SpecId::PRAGUE)
+        .with_spec_id(spec)
         .modify_cfg_env(|cfg| cfg.chain_id = 31337)
         .modify_block_env(|block| {
             block.gas_limit = U256::from(30_000_000);

@@ -23,12 +23,54 @@ fn scalar_lifetimes(body: &[Stmt]) -> HashMap<usize, Vec<Local>> {
 
 impl Generator<'_> {
     pub(super) fn block(&self, parent: &Scope, body: &Block) -> Result<()> {
+        self.guarded_block(parent, body, None)
+    }
+
+    pub(super) fn guarded_block(&self, parent: &Scope, body: &Block,
+        guard: Option<abi_fold::EmptyRowExit<'_>>) -> Result<()>
+    {
         let mark = self.a.checkpoint();
         let mut scope = parent.clone();
         let lifetimes = scalar_lifetimes(body);
         let mut index = 0;
+        if let Some(plan) = &guard {
+            let a = &self.a;
+            scope.vars.insert(plan.index, a.zeroed_reg());
+            if let Some(seed @ Stmt::Decl {
+                value: Value { ty: Ty::Bytes, value: Expr::Constant(_), .. }, ..
+            }) = body.first() {
+                self.statement(&mut scope, seed)?;
+                index += 1;
+            }
+            let count = self.expr(&scope, plan.initializer)?;
+            scope.vars.insert(plan.count, count);
+            let live = a.label();
+            a.branch(count, live);
+            a.push(&plan.bytes);
+            a.dup(HP, 4);
+            a.push(&(plan.bytes.len() as u32).to_be_bytes());
+            a.op(plan.op);
+            a.mark(live);
+            scope.nonempty_batch = Some(plan.count);
+        }
         while let Some(stmt) = body.get(index) {
+            if let (Some(plan), Stmt::Decl { binding, .. }) = (&guard, stmt)
+                && (*binding == plan.count || *binding == plan.index)
+            {
+                index += 1;
+                continue;
+            }
             let tail = &body[index..];
+            if scope.jumps.is_some() && self.hash_appended_bytes(&mut scope, tail)? {
+                index += 2;
+                continue;
+            }
+            if self.static_roots(&scope, tail)? { break; }
+            if self.native_record_snapshot(&scope, tail)? { break; }
+            if let Some(consumed) = self.selected_input(&mut scope, tail)? {
+                index += consumed;
+                continue;
+            }
             let consumed = self.record_view(&mut scope, tail)?;
             if consumed != 0 {
                 index += consumed;
@@ -46,7 +88,15 @@ impl Generator<'_> {
                 index += 1;
                 continue;
             }
+            if self.checked_boolean_call(&scope, tail)? {
+                index += 2;
+                continue;
+            }
             if self.call_exit(&scope, tail)? { break; }
+            if self.checked_bytes_call(&mut scope, tail)? {
+                index += 2;
+                continue;
+            }
             if let Stmt::While(inner) = stmt {
                 let prefix = &body[..index];
                 if self.pack_loop(&scope, prefix, inner, &tail[1..])? { break; }
@@ -90,7 +140,13 @@ impl Generator<'_> {
                 return Ok(());
             }
             Stmt::Decl { binding, value } => {
-                let result = self.expr(scope, value)?;
+                let result = if values::width(&value.ty).is_some()
+                    && matches!(&value.value, Expr::Constant(bytes) if bytes.iter().all(|&b| b == 0))
+                {
+                    a.zeroed_reg()
+                } else {
+                    self.expr(scope, value)?
+                };
                 scope.vars.insert(*binding, result);
                 return Ok(());
             }
@@ -103,6 +159,16 @@ impl Generator<'_> {
             }
             Stmt::Assign { target, value } => self.assign(scope, target, value)?,
             Stmt::Expr(value) => match &value.value {
+                Expr::Call { target: Target::Builtin(Builtin::Pop), args, .. }
+                    if let Some(id) = analysis::local(&args[0]) && scope.record_views.contains_key(&id) =>
+                {
+                    let ptr = scope.vars[&id];
+                    a.push_word(0);
+                    a.load_word(ptr);
+                    a.op(LT);
+                    a.require_top();
+                    a.adjust_length(ptr, SUB, 1);
+                }
                 Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } =>
                     self.discard_call(scope, args)?,
                 Expr::Constant(_) => (),
@@ -126,6 +192,29 @@ impl Generator<'_> {
     fn assign(&self, scope: &Scope, target: &Value, value: &Value) -> Result<()> {
         if let Some(address) = self.record_address(scope, target, true)? {
             return self.write_record_field(scope, address, target, value);
+        }
+        if let Expr::Index { base, index, check_bounds: false } = &target.value
+            && let Some(id) = analysis::local(base)
+            && !scope.record_views.contains_key(&id)
+            && expressions::stackable(index) && expressions::stackable(value)
+        {
+            let a = &self.a;
+            let ptr = scope.vars[&id];
+            self.stack(scope, index, 32, 0)?;
+            a.word_address(HP);
+            let dest = a.take();
+            let item = self.read_operand(scope, value)?;
+            a.load_word(ptr);
+            a.push_word(1);
+            a.op(ADD);
+            a.push_word(32);
+            a.op(MUL);
+            let size = a.take();
+            let copy = a.copy(HP);
+            a.append_mem(ptr, size);
+            a.write(dest, item, 32);
+            a.set(ptr, copy);
+            return Ok(());
         }
         let place = self.place(scope, target)?;
         if place.path.is_empty() && expressions::stackable(value) {

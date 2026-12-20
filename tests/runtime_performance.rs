@@ -92,6 +92,104 @@ mod benchmark {
         (actual, base)
     }
 
+    mod execution_cost {
+        use super::*;
+
+        #[test]
+        fn runtime_digests_and_word_round_trips_stay_within_five_times_handwritten() {
+            let (env, imports) = fixture();
+            let mut codes = BTreeMap::new();
+            let mut failures = Vec::new();
+            let mut count = 0;
+            for pair in comparisons(env).into_iter().filter(|p|
+                p.name.starts_with("digest/") || p.name.starts_with("scalar_path/cast/"))
+            {
+                let (hand, _, _, _) = reference_programs(env, &pair);
+                let mut test = case(&pair.name, pair.value, pair.expected, pair.calls, pair.revert);
+                test.source = pair.source;
+                let code = codes.entry(test.source.clone()).or_insert_with(|| compile(&test, imports));
+                let (actual, reference) = matched(code, &hand, &test);
+                if actual.gas > 5 * reference.gas || actual.tx > 5 * reference.tx {
+                    failures.push((test.name, actual, reference));
+                }
+                count += 1;
+            }
+            assert!(count >= 50);
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn conditional_call_inputs_forward_last_matching_value(
+                input in any::<u16>(), size in 0usize..70, second in 0u16..4,
+            ) {
+                let default = vec![0xf2; if size == 20 { 21 } else { size }];
+                let code = program(&format!("bytes payload={};
+                    if((callvalue()&3)==1){{payload=0x0102;}}
+                    if((callvalue()&3)=={second}){{payload=0xff;}}
+                    (bool ok,bytes reply)=call({IDENTITY},0,payload);if(!ok){{revert;}}halt reply;",
+                    literal(&default)));
+                let key = input & 3;
+                let expected = if key == second { vec![0xff] } else if key == 1 { vec![1,2] } else { default };
+                run(&code, &case("selected call", input.into(), frame(&expected), 1, false));
+            }
+
+            #[test]
+            fn conditional_digest_keeps_literal_and_runtime_paths(
+                payload in prop::collection::vec(any::<u8>(), 0..256), n in 1u128..100_000,
+            ) {
+                let code = program(&format!("bytes raw=0x{};if(callvalue()!=0){{raw=bytes(callvalue());}}
+                    halt uint(keccak(raw));", hex::encode(&payload)));
+                for (input, bytes) in [(0, payload), (n, word(n))] {
+                    let expected = Keccak256::digest(&bytes).to_vec();
+                    run(&code, &case("conditional hash", input, expected, 0, false));
+                }
+            }
+
+            #[test]
+            fn joining_adjacent_ranges_keeps_both_bounds_checks(
+                n in 0usize..100, split in 0usize..100, width in 1usize..97,
+            ) {
+                let data = vec![0x67; width];
+                let code = program(&format!("bytes pool=0x{};uint n=callvalue() >> 8;
+                    uint cut=callvalue() & 255;
+                    halt uint(keccak(concat(slice(pool,0,cut),slice(pool,cut,n-cut))));",
+                    hex::encode(&data)));
+                let invalid = split > n || n > width;
+                let expected = if invalid { vec![] } else { Keccak256::digest(&data[..n]).to_vec() };
+                run(&code, &case("adjacent ranges", (n * 256 + split) as u128, expected, 0, invalid));
+            }
+
+            #[test]
+            fn nested_slice_checks_inner_and_outer_lengths_independently(
+                first in 0usize..82, len in 0usize..80, start in 1usize..32,
+            ) {
+                let pool: Vec<u8> = (0..64).collect();
+                let code = program(&format!("bytes data=0x{};
+                    halt uint(keccak(slice(slice(data,0,callvalue() >> 8),{start},callvalue() & 255)));",
+                    hex::encode(&pool)));
+                let invalid = first > pool.len() || start + len > first;
+                let expected = if invalid { vec![] } else { Keccak256::digest(&pool[start..start+len]).to_vec() };
+                run(&code, &case("nested slice", (first * 256 + len) as u128, expected, 0, invalid));
+            }
+
+            #[test]
+            fn repeated_branches_recheck_mutable_inputs_and_preserve_order(
+                n in 0u128..50, times in 2usize..20,
+            ) {
+                let body = "if(x%2==0){x=x+1;}else{x=x+3;}".repeat(times);
+                let code = program(&format!("uint x=callvalue();{body}halt x;"));
+                let mut expected = n;
+                for _ in 0..times {
+                    expected += if expected % 2 == 0 { 1 } else { 3 };
+                }
+                run(&code, &case("changing guard", n, word(expected), 0, false));
+            }
+        }
+    }
+
     mod measurement_isolation {
         use super::*;
 
@@ -930,6 +1028,92 @@ mod benchmark {
             assert_eq!(cases[a].source, cases[b].source, "{a} vs {b}");
             assert_ne!(cases[a].value, cases[b].value, "{a} vs {b}");
         }
+    }
+
+    #[test]
+    fn guarded_batch_shares_construction_for_checked_and_encoded_exits() {
+        for count in [0, 1, 4, 8, 16] {
+            let s = Shape { count, width: 129, offset: 127, trim: 71, seed: 255 };
+            let payload = request(&s.wire(None));
+            let code = guarded_program(&payload);
+            let measure = |mode| {
+                let input = case("conditional output", s.value() | (mode << 44), frame(&payload), 0, false);
+                run(&code, &input).0
+            };
+            let built = measure(1u128);
+            let encoded = measure(7u128);
+            let n = u64::from(count);
+            encoded.bound("finalization", built, 65_000 + 15_000*n + 20*s.padded(),
+                22_000 + 5000*n + 6*s.padded(), 1024, 0);
+        }
+    }
+
+    fn guarded_program(fallback: &[u8]) -> Vec<u8> {
+        program(&format!("uint mode=callvalue() >> 44;
+            if(mode!=0){{{} if(mode==7){{halt {ENCODE};}}if(mode==9){{halt orders;}}}}
+            halt {};", builder("seed+i"), literal(fallback)))
+    }
+
+    fn check_guarded_batch(s: Shape, mode: u128) {
+        let bad = mode != 0 && (1..=usize::from(s.count)).any(|i| {
+            let w = usize::from(s.width);
+            usize::from(s.offset) + w - usize::from(s.trim) * i % (w+1) > 256
+        });
+        let expected = if bad {
+            vec![]
+        } else if mode == 7 {
+            frame(&request(&s.wire(None)))
+        } else if mode == 9 {
+            let mut rows = u32::from(s.count).to_le_bytes().to_vec();
+            for i in 1..=usize::from(s.count) {
+                let mut row = fixture().0.executor.as_slice().to_vec();
+                row.extend(word(s.amount(i)));
+                row.extend(frame(&s.memo(i)));
+                rows.extend(frame(&row));
+            }
+            rows
+        } else {
+            frame(b"unused")
+        };
+        static CODE: OnceLock<Vec<u8>> = OnceLock::new();
+        let code = CODE.get_or_init(|| guarded_program(b"unused"));
+        run(code, &case("guarded batch", s.value() | (mode << 44), expected, 0, bad));
+    }
+
+    #[test]
+    fn guarded_batch_checks_each_live_slice_even_if_the_array_is_discarded() {
+        for count in [0, 1, 2, 4] {
+            for mode in [0, 1, 7, 8, 9, 256] {
+                check_guarded_batch(Shape { count, width: 63, offset: 224, trim: 32, seed: 177 }, mode);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20))]
+
+        #[test]
+        fn guarded_batch_preserves_native_and_abi_output(
+            count in 0u8..15, width in any::<u8>(), offset in any::<u8>(),
+            trim in any::<u8>(), seed in any::<u8>(),
+        ) {
+            for mode in [0, 1, 7, 9] {
+                check_guarded_batch(Shape { count, width, offset, trim, seed }, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_growth_stays_within_five_times_handwritten_execution() {
+        let (env, imports) = fixture();
+        let mut programs = BTreeMap::new();
+        let cases = catalog(env).0;
+        for test in cases.iter().filter(|c| c.name.starts_with("growth/")) {
+            let code = programs.entry(&test.source).or_insert_with(|| compile(test, imports));
+            let (actual, reference) = matched(code, &test.hand, test);
+            assert!(actual.gas <= reference.gas * 5, "{}: {} vs {}", test.name, actual.gas, reference.gas);
+        }
+        assert!(!programs.is_empty());
     }
 
     #[test]
@@ -1827,6 +2011,66 @@ mod benchmark {
         }
 
         #[test]
+        fn sparse_growth_cost_depends_on_selected_rows() {
+            for form in [Form::Direct, Form::Continue, Form::Helper, Form::Echo] {
+                let code = grow(form);
+                for scalar in [false, true] {
+                    for n in [0, 1, 8] {
+                        let dense = builder_sample(&code, form, shape(n, 33), 1, scalar).0;
+                        let sparse = builder_sample(&code, form, shape(16*n, 33), 16, scalar).0;
+                        assert!(sparse.gas <= dense.gas + 25_000, "{form:?} {n} {scalar}: {} vs {}", sparse.gas, dense.gas);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn strided_growth_uses_reply_width_and_preserves_partial_prefixes() {
+            let code = program("struct Batch { Order[] live; Order[] old; bytes payload; }
+                uint n=callvalue()&255; uint step=2; bytes pool=0xaa;
+                Order[] xs=Order[](); Order[] before=Order[](); bytes all=0x; uint i=0;
+                while{if(i==n){break;} if(i==n/3){before=xs;} i=i+1;
+                    if(i%step==0){
+                        bytes chunk=slice(pool,0,0);
+                        (bool ok,bytes reply)=call(0x0000000000000000000000000000000000000002,0,chunk);
+                        if(!ok){revert;}
+                        push(xs,Order(self(),i+len(reply),reply)); all=concat(all,reply);
+                    }
+                }
+                if((callvalue()>>8)!=0){halt len(xs)+len(before)+len(all);}
+                halt Batch(xs,before,all);");
+            let hash = hex::decode("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap();
+            for n in [1usize, 2, 5, 6, 11, 12] {
+                let rows: Vec<_> = (1..=n/2).map(|i| Row {
+                    amount: (2*i + hash.len()) as u128, memo: hash.clone(),
+                }).collect();
+                let saved = &rows[..n/3/2];
+                let all = hash.repeat(rows.len());
+                let result = frame(&[native(&rows), native(saved), frame(&all)].concat());
+                let total = word((rows.len() + saved.len() + all.len()) as u128);
+                run(&code, &case("reply frames", n as u128, result, rows.len(), false));
+                run(&code, &case("reply lengths", n as u128 | 256, total, rows.len(), false));
+            }
+        }
+
+        #[test]
+        fn empty_growth_skips_bounds_and_skips_division_only_when_no_iteration_runs() {
+            for form in [Form::Direct, Form::Echo] {
+                let code = grow(form);
+                for scalar in [false, true] {
+                    let flags = (scalar as u128) << 48;
+                    let bad_slice = Shape { offset: 255, ..shape(0, 2) };
+                    let empty = if scalar { word(0) } else { frame(&[0; 12]) };
+                    for (n, period, fails) in [(0,0,false),(1,0,true),(3,4,false),(4,4,true)] {
+                        let value = bad_slice.value() | flags | n | period << 40;
+                        let output = if fails { vec![] } else { empty.clone() };
+                        run(&code, &case("skipped growth", value, output, 0, fails));
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn conditional_builders_keep_selected_values_and_midpoint_snapshot() {
             for form in [Form::Direct, Form::Continue, Form::Helper, Form::Echo] {
                 let code = grow(form);
@@ -2299,6 +2543,20 @@ mod benchmark {
             #![proptest_config(ProptestConfig {
                 cases: 12, max_shrink_iters: 12, failure_persistence: None, ..Default::default()
             })]
+
+            #[test]
+            fn strided_growth_preserves_snapshot_bytes_and_call_counts(
+                count in 0u8..42, period in 1u8..22, width in 0u8..=160,
+                offset in 0u8..=96, trim in any::<u8>(), seed in any::<u8>(), edit in any::<bool>(),
+            ) {
+                let s = Shape { count, width, offset, trim, seed };
+                for form in [Form::Continue, Form::Echo] {
+                    let code = builder_program(form, edit);
+                    for scalar in [false, true] {
+                        builder_sample(&code, form, s, period, scalar);
+                    }
+                }
+            }
 
             #[test]
             fn nested_edit_sequences_follow_a_value_model(

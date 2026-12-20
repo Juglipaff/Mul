@@ -1,6 +1,17 @@
 use super::*;
 use crate::abi::Slot;
 
+#[path = "wire.rs"]
+mod wire;
+use wire::RecordOutput;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatInput {
+    Unchecked,
+    Aligned,
+    AlignedWithSingletonPath,
+}
+
 impl Slot {
     fn scalar_word(&self) -> bool {
         matches!(self,Self::Address | Self::Bool | Self::Uint(_) | Self::Int(_))
@@ -114,18 +125,21 @@ impl Generator<'_> {
             })?;
             return Ok(vec![result]);
         }
+        if selector.is_none() && slots.iter().all(Slot::scalar_word) {
+            a.load_word(input);
+            a.push_word(Slot::size(slots)?);
+            a.op(EQ);
+            a.require_top();
+            return slots.iter().enumerate().map(|(i, slot)| {
+                let ptr = a.add(input, 32 * (i as u32 + 1));
+                let r = a.read(ptr, 32);
+                a.validate(slot, r)?;
+                Ok(r)
+            }).collect();
+        }
         let mut start = a.add(input,32);
         let length = a.length(input);
         if selector.is_none() {
-            if slots.iter().all(Slot::scalar_word) {
-                a.expect_word(length,Slot::size(slots)?);
-                return slots.iter().enumerate().map(|(i,slot)| {
-                    let ptr = if i==0 {start} else {a.add(start,32*i as u32)};
-                    let r = a.read(ptr,32);
-                    a.validate(slot,r)?;
-                    Ok(r)
-                }).collect();
-            }
             if let [Slot::Array(elem,None)] = slots {
                 if elem.unrestricted() {
                     a.dup(length,32);
@@ -183,8 +197,14 @@ impl Asm {
     }
 
     fn padded(&self, len: Reg) -> Reg {
-        let n = self.bin(self.add(len,31),SHR,self.num(5));
-        self.bin(n,SHL,self.num(5))
+        self.dup(len, 32);
+        self.push_word(31);
+        self.op(ADD);
+        let mut mask = [0xff; 32];
+        mask[31] = 0xe0;
+        self.push(&mask);
+        self.op(AND);
+        self.take()
     }
 
     fn validate(&self, slot: &Slot, r: Reg) -> Result<()> {
@@ -194,11 +214,17 @@ impl Asm {
             Slot::Uint(n) | Slot::Int(n) => *n,
             _ => bail!("expected scalar ABI slot"),
         };
-        if bits<256 {
-            let shift = self.num(256-bits);
-            let extend = if matches!(slot,Slot::Int(_)) { SAR } else { SHR };
-            let normalized = self.bin(self.bin(r,SHL,shift),extend,shift);
-            self.require(self.bin(normalized,EQ,r));
+        if bits < 256 && matches!(slot, Slot::Int(_)) {
+            self.dup(r, 32);
+            self.push_word(256 - bits);
+            self.op(SHL);
+            self.push_word(256 - bits);
+            self.op(SAR);
+            self.dup(r, 32);
+            self.op(EQ);
+            self.require_top();
+        } else {
+            self.require_bits(r, bits);
         }
         Ok(())
     }
@@ -385,7 +411,7 @@ impl Asm {
                         self.op(SUB);
                         let limit = self.take();
                         let dest = self.add(result, 32);
-                        let last = self.walk_records(start, n, limit, fields, Some(dest), fail);
+                        let last = self.walk_records(start, n, limit, fields, RecordOutput::Materialize(dest), fail);
                         self.dup(last, 32);
                         self.push_word(32);
                         self.op(ADD);
@@ -414,7 +440,7 @@ impl Asm {
     }
 }
 
-fn record_fields(elem: &Slot) -> Option<&[Slot]> {
+pub(super) fn record_fields(elem: &Slot) -> Option<&[Slot]> {
     let Slot::Tuple(fields) = elem else { return None };
     if fields.len() > 16 || !fields.iter().any(Slot::dynamic) ||
         !fields.iter().all(|s| matches!(s, Slot::Bytes | Slot::String | Slot::Address |
@@ -500,19 +526,19 @@ impl Generator<'_> {
         let Some((exit, body)) = rest.split_last() else { return Ok(false) };
         let Some(RecordUse::Exit(op)) = record_use(std::slice::from_ref(exit), id, slots) else { return Ok(false) };
         if !analysis::any_value(body, &|v, write| write && analysis::root(v) == Some(id)) { return Ok(false); }
-        let (elem, tail) = match slots {
-            [Slot::Array(elem, None)] => (elem, None),
+        let (elem, paired) = match slots {
+            [Slot::Array(elem, None)] => (elem, false),
             [Slot::Tuple(parts)] => {
-                let [Slot::Array(elem, None), tail @ (Slot::Bytes | Slot::String)] = &parts[..]
+                let [Slot::Array(elem, None), Slot::Bytes | Slot::String] = &parts[..]
                     else { return Ok(false) };
-                (elem, Some(tail))
+                (elem, true)
             }
             _ => return Ok(false),
         };
         let Some(fields) = record_fields(elem) else { return Ok(false) };
         if fields.iter().filter(|s| s.dynamic()).count() != 1 { return Ok(false); }
         let mut edits = body.to_vec();
-        if tail.is_some() {
+        if paired {
             let mut valid = true;
             for stmt in &mut edits {
                 analysis::values_mut(stmt, &mut |v| project_array(v, id, &mut valid));
@@ -522,15 +548,15 @@ impl Generator<'_> {
         if !record_access(&edits, id, Some(fields)) { return Ok(false); }
         let a = &self.a;
         a.isolated(|| {
-            let length = if let Some(slot) = tail {
-                a.validate_record_pair(input, fields, slot)?
+            let length = if paired {
+                a.validate_record_pair(input, fields)
             } else {
                 a.validate_records(input, fields, false).2
             };
             let output = a.copy(HP);
             a.append_mem(input, a.add(length, 32));
             let mut inner = scope.clone();
-            inner.vars.insert(id, a.add(output, if tail.is_some() { 128 } else { 64 }));
+            inner.vars.insert(id, a.add(output, if paired { 128 } else { 64 }));
             inner.record_views.insert(id, fields.len() as u32 * 32);
             self.block(&inner, &edits)?;
             let (ptr, size) = a.framed_range(output, length, false);
@@ -543,9 +569,14 @@ impl Generator<'_> {
     }
 
     pub(super) fn record_view(&self, scope: &mut Scope, body: &[Stmt]) -> Result<usize> {
+        if self.checked_wire_reply(scope, body)? { return Ok(body.len()); }
         let [Stmt::Decl { binding, value }, rest @ ..] = body else { return Ok(0) };
         let Expr::Call { target: Target::Decode { slots, selector: None }, args, .. } = &value.value
             else { return Ok(0) };
+        if let Some(source) = analysis::local(&args[0]) {
+            let consumed = self.wire_exit(scope, source, *binding, slots, rest, false)?;
+            if consumed > 0 { return Ok(consumed); }
+        }
         if let Some(source) = analysis::local(&args[0])
             && self.edit_records(scope, scope.vars[&source], *binding, slots, rest)?
         {
@@ -620,15 +651,6 @@ impl Asm {
         self.store_words(words)
     }
 
-    fn store_words(&self, words: u32) -> Reg {
-        let first = self.top();
-        for _ in 0..words { self.reg(); }
-        let size = words * 32;
-        self.pair(first, size, SWAP);
-        self.pop_top(size);
-        first
-    }
-
     fn require_bits(&self, value: Reg, bits: u32) {
         if bits == 256 { return; }
         let mut limit = [0u8; 32];
@@ -639,39 +661,11 @@ impl Asm {
         self.require_top();
     }
 
-    fn validate_record_pair(&self, input: Reg, fields: &[Slot], trailing: &Slot) -> Result<Reg> {
-        let fail = self.label();
-        let done = self.label();
-        let valid = self.label();
-        self.load_word(input);
-        self.push_word(160);
-        self.op(LT);
-        self.branch_top(fail);
-        let length = self.read_words(input, 5);
-        self.expect_word(length + 32, 32);
-        self.expect_word(length + 64, 64);
-        let count = length + 128;
-        self.require_bits(count, 32);
-        let base = self.add(input, 160);
-        let last = self.bin(input, ADD, length);
-        let tail = self.copy(base);
-        self.dup(count, 32);
-        self.push_word(0);
-        self.op(EQ);
-        self.branch_top(done);
-        let row = self.walk_records(base, count, last, fields, None, fail);
-        self.set(tail, self.add(row, 32));
-        self.mark(done);
-        let end = self.add(last, 32);
-        self.decode_slot(trailing, self.add(input, 64), self.add(input, 96), tail, end)?;
-        self.branch(self.bin(tail, EQ, end), valid);
-        self.mark(fail);
-        self.pair(0, 0, REVERT);
-        self.mark(valid);
-        Ok(length)
+    pub(super) fn validate_records(&self, input: Reg, fields: &[Slot], materialize: bool) -> (Reg, Reg, Reg) {
+        self.validate_flat(input, fields, (!materialize).then_some(RecordOutput::Ignore), FlatInput::Unchecked)
     }
 
-    fn validate_records(&self, input: Reg, fields: &[Slot], materialize: bool) -> (Reg, Reg, Reg) {
+    fn validate_flat(&self, input: Reg, fields: &[Slot], terminal: Option<RecordOutput<'_>>, mode: FlatInput) -> (Reg, Reg, Reg) {
         let fail = self.label();
         let done = self.label();
         let valid = self.label();
@@ -682,12 +676,23 @@ impl Asm {
         let length = self.read_words(input, 3);
         self.expect_word(length + 32, 32);
         let count = length + 64;
-        if materialize { self.append(count, 32); }
-        self.dup(count, 32);
-        self.push_word(0);
-        self.op(EQ);
-        self.branch_top(done);
-        self.require_bits(count, 32);
+        if terminal.is_none() { self.append(count, 32); }
+        let single = mode == FlatInput::AlignedWithSingletonPath && matches!(terminal, Some(RecordOutput::Ignore))
+            && fields.iter().filter(|slot| slot.dynamic()).count() == 1;
+        if !single {
+            self.dup(count, 32);
+            self.push_word(0);
+            self.op(EQ);
+            self.branch_top(done);
+        }
+        if mode == FlatInput::Unchecked {
+            self.dup(length, 32);
+            self.push_word(32);
+            self.op(MOD);
+            self.push_word(0);
+            self.op(GT);
+            self.branch_top(fail);
+        }
         self.dup(input, 32);
         self.push_word(96);
         self.op(ADD);
@@ -696,7 +701,22 @@ impl Asm {
         self.op(ADD);
         let base = self.store_words(2);
         let end = base + 32;
-        let dest = materialize.then(|| {
+        if single {
+            let many = self.label();
+            self.dup(count, 32);
+            self.push_word(1);
+            self.op(GT);
+            self.branch_top(many);
+            self.dup(count, 32);
+            self.push_word(0);
+            self.op(EQ);
+            self.branch_top(done);
+            self.temporaries(|| self.validate_single_record(base, end, fields, RecordOutput::Ignore, fail));
+            self.jump(valid);
+            self.mark(many);
+        }
+        self.require_bits(count, 32);
+        let output = terminal.unwrap_or_else(|| {
             self.dup(count, 32);
             self.push_word(32);
             self.op(MUL);
@@ -709,10 +729,14 @@ impl Asm {
             self.branch_top(fail);
             let dest = self.copy(HP);
             self.reserve(size);
-            dest
+            RecordOutput::Materialize(dest)
         });
-        let row = self.walk_records(base, count, end, fields, dest, fail);
-        self.dup(row, 32);
+        let last = if matches!(output, RecordOutput::Ignore) {
+            self.validate_backwards(base, count, end, length, 64, fields, fail)
+        } else {
+            self.walk_records(base, count, end, fields, output, fail)
+        };
+        self.dup(last, 32);
         self.dup(end, 32);
         self.op(EQ);
         self.branch_top(valid);
@@ -724,7 +748,207 @@ impl Asm {
         (base, count, length)
     }
 
-    fn walk_records(&self, base: Reg, count: Reg, end: Reg, fields: &[Slot], dest: Option<Reg>, fail: Label) -> Reg {
+    fn require_padding(&self, row: Reg, len: Reg) {
+        self.load_word(row);
+        self.require_padding_top(len);
+    }
+
+    fn require_padding_top(&self, len: Reg) {
+        self.dup(len, 32);
+        self.push_word(1);
+        self.op(SUB);
+        self.push_word(31);
+        self.op(AND);
+        self.push_word(1);
+        self.op(ADD);
+        self.push_word(8);
+        self.op(MUL);
+        self.op(SHL);
+        self.push_word(0);
+        self.op(EQ);
+        self.require_top();
+    }
+
+    fn validate_backwards(&self, base: Reg, count: Reg, end: Reg, length: Reg, header: u32, fields: &[Slot], fail: Label) -> Reg {
+        let width = fields.len() as u32 * 32;
+        self.dup(length, 32);
+        self.push_word(header + 32 + width);
+        self.op(SUB);
+        self.dup(base, 32);
+        self.dup(count, 32);
+        self.push_word(32);
+        self.op(MUL);
+        self.op(ADD);
+        self.push_word(32);
+        self.op(SUB);
+        let limit = self.store_words(2);
+        let last = limit + 32;
+        self.dup(last, 32);
+        self.push_word(width + 32);
+        self.op(ADD);
+        self.dup(end, 32);
+        self.op(GT);
+        self.branch_top(fail);
+        let cursor = self.copy(last);
+        let next = self.label();
+        self.mark(next);
+        self.load_word(cursor);
+        self.dup(limit, 32);
+        self.op(GT);
+        self.branch_top(fail);
+        self.dup(base, 32);
+        self.load_word(cursor);
+        self.op(ADD);
+        let row = self.reg();
+        self.pair(row, 32, SWAP);
+        self.dup(row, 4);
+        self.push(&(width + 32).to_be_bytes());
+        self.op(DUP);
+        let head = self.store_words(fields.len() as u32 + 2) + 32;
+        let tails = self.check_head(head, fields);
+        let mut mask = [255; 32];
+        mask[31] = 224;
+        let mut len = head + width;
+        for (i, pair) in tails.windows(2).enumerate() {
+            self.require_bits(len, 32);
+            self.dup(len, 32);
+            self.push_word(if i == 0 { width + 63 } else { 63 });
+            self.op(ADD);
+            self.push(&mask);
+            self.op(AND);
+            if i != 0 {
+                self.dup(pair[0], 32);
+                self.op(ADD);
+            }
+            self.dup(pair[1], 32);
+            self.op(EQ);
+            self.require_top();
+            self.dup(row, 32);
+            self.dup(pair[1], 32);
+            self.op(ADD);
+            self.push_word(32);
+            self.op(SUB);
+            let ptr = self.take();
+            self.dup(ptr, 32);
+            self.push_word(32);
+            self.op(ADD);
+            self.dup(end, 32);
+            self.op(GT);
+            self.branch_top(fail);
+            let adjacent = self.read_words(ptr, 2);
+            self.dup(adjacent, 32);
+            self.require_padding_top(len);
+            len = adjacent + 32;
+        }
+        self.require_bits(len, 32);
+        self.require_padding(end, len);
+        self.dup(row, 32);
+        self.push_word(32);
+        self.op(SUB);
+        self.pair(end, 32, SWAP);
+        self.dup(row, 32);
+        self.op(SUB);
+        self.dup(len, 32);
+        self.push_word(if tails.len() == 1 { width + 31 } else { 31 });
+        self.op(ADD);
+        self.push(&mask);
+        self.op(AND);
+        if tails.len() > 1 {
+            self.dup(*tails.last().unwrap(), 32);
+            self.op(ADD);
+        }
+        self.op(EQ);
+        self.require_top();
+        self.dup(cursor, 32);
+        self.push_word(32);
+        self.op(SUB);
+        self.pair(cursor, 32, SWAP);
+        self.dup(base, 32);
+        self.op(GT);
+        self.branch_top(next);
+        last
+    }
+
+    fn record_head(&self, row: Reg, fields: &[Slot]) -> (Reg, Vec<Reg>) {
+        let head = self.read_words(row, fields.len() as u32 + 1);
+        (head, self.check_head(head, fields))
+    }
+
+    fn check_head(&self, head: Reg, fields: &[Slot]) -> Vec<Reg> {
+        let mut tails = Vec::new();
+        for (i, slot) in fields.iter().enumerate() {
+            let r = head + i as u32 * 32;
+            match slot {
+                Slot::Bytes | Slot::String => {
+                    if tails.is_empty() { self.expect_word(r, fields.len() as u32 * 32); }
+                    tails.push(r);
+                }
+                Slot::Address => self.require_bits(r, 160),
+                Slot::Bool => self.require_bits(r, 1),
+                Slot::Uint(n) => self.require_bits(r, *n),
+                Slot::Int(256) => (),
+                _ => unreachable!(),
+            }
+        }
+        tails
+    }
+
+    fn validate_single_record(&self, base: Reg, end: Reg, fields: &[Slot], output: RecordOutput<'_>, fail: Label) {
+        let width = fields.len() as u32 * 32;
+        self.dup(base, 32);
+        self.push_word(32 + width);
+        self.op(ADD);
+        self.dup(end, 32);
+        self.op(GT);
+        self.branch_top(fail);
+        let offset = self.read_words(base, fields.len() as u32 + 2);
+        self.expect_word(offset, 32);
+        let head = offset + 32;
+        let tails = self.check_head(head, fields);
+        let mut len = head + width;
+        let mut last = base;
+        let mut values = std::array::from_fn::<_, 16, _>(|i| head + i as u32 * 32);
+        for i in 0..tails.len() {
+            values[((tails[i] - head) / 32) as usize] = len;
+            self.require_bits(len, 32);
+            self.dup(last, 32);
+            self.dup(len, 32);
+            self.push_word(if i == 0 { width + 63 } else { 63 });
+            self.op(ADD);
+            let mut mask = [255; 32];
+            mask[31] = 224;
+            self.push(&mask);
+            self.op(AND);
+            self.op(ADD);
+            if let Some(&next) = tails.get(i + 1) {
+                last = self.take();
+                self.dup(last, 32);
+                self.dup(base, 32);
+                self.op(SUB);
+                self.dup(next, 32);
+                self.op(EQ);
+                self.require_top();
+                self.dup(last, 32);
+                self.push_word(32);
+                self.op(ADD);
+                self.dup(end, 32);
+                self.op(GT);
+                self.branch_top(fail);
+                let adjacent = self.read_words(last, 2);
+                self.dup(adjacent, 32);
+                self.require_padding_top(len);
+                len = adjacent + 32;
+            } else {
+                self.dup(end, 32);
+                self.op(EQ);
+                self.require_top();
+                self.require_padding(end, len);
+            }
+        }
+        self.sum_record(output, &values);
+    }
+
+    fn walk_records(&self, base: Reg, count: Reg, end: Reg, fields: &[Slot], output: RecordOutput<'_>, fail: Label) -> Reg {
         let width = fields.len() as u32 * 32;
         let next = self.label();
         self.dup(base, 32);
@@ -748,23 +972,19 @@ impl Asm {
         self.dup(end, 32);
         self.op(GT);
         self.branch_top(fail);
-        let head = self.read_words(row, fields.len() as u32 + 1);
-        let mut tails = Vec::new();
-        for (i, slot) in fields.iter().enumerate() {
-            let r = head + i as u32 * 32;
-            match slot {
-                Slot::Bytes | Slot::String => {
-                    if tails.is_empty() { self.expect_word(r, width); }
-                    tails.push(r);
-                }
-                Slot::Address => self.require_bits(r, 160),
-                Slot::Bool => self.require_bits(r, 1),
-                Slot::Uint(n) => self.require_bits(r, *n),
-                Slot::Int(256) => (),
-                _ => unreachable!(),
-            }
+        let (head, tails) = self.record_head(row, fields);
+        if let RecordOutput::Increment { field, amount } = output {
+            let offset = field as u32 * 32;
+            let target = if offset == 0 { row } else { self.add(row, offset) };
+            self.dup(head + offset, 32);
+            self.push_word(amount);
+            self.op(ADD);
+            self.dup(target, 4);
+            self.push(&32u32.to_be_bytes());
+            self.op(SWAP);
+            self.pop_top(32);
         }
-        if let Some(out) = dest {
+        if let RecordOutput::Materialize(out) = output {
             self.write(out, HP, 32);
             self.dup(out, 32);
             self.push_word(32);
@@ -786,27 +1006,10 @@ impl Asm {
             }
             self.bump(width + 32);
         }
-        let original = (tails.len() > 1).then(|| self.copy(row));
-        for (i, offset) in tails.into_iter().enumerate() {
-            let len = if i == 0 {
-                head + width
-            } else {
-                self.dup(row, 32);
-                self.push_word(32);
-                self.op(ADD);
-                let ptr = self.take();
-                self.dup(ptr, 32);
-                self.dup(end, 32);
-                self.op(GT);
-                self.branch_top(fail);
-                self.dup(ptr, 32);
-                self.dup(original.unwrap(), 32);
-                self.op(SUB);
-                self.dup(offset, 32);
-                self.op(EQ);
-                self.require_top();
-                self.length(ptr)
-            };
+        let mut len = head + width;
+        let mut values = std::array::from_fn::<_, 16, _>(|i| head + i as u32 * 32);
+        for (i, &offset) in tails.iter().enumerate() {
+            values[((offset - head) / 32) as usize] = len;
             self.require_bits(len, 32);
             self.dup(row, 32);
             self.dup(len, 32);
@@ -828,24 +1031,35 @@ impl Asm {
                 self.pop_top(32);
             }
             self.dup(row, 32);
+            if i + 1 < tails.len() {
+                self.push_word(32);
+                self.op(ADD);
+            }
             self.dup(end, 32);
             self.op(GT);
             self.branch_top(fail);
-            self.load_word(row);
-            self.dup(len, 32);
-            self.push_word(1);
-            self.op(SUB);
-            self.push_word(31);
-            self.op(AND);
-            self.push_word(1);
-            self.op(ADD);
-            self.push_word(8);
-            self.op(MUL);
-            self.op(SHL);
-            self.push_word(0);
-            self.op(EQ);
-            self.require_top();
+            if let Some(&next_offset) = tails.get(i + 1) {
+                self.dup(len, 32);
+                self.push_word(if i == 0 { width + 63 } else { 63 });
+                self.op(ADD);
+                self.push(&mask);
+                self.op(AND);
+                if i != 0 {
+                    self.dup(offset, 32);
+                    self.op(ADD);
+                }
+                self.dup(next_offset, 32);
+                self.op(EQ);
+                self.require_top();
+                let adjacent = self.read_words(row, 2);
+                self.dup(adjacent, 32);
+                self.require_padding_top(len);
+                len = adjacent + 32;
+            } else {
+                self.require_padding(row, len);
+            }
         }
+        self.sum_record(output, &values);
         self.dup(cursor, 32);
         self.push_word(32);
         self.op(ADD);
@@ -854,5 +1068,28 @@ impl Asm {
         self.op(LT);
         self.branch_top(next);
         row
+    }
+
+    fn sum_record(&self, output: RecordOutput<'_>, values: &[Reg; 16]) {
+        if let RecordOutput::Sum { total, columns, selected } = output {
+            let skip = selected.map(|(slot, wanted)| {
+                let skip = self.label();
+                let add = self.label();
+                self.dup(slot, 32);
+                self.dup(wanted, 32);
+                self.op(EQ);
+                self.branch_top(add);
+                self.jump(skip);
+                self.mark(add);
+                skip
+            });
+            self.dup(total, 32);
+            for &column in columns {
+                self.dup(values[column], 32);
+                self.op(ADD);
+            }
+            self.store(total);
+            if let Some(skip) = skip { self.mark(skip); }
+        }
     }
 }

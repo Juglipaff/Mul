@@ -21,6 +21,7 @@ fn trim(body: &mut Block) -> Flow {
             break;
         }
     }
+    fold_increments(body);
     flow
 }
 
@@ -74,11 +75,79 @@ fn same_scalar(a: &Value, b: &Value) -> bool {
     match (&a.value, &b.value) {
         (Expr::Local(x), Expr::Local(y)) => x == y,
         (Expr::Constant(x), Expr::Constant(y)) => x == y,
+        (Expr::Call { target: Target::Builtin(Builtin::CallValue), .. },
+         Expr::Call { target: Target::Builtin(Builtin::CallValue), .. }) => true,
         (Expr::Binary { op, left, right, check_divisor },
          Expr::Binary { op: other, left: x, right: y, check_divisor: check }) =>
             op == other && check_divisor == check && same_scalar(left,x) && same_scalar(right,y),
         _ => false,
     }
+}
+
+fn increment(stmt: &Stmt) -> Option<(Local, &Value)> {
+    let Stmt::Assign { target, value } = stmt else { return None };
+    let id = analysis::local(target)?;
+    let Expr::Binary { op: Token::Plus, left, right, .. } = &value.value else { return None };
+    (value.ty == Ty::Uint && analysis::local(left) == Some(id)
+        && !analysis::references(right, id)).then_some((id, right))
+}
+
+fn same_increment(first: &Stmt, next: &Stmt) -> bool {
+    match (increment(first), increment(next)) {
+        (Some((x, a)), Some((y, b))) => x == y && same_scalar(a, b),
+        _ => false,
+    }
+}
+
+fn repeatable(first: &Stmt, next: &Stmt) -> bool {
+    if let Some((_, delta)) = increment(first) {
+        return matches!(delta.value, Expr::Binary { .. }) && same_increment(first, next);
+    }
+    fn branch(stmt: &Stmt) -> Option<(&Value, &Stmt, &Stmt)> {
+        let Stmt::If { condition, then_body, else_branch: Some(other) } = stmt else { return None };
+        let Stmt::Block(no) = other.as_ref() else { return None };
+        let ([a], [b]) = (then_body.as_slice(), no.as_slice()) else { return None };
+        let (id, _) = increment(a)?;
+        (increment(b)?.0 == id && !analysis::references(condition, id)).then_some((condition, a, b))
+    }
+    match (branch(first), branch(next)) {
+        (Some((a, yes, no)), Some((b, y, n))) =>
+            same_scalar(a, b) && same_increment(yes, y) && same_increment(no, n),
+        _ => false,
+    }
+}
+
+fn scale_increment(stmt: &mut Stmt, count: usize) {
+    match stmt {
+        Stmt::If { then_body, else_branch: Some(other), .. } => {
+            scale_increment(&mut then_body[0], count);
+            if let Stmt::Block(no) = other.as_mut() { scale_increment(&mut no[0], count); }
+        }
+        Stmt::Assign { value, .. } => {
+            let Expr::Binary { right, .. } = &mut value.value else { unreachable!() };
+            let mut bytes = vec![0; 32];
+            bytes[24..].copy_from_slice(&(count as u64).to_be_bytes());
+            let factor = Value { ty: Ty::Uint, value: Expr::Constant(bytes), origin: None };
+            right.value = Expr::Binary {
+                op: Token::Star, left: right.clone(), right: Box::new(factor), check_divisor: false,
+            };
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn fold_increments(body: &mut Block) {
+    let mut i = 0;
+    let mut kept = 0;
+    while i < body.len() {
+        let mut end = i + 1;
+        while end < body.len() && repeatable(&body[i], &body[end]) { end += 1; }
+        if end > i + 1 { scale_increment(&mut body[i], end - i); }
+        if kept != i { body.swap(kept, i); }
+        kept += 1;
+        i = end;
+    }
+    body.truncate(kept);
 }
 
 fn forward_slice_width(push: &mut Value, id: Local, value: &Value) -> bool {
@@ -120,6 +189,22 @@ fn forward_scalar(stmt: &mut Stmt, id: Local, value: &Value) -> bool {
         Stmt::Return(values) if values.len() == 1 => &mut values[0],
         _ => return false,
     };
+    if value.ty == Ty::Bytes && analysis::local(value).is_some()
+        && let Expr::Call { target: Target::Decode { .. }, args, .. } = &mut consumer.value
+        && analysis::local(&args[0]) == Some(id)
+    {
+        args[0] = value.clone();
+        return true;
+    }
+    if value.ty == Ty::Bytes
+        && let Expr::Cast { value: operand, .. } = &value.value
+        && let Expr::Cast { value: input, .. } = &consumer.value
+        && analysis::local(input) == Some(id) && operand.ty == consumer.ty
+        && values::width(&operand.ty).is_some()
+    {
+        *consumer = operand.as_ref().clone();
+        return true;
+    }
     substitute_first(consumer, id, value)
 }
 
@@ -207,7 +292,9 @@ impl Sweep<'_> {
                 && matches!(args[2].value,Expr::Local(id) if id==*binding)
                 && !args[..2].iter().any(|arg| analysis::references(arg, *binding))
                 && (matches!(value.value,Expr::Constant(_)) ||
-                    (abi_fold::layout(value).is_some() && args[..2].iter().all(|arg|
+                    ((abi_fold::layout(value).is_some() ||
+                        matches!(value.value, Expr::Call { target: Target::Builtin(Builtin::Slice), .. }))
+                        && args[..2].iter().all(|arg|
                         matches!(arg.value,Expr::Constant(_) | Expr::Local(_)))))
             {
                 args[2] = value.clone();

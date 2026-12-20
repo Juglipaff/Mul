@@ -82,7 +82,9 @@ impl Generator<'_> {
         self.stack(scope, left, 32, base)?;
         self.stack(scope, right, 32, base + 32)?;
         if check_divisor { self.guard_divisor(base + 32); }
-        if matches!(op, Shl | Shr) {
+        if matches!(op, Shl | Shr)
+            && !matches!(&right.value, Expr::Constant(bytes) if bytes.iter().rev().skip(1).all(|&b| b == 0))
+        {
             a.push_word(255);
             a.op(AND);
         }

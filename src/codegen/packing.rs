@@ -101,30 +101,476 @@ impl<'a> RecordLoop<'a> {
     }
 }
 
+struct SelectedTails<'a> {
+    lanes: Vec<(Local, u32)>,
+    count: Local,
+    index: Local,
+    filter: Option<(u32, u32)>,
+    data: &'a [u8],
+    start: Local,
+    length: Value,
+    fields: Vec<Value>,
+    tail: usize,
+    selector: Option<[u8; 4]>,
+    op: u8,
+    hash: bool,
+}
+
+fn skipped_residue(value: &Value, id: Local) -> Option<(u32,u32)> {
+    let Expr::Binary { op: Token::EqEq, left, right, .. } = &value.value else { return None };
+    let residue = number(literal(right)?)? as u32;
+    let Expr::Binary { op: Token::Percent, left, right, .. } = &left.value else { return None };
+    let period = number(literal(right)?)? as u32;
+    (analysis::local(left) == Some(id) && period >= 2 && residue < period).then_some((period, residue))
+}
+
+impl<'a> SelectedTails<'a> {
+    fn parse(body: &'a [Stmt]) -> Option<Self> {
+        let pos = body.iter().position(|s| matches!(s,Stmt::While(_)))?;
+        let prefix = &body[..pos];
+        let [Stmt::While(loop_body), rest @ ..] = &body[pos..] else { return None };
+        let normalized = filtered_append(loop_body);
+        let body = normalized.as_ref().unwrap_or(loop_body);
+        let RecordLoop { at, id, fields, mut steps } = RecordLoop::parse(&Scope::default(),prefix,body)?;
+        if at != steps.len() || !matches!(steps.get(1),Some(Stmt::Assign { .. })) { return None; }
+        let Stmt::Decl { binding: index, .. } = prefix.last()? else { return None };
+        let filter = if let Some(Stmt::If { condition, then_body, else_branch: None }) = steps.last()
+            && matches!(then_body.as_slice(), [Stmt::Continue])
+        {
+            let filter = skipped_residue(condition, *index)?;
+            steps.pop();
+            Some(filter)
+        } else { None };
+        let count = batch_count(prefix,&steps)?;
+        let (plan, hash) = if let Some(plan) = VariableRecord::parse(fields,rest,id) {
+            if plan.guard.is_some() { return None; }
+            (plan,false)
+        } else {
+            let [last] = rest else { return None };
+            let (result, op) = exit(last)?;
+            let Expr::Cast { value, .. } = &result.value else { return None };
+            if result.ty != Ty::Uint { return None; }
+            let Expr::Call { target: Target::Builtin(Builtin::Keccak), args, .. } = &value.value else { return None };
+            let Expr::Call { target: Target::Encode { slots, selector }, args, .. } = &args[0].value else { return None };
+            let [Slot::Array(elem, None)] = slots.as_slice() else { return None };
+            let Slot::Tuple(slots) = elem.as_ref() else { return None };
+            if analysis::local(&args[0]) != Some(id) { return None; }
+            (VariableRecord::from_fields(fields, slots, *selector, Destination::Exit(op))?, true)
+        };
+        let Destination::Exit(op) = plan.destination else { return None };
+        if plan.multiple || fields.len() > 32 { return None; }
+        let start = analysis::local(plan.from)?;
+        let facts = SliceFacts { prefix, steps: &steps };
+        let data = prefix.iter().find_map(|stmt| match stmt {
+            Stmt::Decl { binding, value } if *binding == plan.source => literal(value),
+            _ => None,
+        })?;
+        if data.len() > 65536 { return None; }
+        let mut lanes = Vec::new();
+        for stmt in prefix {
+            let Stmt::Decl { binding, value } = stmt else { return None };
+            if [id,*index,plan.source].contains(binding) { continue; }
+            lanes.push((*binding,input_byte(value)?));
+        }
+        if ![count,start].iter().all(|id| lanes.iter().any(|(key,_)| key == id)) { return None; }
+        let mut replacements = Vec::new();
+        for stmt in &steps[2..] {
+            let checked = facts.checked_step(stmt);
+            let Stmt::Decl { binding, value } = checked.as_ref().unwrap_or(stmt) else { return None };
+            if !mutation::scalar(value) { return None; }
+            let mut value = value.clone();
+            substitute(&mut value,&replacements);
+            let mut nodes = 0;
+            analysis::visit(&value, &mut |_| nodes += 1);
+            if nodes > 48 { return None; }
+            replacements.push((*binding,value));
+        }
+        let mut fields = fields.to_vec();
+        let mut length = plan.len.clone();
+        if let Expr::Binary { op: Token::Minus, right, .. } = &mut length.value
+            && let Expr::Binary { op: Token::Percent, right, check_divisor, .. } = &mut right.value
+            && facts.positive_sum(right)
+        {
+            *check_divisor = false;
+        }
+        for (i,field) in fields.iter_mut().enumerate() {
+            let value = if i == plan.bytes { &mut length } else { field };
+            substitute(value,&replacements);
+            let mut valid = mutation::scalar(value);
+            let mut nodes = 0;
+            analysis::visit(value, &mut |v| {
+                nodes += 1;
+                if let Expr::Local(id) = v {
+                    valid &= id == index || lanes.iter().any(|(key,_)| key == id);
+                }
+            });
+            if !valid || nodes > 64 { return None; }
+        }
+        Some(Self { lanes, count, index: *index, filter, data, start, length, fields,
+            tail: plan.bytes, selector: plan.selector, op, hash })
+    }
+
+    fn width(&self) -> u32 {
+        self.fields.len() as u32 * 32
+    }
+
+    fn header(&self, a: &Asm) {
+        if let Some(sig) = self.selector { a.push(&sig); }
+        a.push_word(32);
+    }
+
+    fn finish(&self, a: &Asm, start: u32, length: Reg) {
+        if self.hash {
+            a.push(&start.to_be_bytes());
+            a.dup(length,4);
+            a.op(SHA3);
+        } else {
+            a.push_length(length);
+            a.pair(start-4,4,SWAP);
+        }
+    }
+}
+
 impl Generator<'_> {
+    pub(in crate::codegen) fn single_tail_entry(&self, body: &[Stmt]) -> Result<bool> {
+        if let Some(plan) = ConsecutiveEntry::parse(body) {
+            self.consecutive_entry(plan)?;
+            return Ok(true);
+        }
+        self.guarded_single_tail(body,None)
+    }
+
+    pub(in crate::codegen) fn supports_single_tail(body: &[Stmt]) -> bool {
+        SelectedTails::parse(body).is_some()
+    }
+
+    pub(in crate::codegen) fn guarded_single_tail(
+        &self, body: &[Stmt], guard: Option<(&Value, &Value, Label)>,
+    ) -> Result<bool> {
+        let Some(plan) = SelectedTails::parse(body) else { return Ok(false) };
+        let a = &self.a;
+        let raw = a.peak();
+        let select = |top: Option<u32>, end: Reg| -> Result<()> {
+            let Some((selector,encoded,fallback)) = guard else { return Ok(()) };
+            let selected = a.label();
+            let scope = Scope::default();
+            self.stack(&scope,selector,32,0)?;
+            self.stack(&scope,encoded,32,32)?;
+            a.op(EQ);
+            a.branch_top(selected);
+            if let Some(top) = top {
+                a.pair(raw,top-raw,POP);
+            } else {
+                a.dup(end,32);
+                a.push_word(raw-32);
+                a.op(SUB);
+                a.pair(SCRATCH,32,SWAP);
+                a.push(&raw.to_be_bytes());
+                a.dup(SCRATCH,4);
+                a.op(POP);
+            }
+            a.jump(fallback);
+            a.mark(selected);
+            Ok(())
+        };
+        let mut scope = Scope::default();
+        let header = if plan.selector.is_some() { 68u32 } else { 64 };
+        let count_byte = plan.lanes.iter().find(|(id,_)| *id == plan.count).unwrap().1;
+        let live = a.label();
+        a.op(CALLVALUE);
+        if matches!(plan.filter,Some((_,1))) {
+            a.push_word(1);
+            a.push(&[0;31]);
+            a.pair(raw+count_byte,1,DUP);
+            a.op(LT);
+        } else {
+            a.pair(raw+count_byte,1,DUP);
+        }
+        a.branch_top(live);
+        let empty = if let Some((selector, encoded, fallback)) = guard
+            && let Expr::Binary { op: Token::Shr, left, right, .. } = &selector.value
+            && matches!(left.value, Expr::Call { target: Target::Builtin(Builtin::CallValue), .. })
+            && literal(right).and_then(number).is_some_and(|shift| shift < 256)
+        {
+            let selected = a.label();
+            self.stack(&scope, right, 32, 32)?;
+            a.op(SHR);
+            self.stack(&scope, encoded, 32, 32)?;
+            a.op(EQ);
+            a.branch_top(selected);
+            a.jump(fallback);
+            a.mark(selected);
+            raw
+        } else {
+            select(Some(raw+32),0)?;
+            raw+32
+        };
+        if !plan.hash { a.push(&header.to_le_bytes()); }
+        plan.header(a);
+        a.push_word(0);
+        if plan.hash {
+            a.pair(empty,header,SHA3);
+            a.pair(empty+header,32,plan.op);
+        } else {
+            a.pair(empty,header+4,plan.op);
+        }
+        a.mark(live);
+        let data = raw + 32;
+        a.push(plan.data);
+        let mut top = data + plan.data.len() as u32;
+        for &(id,lane) in &plan.lanes {
+            a.push(&[0;31]);
+            a.pair(raw+lane,1,DUP);
+            scope.vars.insert(id,top);
+            top += 32;
+        }
+        let count = scope.vars[&plan.count];
+        let start = scope.vars[&plan.start];
+        if plan.data.len() < 255 {
+            a.dup(start,32);
+            a.push_word(plan.data.len() as u32+1);
+            a.op(LT);
+            a.require_top();
+        }
+        a.dup(start,32);
+        a.push_word(data);
+        a.op(ADD);
+        let ptr = top;
+        a.push_word(plan.data.len() as u32+1);
+        a.dup(start,32);
+        a.op(SUB);
+        let limit = top+32;
+        top += 64;
+        if plan.filter.is_none() {
+            let many = a.label();
+            a.push_word(1);
+            a.dup(count,32);
+            a.op(LT);
+            a.branch_top(many);
+            scope.vars.insert(plan.index,count);
+            self.stack(&scope,&plan.length,32,0)?;
+            let len = top;
+            a.dup(len,32);
+            a.dup(limit,32);
+            a.op(LT);
+            a.require_top();
+            select(Some(len+32),0)?;
+            a.push_word(0);
+            a.dup(len,32);
+            a.op(SUB);
+            a.push_word(31);
+            a.op(AND);
+            let pad = len+32;
+            a.dup(len,32);
+            a.dup(pad,32);
+            a.op(ADD);
+            a.push_word(header + 64 + plan.width());
+            a.op(ADD);
+            let length = pad+32;
+            a.dup(length,32);
+            a.push_word(4);
+            a.op(ADD);
+            let total = length+32;
+            let out = total+32;
+            if plan.hash { a.push(&[0;4]); } else { a.push_length(length); }
+            plan.header(a);
+            a.push_word(1);
+            a.push_word(32);
+            self.single_tail_row(&scope,&plan,ptr,len,pad)?;
+            if plan.hash {
+                a.push(&(out+4).to_be_bytes());
+                a.dup(length,4);
+                a.op(SHA3);
+                a.pair(SCRATCH,32,SWAP);
+                a.pair(SCRATCH,32,plan.op);
+            } else {
+                a.push(&out.to_be_bytes());
+                a.dup(total,4);
+                a.op(plan.op);
+            }
+            a.mark(many);
+        }
+        let selected = if let Some((period,residue)) = plan.filter {
+            a.dup(count,32);
+            a.dup(count,32);
+            if residue != 0 { a.push_word(period-residue); a.op(ADD); }
+            a.push_word(period);
+            a.op(DIV);
+            a.op(SUB);
+            top += 32;
+            top-32
+        } else { count };
+        let index = top;
+        scope.vars.insert(plan.index,index);
+        let len = index+32;
+        let pad = len+32;
+        let cursor = pad+32;
+        let size = cursor+32;
+        let end = size+32;
+        let out = end+32;
+        let base = out + 4 + header;
+        a.push_word(if matches!(plan.filter,Some((_,1))) { 2 } else { 1 });
+        a.push(&[0;64]);
+        a.push_word(base);
+        a.dup(selected,32);
+        a.push_word(32);
+        a.op(MUL);
+        a.dup(size,32);
+        a.push_word(base);
+        a.op(ADD);
+        a.push(&[0;4]);
+        plan.header(a);
+        a.dup(selected,32);
+        let small = a.label();
+        let ready = a.label();
+        a.dup(end,32);
+        a.push_word(base*2+1);
+        a.op(LT);
+        a.branch_top(small);
+        let fill = a.label();
+        a.mark(fill);
+        a.dup(len,32);
+        a.push_word(1);
+        a.op(ADD);
+        a.pair(len,32,SWAP);
+        a.dup(len,32);
+        a.dup(selected,32);
+        a.op(LT);
+        a.branch_top(fill);
+        a.push_word(0);
+        a.pair(len,32,SWAP);
+        a.dup(end,4);
+        a.push(&32u32.to_be_bytes());
+        a.op(POP);
+        a.jump(ready);
+        a.mark(small);
+        a.push(&0u32.to_be_bytes());
+        a.dup(size,4);
+        a.op(DUP);
+        a.jump(ready);
+        let head = a.label();
+        let skip = a.label();
+        a.mark(head);
+        a.dup(index,32);
+        a.push_word(1);
+        a.op(ADD);
+        a.pair(index,32,SWAP);
+        let drop_word = || {
+            a.dup(end,4);
+            a.push(&32u32.to_be_bytes());
+            a.op(POP);
+        };
+        drop_word();
+        if let Some((period,residue)) = plan.filter {
+            a.dup(index,32);
+            a.push_word(period);
+            a.op(MOD);
+            a.push_word(residue);
+            a.op(EQ);
+            a.branch_top(skip);
+        }
+        a.mark(ready);
+        self.stack(&scope,&plan.length,32,0)?;
+        a.pair(len,32,SWAP);
+        drop_word();
+        a.dup(len,32);
+        a.dup(limit,32);
+        a.op(LT);
+        a.require_top();
+        a.push_word(0);
+        a.dup(len,32);
+        a.op(SUB);
+        a.push_word(31);
+        a.op(AND);
+        a.pair(pad,32,SWAP);
+        drop_word();
+        a.dup(end,32);
+        a.push_word(base);
+        a.op(SUB);
+        a.dup(cursor,4);
+        a.push(&32u32.to_be_bytes());
+        a.op(SWAP);
+        a.dup(cursor,32);
+        a.push_word(32);
+        a.op(ADD);
+        a.pair(cursor,32,SWAP);
+        a.dup(end,4);
+        a.push(&64u32.to_be_bytes());
+        a.op(POP);
+        self.single_tail_row(&scope,&plan,ptr,len,pad)?;
+        a.dup(end,32);
+        a.dup(len,32);
+        a.op(ADD);
+        a.dup(pad,32);
+        a.op(ADD);
+        a.push_word(plan.width()+32);
+        a.op(ADD);
+        a.pair(end,32,SWAP);
+        drop_word();
+        a.mark(skip);
+        a.dup(index,32);
+        a.dup(count,32);
+        a.op(LT);
+        a.branch_top(head);
+        select(None,end)?;
+        a.dup(end,32);
+        a.push_word(out+4);
+        a.op(SUB);
+        a.pair(SCRATCH,32,SWAP);
+        plan.finish(a,out+4,SCRATCH);
+        if plan.hash {
+            a.pair(SCRATCH,32,SWAP);
+            a.pair(SCRATCH,32,plan.op);
+        } else {
+            a.dup(end,32);
+            a.push_word(out);
+            a.op(SUB);
+            a.pair(SCRATCH,32,SWAP);
+            a.push(&out.to_be_bytes());
+            a.dup(SCRATCH,4);
+            a.op(plan.op);
+        }
+        Ok(true)
+    }
+
+    fn single_tail_row(&self, scope: &Scope, plan: &SelectedTails<'_>, ptr: Reg, len: Reg, pad: Reg) -> Result<()> {
+        for (i,field) in plan.fields.iter().enumerate() {
+            if i == plan.tail { self.a.push_word(plan.width()); }
+            else { self.stack(scope,field,32,32*i as u32)?; }
+        }
+        self.a.emit_record_tail(ptr,len,pad);
+        Ok(())
+    }
+
     pub(in crate::codegen) fn pack_loop(&self, scope: &Scope, prefix: &[Stmt], body: &Block, rest: &[Stmt]) -> Result<bool> {
         let normalized = filtered_append(body);
         let body = normalized.as_ref().unwrap_or(body);
         let Some(RecordLoop { at, id, fields, steps }) = RecordLoop::parse(scope, prefix, body) else {
             return Ok(false);
         };
+        let exact_count = if at > 0 { batch_count(prefix, &steps) } else { None };
+        if let Some(count) = exact_count
+            && let Some(plan) = VariableRecord::snapshots(fields, rest, id)
+        {
+            self.variable_batch(scope, prefix, steps, at, plan, Some(count))?;
+            return Ok(true);
+        }
         if let Some(plan) = VariableRecord::parse(fields, rest, id) {
-            let count = plan.guard.is_none().then(|| batch_count(prefix, &steps)).flatten();
+            let count = exact_count.filter(|_| plan.guard.is_none());
             if plan.multiple && plan.native.is_some() { return Ok(false); }
             if let Some(count) = count
-                && self.consecutive_slices(scope, &steps, at, &plan, count)
+                && self.consecutive_slices(scope, prefix, &steps, at, &plan, count)
             {
                 return Ok(true);
             }
-            self.variable_batch(scope, steps, at, plan, count)?;
+            self.variable_batch(scope, prefix, steps, at, plan, count)?;
             return Ok(true);
         }
         let mut tail = rest.to_vec();
         let Some((elem, selector)) = consumer(&mut tail, id) else { return Ok(false) };
         let Slot::Tuple(slots) = &elem else { return Ok(false) };
         if let Some(plan) = VariableRecord::from_fields(fields, slots, selector, Destination::Bytes(id, &tail)) {
-            let count = batch_count(prefix, &steps);
-            self.variable_batch(scope, steps, at, plan, count)?;
+            self.variable_batch(scope, prefix, steps, at, plan, exact_count)?;
             return Ok(true);
         }
         let mut resolved = fields.to_vec();
@@ -225,6 +671,12 @@ enum Destination<'a> {
     Bytes(Local, &'a Block),
 }
 
+struct RecordEdit<'a> {
+    index: &'a Value,
+    offset: u32,
+    replacement: &'a Value,
+}
+
 struct VariableRecord<'a> {
     fields: &'a [Value],
     bytes: usize,
@@ -235,6 +687,7 @@ struct VariableRecord<'a> {
     checked: bool,
     selector: Option<[u8; 4]>,
     destination: Destination<'a>,
+    edit: Option<RecordEdit<'a>>,
     guard: Option<&'a Value>,
     native: Option<(&'a Value, u8)>,
     rest: &'a [Stmt],
@@ -249,6 +702,41 @@ fn exit(stmt: &Stmt) -> Option<(&Value, u8)> {
 }
 
 impl<'a> VariableRecord<'a> {
+    fn snapshots(fields: &'a [Value], rest: &'a [Stmt], id: Local) -> Option<Self> {
+        let [Stmt::Decl { binding, value: before }, Stmt::Assign { target, value }, last] = rest
+            else { return None };
+        let (output, op) = exit(last)?;
+        let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &output.value
+            else { return None };
+        let [old, after] = args.as_slice() else { return None };
+        if analysis::local(old) != Some(*binding) { return None; }
+        let Expr::Call { target: Target::Encode { slots, selector }, args, .. } = &before.value
+            else { return None };
+        let Expr::Call { target: Target::Encode { slots: next, selector: sig }, args: inputs, .. } =
+            &after.value else { return None };
+        if slots != next || selector != sig || analysis::local(&args[0]) != Some(id)
+            || analysis::local(&inputs[0]) != Some(id) { return None; }
+        let [Slot::Array(elem, None)] = slots.as_slice() else { return None };
+        let Slot::Tuple(slots) = elem.as_ref() else { return None };
+        let Expr::Field { base, index: field } = &target.value else { return None };
+        let Expr::Index { base, index, .. } = &base.value else { return None };
+        if analysis::local(base) != Some(id) { return None; }
+        for input in [index.as_ref(), value] {
+            if !expressions::stackable(input) || references(input, id) || references(input, *binding) {
+                return None;
+            }
+        }
+        match slots.get(*field)? {
+            Slot::Uint(256) | Slot::Int(256) | Slot::Address | Slot::Bool => (),
+            Slot::Uint(bits) if fits_unsigned(value, *bits) => (),
+            _ => return None,
+        }
+        let mut plan = Self::from_fields(fields, slots, *selector, Destination::Exit(op))?;
+        let offset = u32::try_from(*field).ok()?.checked_mul(32)?;
+        plan.edit = Some(RecordEdit { index, offset, replacement: value });
+        Some(plan)
+    }
+
     fn parse(fields: &'a [Value], rest: &'a [Stmt], id: Local) -> Option<Self> {
         let (first, mut rest) = rest.split_first()?;
         let mut guard = None;
@@ -317,7 +805,7 @@ impl<'a> VariableRecord<'a> {
         Some(Self {
             fields, bytes, multiple, source: analysis::local(base)?, from, len,
             checked: !matches!(checks, Checks::Proven), selector, destination,
-            guard: None, native: None, rest: &[],
+            guard: None, native: None, rest: &[], edit: None,
         })
     }
 }
@@ -327,6 +815,146 @@ fn fits_unsigned(value: &Value, bits: u32) -> bool {
         bytes.len() == 32 && bytes[..32 - bits as usize / 8].iter().all(|b| *b == 0));
     fits(value) || matches!(&value.value, Expr::Binary { op: Token::BitAnd, left, right, .. }
         if fits(left) || fits(right))
+}
+
+struct SliceFacts<'a> {
+    prefix: &'a [Stmt],
+    steps: &'a [Stmt],
+}
+
+impl SliceFacts<'_> {
+    fn initializer(&self, id: Local) -> Option<&Value> {
+        let (at, init) = self.prefix.iter().enumerate().rev().find_map(|(at, stmt)| match stmt {
+            Stmt::Decl { binding, value } if *binding == id => Some((at, value)),
+            _ => None,
+        })?;
+        let reassigned = |v: &Value, write: bool| write && references(v, id);
+        if analysis::any_value(&self.prefix[at + 1..], &reassigned)
+            || analysis::any_value(self.steps, &reassigned) { return None; }
+        Some(init)
+    }
+
+    fn unsigned_bound(value: &Value) -> Option<u32> {
+        if value.ty != Ty::Uint { return None; }
+        let number32 = |v: &Value| literal(v).and_then(number).map(|n| n as u32);
+        match &value.value {
+            Expr::Binary { op: Token::BitAnd, left, right, .. } =>
+                number32(left).or_else(|| number32(right)),
+            Expr::Binary { op: Token::Percent, right, .. } => number32(right)?.checked_sub(1),
+            _ => number32(value),
+        }
+    }
+
+    fn indexed_start_bound(&self, start: &Value) -> Option<u32> {
+        let [_, Stmt::Assign { target, .. }] = self.steps else { return None };
+        let index = analysis::local(target)?;
+        let Expr::Binary { op: Token::Plus, left, right, .. } = &start.value else { return None };
+        let seed = if analysis::local(left) == Some(index) { right }
+            else if analysis::local(right) == Some(index) { left }
+            else { return None };
+        let base = self.initializer(analysis::local(seed)?)?;
+        let limit = self.initializer(batch_count(self.prefix, self.steps)?)?;
+        Self::unsigned_bound(base)?.checked_add(Self::unsigned_bound(limit)?)
+    }
+
+    fn slice_limit(&self, source: Local, from: &Value) -> Option<u32> {
+        let size = u32::try_from(literal(self.initializer(source)?)?.len()).ok()?;
+        let start = analysis::local(from).and_then(|id| self.initializer(id)).unwrap_or(from);
+        let bound = Self::unsigned_bound(start).or_else(|| self.indexed_start_bound(start))
+            .or_else(|| self.loop_index_bound(from))?;
+        if bound > size { return None; }
+        size.checked_add(1)
+    }
+
+    fn loop_index_bound(&self, from: &Value) -> Option<u32> {
+        let limit = batch_count(self.prefix, self.steps)?;
+        let Stmt::Decl { binding: index, .. } = self.prefix.last()? else { return None };
+        let id = analysis::local(from)?;
+        if id != *index && !self.steps.iter().any(|stmt|
+            matches!(stmt, Stmt::Decl { binding, value }
+                if *binding == id && analysis::local(value) == Some(*index))) {
+            return None;
+        }
+        self.count_bound(limit)
+    }
+
+    fn count_bound(&self, mut limit: Local) -> Option<u32> {
+        for _ in 0..8 {
+            let value = self.initializer(limit)?;
+            if let Some(bound) = Self::unsigned_bound(value) { return Some(bound); }
+            limit = analysis::local(value)?;
+        }
+        None
+    }
+
+    fn last_slice_bound(&self, scope: &Scope, slice: &PreparedSlice<'_>) -> Option<(Reg,u32)> {
+        let [_, Stmt::Assign { .. }, rest @ ..] = self.steps else { return None };
+        if !rest.iter().all(|s| matches!(s, Stmt::Decl { value, .. } if mutation::scalar(value))) {
+            return None;
+        }
+        let size = u32::try_from(literal(self.initializer(slice.source)?)?.len()).ok()?;
+        let (start, width) = if self.loop_index_bound(slice.start).is_some() {
+            (0, slice.length)
+        } else {
+            let start = number(literal(slice.start)?)? as u32;
+            let Expr::Binary { op: Token::Plus, left, right, .. } = &slice.length.value else { return None };
+            let width = if self.loop_index_bound(right).is_some() { left.as_ref() }
+                else if self.loop_index_bound(left).is_some() { right.as_ref() }
+                else { return None };
+            (start, width)
+        };
+        let id = analysis::local(width)?;
+        Self::unsigned_bound(self.initializer(id)?)?;
+        Some((*scope.vars.get(&id)?, size.checked_sub(start)?.checked_add(1)?))
+    }
+
+    fn consecutive_limit(&self, source: Local, seed: Local, len: Local, count: Local) -> Option<u32> {
+        Self::unsigned_bound(self.initializer(len)?)?;
+        Self::unsigned_bound(self.initializer(count)?)?;
+        let start = self.initializer(seed)?;
+        let shifted = matches!(&start.value, Expr::Binary { op: Token::Shr, left, right, .. }
+            if left.ty == Ty::Uint && literal(right).and_then(number).is_some_and(|n| (1..=255).contains(&n)));
+        if !shifted && Self::unsigned_bound(start).is_none() { return None; }
+        u32::try_from(literal(self.initializer(source)?)?.len()).ok()?.checked_add(2)
+    }
+
+    fn positive_sum(&self, value: &Value) -> bool {
+        let Expr::Binary { op: Token::Plus, left, right, .. } = &value.value else { return false };
+        let positive = |v: &Value| literal(v).and_then(number).is_some_and(|n| n != 0);
+        let bounded = |v: &Value| analysis::local(v).map_or(Some(v), |id| self.initializer(id))
+            .is_some_and(|init| fits_unsigned(init, 32));
+        value.ty == Ty::Uint && ((positive(left) && bounded(right)) || (positive(right) && bounded(left)))
+    }
+
+    fn immutable_array(&self, id: Local) -> Option<&[Value]> {
+        let at = self.prefix.iter().rposition(|stmt|
+            matches!(stmt, Stmt::Decl {binding, ..} if *binding == id))?;
+        if analysis::escapes(&self.prefix[at + 1..], &[id])
+            || batch_count(self.prefix, self.steps).is_none() { return None; }
+        let Expr::Array(items) = &self.initializer(id)?.value else { return None };
+        Some(items)
+    }
+
+    fn array_divisor(&self, value: &Value) -> Option<usize> {
+        let Expr::Call { target: Target::Builtin(Builtin::Len), args, .. } = &value.value
+            else { return None };
+        let len = self.immutable_array(analysis::local(&args[0])?)?.len();
+        (len > 0).then_some(len)
+    }
+
+    fn checked_step(&self, step: &Stmt) -> Option<Stmt> {
+        let Stmt::Decl { binding, value } = step else { return None };
+        let Expr::Binary { op: Token::Slash | Token::Percent, right, .. } =
+            &value.value else { return None };
+        let divisor = self.array_divisor(right);
+        if divisor.is_none() && !self.positive_sum(right) { return None; }
+        let mut value = value.clone();
+        if let Expr::Binary { check_divisor, right, .. } = &mut value.value {
+            *check_divisor = false;
+            if let Some(len) = divisor { right.value = Expr::Constant(word(len).to_vec()); }
+        }
+        Some(Stmt::Decl { binding: *binding, value })
+    }
 }
 
 fn batch_count(prefix: &[Stmt], steps: &[Stmt]) -> Option<Local> {
@@ -361,7 +989,95 @@ struct Table {
     next: Reg,
 }
 
+enum SliceEnd {
+    Constant(u32),
+    Runtime(Reg),
+}
+
+struct SliceLookup {
+    key: Local,
+    table: Reg,
+    count: u32,
+}
+
+struct PreparedSlice<'a> {
+    field: usize,
+    source: Local,
+    start: &'a Value,
+    length: &'a Value,
+    checked: bool,
+    fixed: Option<(Reg, SliceEnd)>,
+    padding: Option<Reg>,
+    lookup: Option<SliceLookup>,
+}
+
+struct PreparedRow<'a> {
+    fields: Vec<&'a Value>,
+    slices: Vec<PreparedSlice<'a>>,
+    forwarded: bool,
+}
+
 impl Asm {
+    fn slice_lookup(&self, facts: &SliceFacts<'_>, slice: &PreparedSlice<'_>) -> Option<SliceLookup> {
+        let Expr::Index { base: starts, index, .. } = &slice.start.value else { return None };
+        let Expr::Index { base: lengths, index: other, .. } = &slice.length.value else { return None };
+        let key = analysis::local(index)?;
+        if analysis::local(other) != Some(key) { return None; }
+        let starts = facts.immutable_array(analysis::local(starts)?)?;
+        let lengths = facts.immutable_array(analysis::local(lengths)?)?;
+        if !(1..=32).contains(&starts.len()) || starts.len() != lengths.len() { return None; }
+        let source = literal(facts.initializer(slice.source)?)?;
+        let mut data = Vec::new();
+        let mut entries = Vec::with_capacity(starts.len());
+        for (start, len) in starts.iter().zip(lengths) {
+            let start = number(literal(start)?)?;
+            let len = number(literal(len)?)?;
+            let bytes = source.get(start..start.checked_add(len)?)?;
+            let size = len.checked_next_multiple_of(32)?.checked_add(32)?;
+            let end = data.len().checked_add(size)?;
+            if end > 4096 { return None; }
+            entries.push((data.len(), size));
+            data.extend(word(len));
+            data.extend_from_slice(bytes);
+            data.resize(end, 0);
+        }
+        self.push(&data);
+        let base = self.store_words((data.len()/32) as u32);
+        data.clear();
+        for (offset, size) in entries {
+            data.extend((base + offset as u32).to_be_bytes());
+            data.extend((size as u32).to_be_bytes());
+        }
+        data.resize(data.len().next_multiple_of(32), 0);
+        self.push(&data);
+        let count = starts.len() as u32;
+        let bounded = facts.steps.iter().any(|s| matches!(s, Stmt::Decl {
+            binding, value: Value { ty: Ty::Uint, value: Expr::Binary {
+                op: Token::Percent, right, .. }, .. }
+        } if *binding == key && facts.array_divisor(right) == Some(starts.len())));
+        Some(SliceLookup { key, table: self.store_words(count.div_ceil(4)), count: if bounded { 0 } else { count } })
+    }
+
+    fn read_slice_lookup(&self, lookup: &SliceLookup, key: Reg) -> Reg {
+        if lookup.count != 0 {
+            self.dup(key, 32);
+            self.push_word(lookup.count);
+            self.op(LT);
+            self.require_top();
+        }
+        self.dup(key, 32);
+        self.push_word(8);
+        self.op(MUL);
+        self.push_word(lookup.table);
+        self.op(ADD);
+        self.store(SCRATCH);
+        self.push(&[0; 24]);
+        self.dup(SCRATCH, 4);
+        self.push(&8u32.to_be_bytes());
+        self.op(DUP);
+        self.store_words(1)
+    }
+
     fn record_padding(&self, len: Reg) -> Reg {
         self.push_word(0);
         self.dup(len, 32);
@@ -371,21 +1087,26 @@ impl Asm {
         self.take()
     }
 
-    fn emit_record_tail(&self, ptr: Reg, len: Reg, padding: Reg, zero: Reg) {
+    fn emit_record_tail(&self, ptr: Reg, len: Reg, padding: Reg) {
         self.dup(len, 32);
         self.dup(ptr, 4);
         self.dup(len, 4);
         self.op(DUP);
-        self.push(&zero.to_be_bytes());
+        self.push(&padding.to_be_bytes());
         self.dup(padding, 4);
         self.op(DUP);
     }
 
-    fn exit_empty_batch(&self, count: Reg, header: u32, selector: Option<[u8; 4]>, op: u8) {
+    fn exit_empty_batch(&self, count: Reg, header: u32, selector: Option<[u8; 4]>, op: u8,
+                        bound: Option<u32>) {
         let nonempty = self.label();
-        self.push_word(0);
-        self.dup(count, 32);
-        self.op(LT);
+        if bound.is_some_and(|n| n <= u8::MAX as u32) {
+            self.dup(count, 1);
+        } else {
+            self.push_word(0);
+            self.dup(count, 32);
+            self.op(LT);
+        }
         self.branch_top(nonempty);
         self.push(&header.to_le_bytes());
         if let Some(sig) = selector { self.push(&sig); }
@@ -399,7 +1120,7 @@ impl Asm {
 
     fn exit_single_slice(
         &self, count: Reg, base: Reg, current: Reg, len: Reg,
-        header: u32, selector: Option<[u8; 4]>, op: u8,
+        header: u32, selector: Option<[u8; 4]>, op: u8, checked: bool,
     ) {
         let many = self.label();
         self.push_word(1);
@@ -407,7 +1128,21 @@ impl Asm {
         self.op(LT);
         self.branch_top(many);
         let single = self.checkpoint();
-        self.check_slice(base, Some(current), len);
+        if !checked { self.check_slice(base, Some(current), len); }
+        let data_present = self.label();
+        self.push_word(0);
+        self.dup(len, 32);
+        self.op(LT);
+        self.branch_top(data_present);
+        self.push(&(header + 128).to_le_bytes());
+        if let Some(sig) = selector { self.push(&sig); }
+        self.push(&[word(32), word(1), word(32)].concat());
+        self.dup(current, 32);
+        self.push(&[word(64), word(0)].concat());
+        self.dup(HP, 4);
+        self.push(&(header + 132).to_be_bytes());
+        self.op(op);
+        self.mark(data_present);
         self.dup(base, 32);
         self.push_word(32);
         self.op(ADD);
@@ -472,7 +1207,6 @@ impl Asm {
     }
 
     fn write_record_offset(&self, table: &Table) {
-        self.dup(HP, 32);
         self.dup(table.base, 32);
         self.op(SUB);
         self.dup(table.next, 4);
@@ -486,17 +1220,23 @@ impl Asm {
     }
 }
 
-impl Generator<'_> {
-    fn consecutive_slices(&self, scope: &Scope, steps: &[Stmt], at: usize,
-                          plan: &VariableRecord<'_>, count: Local) -> bool {
-        let [_, Stmt::Assign { target, .. }] = steps else { return false };
-        let [id, _] = plan.fields else { return false };
-        let Destination::Exit(op) = plan.destination else { return false };
+struct ConsecutiveSlices {
+    index: Local,
+    start: Local,
+    len: Local,
+    op: u8,
+}
+
+impl ConsecutiveSlices {
+    fn parse(steps: &[Stmt], at: usize, plan: &VariableRecord<'_>) -> Option<Self> {
+        let [_, Stmt::Assign { target, .. }] = steps else { return None };
+        let [id, _] = plan.fields else { return None };
+        let Destination::Exit(op) = plan.destination else { return None };
         if plan.multiple || plan.bytes != 1 || id.ty != Ty::Uint || !matches!(at, 1 | 2) {
-            return false;
+            return None;
         }
-        let Some(index) = analysis::local(target) else { return false };
-        let Some(len) = analysis::local(plan.len).filter(|key| *key != index) else { return false };
+        let index = analysis::local(target)?;
+        let len = analysis::local(plan.len).filter(|key| *key != index)?;
         let seed = |v: &Value| match &v.value {
             Expr::Binary { op: Token::Plus, left, right, .. } => {
                 let x = analysis::local(left)?;
@@ -507,38 +1247,112 @@ impl Generator<'_> {
             }
             _ => None,
         };
-        let Some(start) = seed(id) else { return false };
-        if seed(plan.from) != Some(start) { return false; }
-        let a = &self.a;
-        let mark = a.checkpoint();
-        let count = scope.vars[&count];
-        let len = scope.vars[&len];
-        let base = scope.vars[&plan.source];
-        let header: u32 = if plan.selector.is_some() { 68 } else { 64 };
-        a.exit_empty_batch(count, header, plan.selector, op);
-        let current = a.add(scope.vars[&start], (at == 2) as u32);
-        a.exit_single_slice(count, base, current, len, header, plan.selector, op);
-        let end = a.checked_slice_end(current, base, count, len);
-        let bias = a.add(base, 31);
-        let zero = a.num(0);
-        let pad = a.record_padding(len);
-        a.dup(len, 32);
-        a.round_row(64);
-        let stride = a.take();
-        a.dup(count, 32);
-        a.push_word(32);
-        a.op(MUL);
-        let cursor = a.take();
-        a.dup(count, 32);
-        a.dup(stride, 32);
-        a.op(MUL);
-        a.dup(cursor, 32);
-        a.op(ADD);
-        let stop = a.take();
-        let size = a.add(stop, header);
-        let total = a.add(size, 4);
+        let start = seed(id)?;
+        if seed(plan.from) != Some(start) { return None; }
+        Some(Self { index, start, len, op })
+    }
+}
+
+struct ConsecutiveEntry<'a> {
+    data: &'a [u8],
+    count_byte: u32,
+    length_byte: u32,
+    start: &'a Value,
+    advance: bool,
+    selector: Option<[u8; 4]>,
+    op: u8,
+}
+
+impl<'a> ConsecutiveEntry<'a> {
+    fn parse(body: &'a [Stmt]) -> Option<Self> {
+        let [prefix @ .., Stmt::While(steps), last] = body else { return None };
+        let RecordLoop { at, id, fields, steps } = RecordLoop::parse(&Scope::default(), prefix, steps)?;
+        let count = batch_count(prefix, &steps)?;
+        let plan = VariableRecord::parse(fields, std::slice::from_ref(last), id)?;
+        if plan.guard.is_some() { return None; }
+        let seq = ConsecutiveSlices::parse(&steps, at, &plan)?;
+        let mut data = None;
+        let mut count_byte = None;
+        let mut length_byte = None;
+        let mut start = None;
+        for stmt in prefix {
+            let Stmt::Decl { binding, value } = stmt else { return None };
+            if *binding == id || *binding == seq.index { continue; }
+            if *binding == plan.source {
+                data = Some(literal(value)?);
+                continue;
+            }
+            if *binding == count { count_byte = Some(input_byte(value)?); }
+            if *binding == seq.len { length_byte = Some(input_byte(value)?); }
+            if *binding == seq.start {
+                let mut independent = mutation::scalar(value);
+                analysis::visit(value, &mut |expr| independent &= !matches!(expr, Expr::Local(_)));
+                if !independent { return None; }
+                start = Some(value);
+            } else if *binding != count && *binding != seq.len {
+                return None;
+            }
+        }
+        let facts = SliceFacts { prefix, steps: &steps };
+        facts.consecutive_limit(plan.source, seq.start, seq.len, count)?;
+        let data = data?;
+        if data.len() > u16::MAX as usize { return None; }
+        Some(Self {
+            data, count_byte: count_byte?, length_byte: length_byte?, start: start?,
+            advance: at == 2, selector: plan.selector, op: seq.op,
+        })
+    }
+}
+
+impl Asm {
+    fn slice_shape(&self, count: Reg, len: Reg) {
+        self.push_word(0);
+        self.dup(len, 32);
+        self.op(SUB);
+        self.push_word(31);
+        self.op(AND);
+        self.dup(len, 32);
+        self.round_row(64);
+        self.dup(count, 32);
+        self.push_word(32);
+        self.op(MUL);
+    }
+
+    fn slice_stop(&self, count: Reg, cursor: Reg) {
+        let stride = cursor - 32;
+        self.dup(count, 32);
+        self.dup(stride, 32);
+        self.op(MUL);
+        self.dup(cursor, 32);
+        self.op(ADD);
+    }
+}
+
+struct SliceFrame {
+    count: Reg,
+    len: Reg,
+    current: Reg,
+    end: Reg,
+    bias: Reg,
+    stop: Reg,
+    size: Reg,
+    total: Reg,
+}
+
+impl SliceFrame {
+    fn emit(self, a: &Asm, selector: Option<[u8; 4]>, op: u8, output: Option<u32>) {
+        let Self { count, len, current, end, bias, stop, size, total } = self;
+        let pad = bias + 32;
+        let stride = bias + 64;
+        let cursor = bias + 96;
+        let finish = || {
+            if let Some(base) = output { a.push(&base.to_be_bytes()); }
+            else { a.dup(HP, 4); }
+            a.dup(total, 4);
+            a.op(op);
+        };
         a.push_length(size);
-        if let Some(sig) = plan.selector { a.push(&sig); }
+        if let Some(sig) = selector { a.push(&sig); }
         a.push_word(32);
         a.dup(count, 32);
         let offsets = a.label();
@@ -551,6 +1365,11 @@ impl Generator<'_> {
         a.dup(stop, 32);
         a.op(LT);
         a.branch_top(offsets);
+        let empty_rows = a.label();
+        a.dup(len, 32);
+        a.push_word(0);
+        a.op(EQ);
+        a.branch_top(empty_rows);
         let rows = a.label();
         a.mark(rows);
         a.dup(current, 32);
@@ -569,16 +1388,137 @@ impl Generator<'_> {
         a.dup(SCRATCH, 4);
         a.dup(len, 4);
         a.op(DUP);
-        a.push(&zero.to_be_bytes());
+        a.push(&pad.to_be_bytes());
         a.dup(pad, 4);
         a.op(DUP);
         a.dup(current, 32);
         a.dup(end, 32);
         a.op(LT);
         a.branch_top(rows);
-        a.dup(HP, 4);
-        a.dup(total, 4);
-        a.op(op);
+        finish();
+        a.mark(empty_rows);
+        a.dup(current, 32);
+        a.push_word(1);
+        a.op(ADD);
+        a.pair(current, 32, SWAP);
+        a.push(&[word(64), word(0)].concat());
+        a.dup(current, 32);
+        a.dup(end, 32);
+        a.op(LT);
+        a.branch_top(empty_rows);
+        finish();
+    }
+}
+
+impl Generator<'_> {
+    fn consecutive_entry(&self, plan: ConsecutiveEntry<'_>) -> Result<()> {
+        let a = &self.a;
+        let raw = a.peak();
+        let count = raw + 32;
+        let len = count + 32;
+        let current = len + 32;
+        let end = current + 32;
+        let bias = end + 32;
+        let header: u32 = if plan.selector.is_some() { 68 } else { 64 };
+        let live = a.label();
+        a.op(CALLVALUE);
+        a.pair(raw + plan.count_byte, 1, DUP);
+        a.branch_top(live);
+        a.push(&header.to_le_bytes());
+        if let Some(sig) = plan.selector { a.push(&sig); }
+        a.push_word(32);
+        a.push_word(0);
+        a.pair(count, header + 4, plan.op);
+        a.mark(live);
+        for lane in [plan.count_byte, plan.length_byte] {
+            a.push(&[0; 31]);
+            a.pair(raw + lane, 1, DUP);
+        }
+        self.stack(&Scope::default(), plan.start, 32, 0)?;
+        if plan.advance { a.push_word(1); a.op(ADD); }
+        a.dup(current, 32);
+        a.dup(count, 32);
+        a.op(ADD);
+        a.dup(end, 32);
+        a.dup(len, 32);
+        a.op(ADD);
+        a.push_word(plan.data.len() as u32 + 2);
+        a.op(LT);
+        a.require_top();
+
+        let general = a.label();
+        a.dup(len, 1);
+        a.branch_top(general);
+        a.dup(count, 32);
+        a.push_word(1);
+        a.op(GT);
+        a.branch_top(general);
+        a.push(&(header + 128).to_le_bytes());
+        if let Some(sig) = plan.selector { a.push(&sig); }
+        a.push(&[word(32), word(1), word(32)].concat());
+        a.dup(current, 32);
+        a.push(&[word(64), word(0)].concat());
+        a.pair(bias, header + 132, plan.op);
+        a.mark(general);
+        let cursor = bias + 96;
+        let stop = cursor + 32;
+        let size = stop + 32;
+        let total = size + 32;
+        let data = total + 32;
+        a.push_word(data - 1);
+        a.slice_shape(count, len);
+        a.slice_stop(count, cursor);
+        a.dup(stop, 32);
+        a.push_word(header);
+        a.op(ADD);
+        a.dup(size, 32);
+        a.push_word(4);
+        a.op(ADD);
+        a.push(plan.data);
+        let output = data + plan.data.len() as u32;
+        SliceFrame { count, len, current, end, bias, stop, size, total }
+            .emit(a, plan.selector, plan.op, Some(output));
+        Ok(())
+    }
+
+    fn consecutive_slices(&self, scope: &Scope, prefix: &[Stmt], steps: &[Stmt], at: usize,
+                          plan: &VariableRecord<'_>, count: Local) -> bool {
+        let Some(ConsecutiveSlices { start, len, op, .. }) = ConsecutiveSlices::parse(steps, at, plan)
+            else { return false };
+        let facts = SliceFacts { prefix, steps };
+        let bound = facts.consecutive_limit(plan.source, start, len, count);
+        let count_bound = facts.count_bound(count);
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let count = scope.vars[&count];
+        let len = scope.vars[&len];
+        let base = scope.vars[&plan.source];
+        let header: u32 = if plan.selector.is_some() { 68 } else { 64 };
+        a.exit_empty_batch(count, header, plan.selector, op, count_bound);
+        let current = a.add(scope.vars[&start], (at == 2) as u32);
+        let checked_end = bound.map(|limit| {
+            let end = a.bin(current, ADD, count);
+            a.dup(end, 32);
+            a.dup(len, 32);
+            a.op(ADD);
+            a.push_word(limit);
+            a.op(LT);
+            a.require_top();
+            end
+        });
+        a.exit_single_slice(count, base, current, len, header, plan.selector, op, checked_end.is_some());
+        let end = checked_end.unwrap_or_else(|| a.checked_slice_end(current, base, count, len));
+        a.dup(base, 32);
+        a.push_word(31);
+        a.op(ADD);
+        a.slice_shape(count, len);
+        let bias = a.store_words(4);
+        a.slice_stop(count, bias + 96);
+        let stop = a.take();
+        let size = a.add(stop, header);
+        let total = a.add(size, 4);
+        SliceFrame { count, len, current, end, bias, stop, size, total }
+            .emit(a, plan.selector, op, None);
         a.release(mark, &[]);
         true
     }
@@ -599,7 +1539,85 @@ impl Generator<'_> {
         Some(self.a.take())
     }
 
-    fn variable_batch(&self, scope: &Scope, mut steps: Block, at: usize, plan: VariableRecord<'_>,
+    fn append_snapshot(
+        &self, scope: &Scope, edit: &RecordEdit<'_>, table: &Table, count: Reg, len: Reg,
+    ) -> Result<Reg> {
+        let a = &self.a;
+        let index = self.slice_operand(scope, edit.index)?;
+        a.dup(index, 32);
+        a.dup(count, 32);
+        a.op(LT);
+        a.require_top();
+        let value = self.slice_operand(scope, edit.replacement)?;
+        a.dup(table.base, 32);
+        a.dup(index, 32);
+        a.push_word(32);
+        a.op(MUL);
+        a.op(ADD);
+        let slot = a.take();
+        a.load_word(slot);
+        a.dup(table.base, 32);
+        a.op(ADD);
+        a.push_word(edit.offset);
+        a.op(ADD);
+        a.dup(len, 32);
+        a.op(ADD);
+        let field = a.take();
+        a.append_mem(a.add(table.output, 4), len);
+        a.write(field, value, 32);
+        Ok(a.bin(len, ADD, len))
+    }
+
+    fn exit_single_record(
+        &self, scope: &Scope, facts: &SliceFacts<'_>, at: usize, plan: &VariableRecord<'_>,
+        count: Reg, width: u32, op: u8,
+    ) -> Result<()> {
+        let [_, Stmt::Assign { target, .. }] = facts.steps else { return Ok(()) };
+        let Some(index) = analysis::local(target) else { return Ok(()) };
+        if plan.multiple || !matches!(at, 1 | 2) { return Ok(()); }
+        let mut nodes = 0;
+        for (i, field) in plan.fields.iter().enumerate() {
+            if i != plan.bytes && !mutation::scalar(field) { return Ok(()); }
+            analysis::visit(field, &mut |_| nodes += 1);
+            if nodes > 64 { return Ok(()); }
+        }
+        let a = &self.a;
+        let many = a.label();
+        a.push_word(1);
+        a.dup(count, 32);
+        a.op(LT);
+        a.branch_top(many);
+        let mark = a.checkpoint();
+        let mut inner = scope.clone();
+        if at == 2 { inner.vars.insert(index, count); }
+        let (ptr, len) = self.record_slice(&inner, facts, plan.source, plan.from, plan.len, plan.checked)?;
+        let pad = a.record_padding(len);
+        a.dup(len, 32);
+        a.round_row(96 + width);
+        if plan.selector.is_some() { a.push_word(4); a.op(ADD); }
+        let size = a.take();
+        let total = a.add(size, 4);
+        a.push_length(size);
+        if let Some(sig) = plan.selector { a.push(&sig); }
+        a.push(&[word(32), word(1), word(32)].concat());
+        for (i, field) in plan.fields.iter().enumerate() {
+            if i == plan.bytes {
+                a.push_word(width);
+            } else {
+                let depth = if plan.selector.is_some() { 104 } else { 100 };
+                self.stack(&inner, field, 32, depth + i as u32 * 32)?;
+            }
+        }
+        a.emit_record_tail(ptr, len, pad);
+        a.dup(HP, 4);
+        a.dup(total, 4);
+        a.op(op);
+        a.release(mark, &[]);
+        a.mark(many);
+        Ok(())
+    }
+
+    fn variable_batch(&self, scope: &Scope, setup: &[Stmt], mut steps: Block, at: usize, plan: VariableRecord<'_>,
                       limit: Option<Local>) -> Result<()> {
         let a = &self.a;
         let mark = a.checkpoint();
@@ -608,25 +1626,88 @@ impl Generator<'_> {
             Destination::Exit(_) => 4,
             Destination::Bytes(..) => 32,
         };
-        let table = limit.map(|id| a.reserve_table(scope.vars[&id], plan.selector, prefix));
+        let count = limit.map_or_else(|| a.num(0), |id| scope.vars[&id]);
+        let facts = SliceFacts { prefix: setup, steps: &steps };
+        let bound = limit.and_then(|id| facts.count_bound(id));
+        let nonempty = limit.is_some() && limit == scope.nonempty_batch;
+        let end = a.label();
+        let header = if plan.selector.is_some() { 68 } else { 64 };
+        let nonempty_index = if limit.is_some() && plan.edit.is_none()
+            && let Some(Stmt::Decl { binding, .. }) = setup.last()
+        {
+            if let Destination::Exit(op) = plan.destination {
+                if !nonempty { a.exit_empty_batch(count, header, plan.selector, op, bound); }
+                self.exit_single_record(scope, &facts, at, &plan, count, width, op)?;
+            }
+            Some(scope.vars[binding])
+        } else {
+            None
+        };
+        let minimum = width.checked_add(if plan.multiple { 96 } else { 64 })
+            .context("record too wide")?;
+        let empty = (!nonempty && matches!(plan.destination, Destination::Bytes(..))).then_some(end);
+        let table = limit.map(|_| a.reserve_table(count, plan.selector, prefix, minimum, empty, bound));
         let start = table.is_none().then(|| a.copy(HP));
         let first_stride = self.first_stride(scope, &steps, &plan, width);
-        let count = limit.map_or_else(|| a.num(0), |id| scope.vars[&id]);
-        let zero = a.num(0);
+        let mut row = self.prepare_row(scope, &facts, at, plan.fields, first_stride);
+        if at == steps.len() && nonempty_index.is_some() && let Some(row) = &mut row {
+            for slice in &mut row.slices {
+                if slice.checked && let Some((width, end)) = facts.last_slice_bound(scope, slice) {
+                    a.dup(count, 32);
+                    a.dup(width, 32);
+                    a.op(ADD);
+                    a.push_word(end);
+                    a.op(LT);
+                    a.require_top();
+                    slice.checked = false;
+                }
+            }
+        }
+        let before = at - usize::from(row.as_ref().is_some_and(|r| r.forwarded));
         let head = a.label();
-        let end = a.label();
         let mut inner = scope.clone();
         inner.jumps = Some((head, end));
         a.mark(head);
-        for stmt in &steps[..at] {
+        for position in usize::from(nonempty_index.is_some())..before {
+            let stmt = &steps[position];
+            if position + 1 == at
+                && let Stmt::Decl { binding, value } = stmt
+                && let Some(source) = analysis::local(value)
+                && !analysis::any_value(&steps, &|v, write| write && references(v, *binding))
+                && !analysis::any_value(&steps[at..], &|v, write| write && references(v, source))
+            {
+                let reg = inner.vars[&source];
+                inner.vars.insert(*binding, reg);
+                continue;
+            }
+            let checked = facts.checked_step(stmt);
+            let stmt = checked.as_ref().unwrap_or(stmt);
             if !self.projected_statement(&mut inner, stmt)? {
                 self.statement(&mut inner, stmt)?;
             }
         }
-        if let Some(table) = &table {
-            a.write_record_offset(table);
+        let empty_source = !plan.multiple && facts.initializer(plan.source)
+            .and_then(literal).is_some_and(|bytes| bytes.is_empty());
+        if let Some(row) = row {
+            let terminal = match (&plan.destination, nonempty_index) {
+                (Destination::Exit(op), Some(index)) if at == steps.len() && !plan.multiple =>
+                    Some((index, count, *op)),
+                _ => None,
+            };
+            self.emit_prepared_row(&inner, &facts, &row, width, first_stride, table.as_ref(), terminal)?;
+            if terminal.is_some() {
+                a.jump(head);
+                a.mark(end);
+                a.release(mark, &[]);
+                return Ok(());
+            }
+        } else {
+            if let Some(table) = &table {
+                a.dup(HP, 32);
+                a.write_record_offset(table);
+            }
+            self.variable_row(&inner, &plan, width, first_stride, &facts)?;
         }
-        self.variable_row(&inner, &plan, width, zero, first_stride)?;
         if table.is_none() {
             a.dup(count, 32);
             a.push_word(1);
@@ -634,7 +1715,14 @@ impl Generator<'_> {
             a.store(count);
         }
         self.block(&inner, &steps.split_off(at))?;
-        a.jump(head);
+        if let Some(index) = nonempty_index {
+            a.dup(index, 32);
+            a.dup(count, 32);
+            a.op(LT);
+            a.branch_top(head);
+        } else {
+            a.jump(head);
+        }
         a.mark(end);
         if let Some(table) = table {
             let total = a.bin(HP, SUB, table.output);
@@ -648,6 +1736,12 @@ impl Generator<'_> {
                     return self.consume_packed(scope, mark, table.output, id, tail);
                 }
                 Destination::Exit(op) => op,
+            };
+            let (len, total) = if let Some(edit) = &plan.edit {
+                let doubled = self.append_snapshot(scope, edit, &table, count, len)?;
+                (doubled, a.add(doubled, prefix))
+            } else {
+                (len, total)
             };
             a.push_length(len);
             a.dup(table.output, 4);
@@ -681,22 +1775,40 @@ impl Generator<'_> {
         let done = a.label();
         if plan.guard.is_some() { a.jump(done); }
         a.mark(encoded);
-        let header = if plan.selector.is_some() { 68 } else { 64 };
+        if let Destination::Exit(op) = plan.destination {
+            a.exit_empty_batch(count, header, plan.selector, op, None);
+        }
+        let scan = if plan.multiple { plan.bytes as u32 * 32 } else { width };
         a.dup(count, 32);
         a.push_word(32);
         a.op(MUL);
-        let offsets = a.take();
+        let offsets = if empty_source {
+            a.take()
+        } else {
+            a.dup(start, 32);
+            a.push_word(scan);
+            a.op(ADD);
+            a.store_words(2)
+        };
         a.dup(size, 32);
         a.dup(offsets, 32);
         a.op(ADD);
         a.push_word(header);
         a.op(ADD);
-        let len = a.take();
+        let (len, cursor, bias) = if empty_source {
+            a.dup(offsets, 32);
+            a.dup(size, 32);
+            a.op(ADD);
+            (a.store_words(2), offsets, None)
+        } else {
+            let cursor = offsets + 32;
+            a.dup(cursor, 32);
+            a.dup(offsets, 32);
+            a.op(SUB);
+            let len = a.store_words(2);
+            (len, cursor, Some(len + 32))
+        };
         let total = a.add(len, prefix);
-        let scan = if plan.multiple { plan.bytes as u32 * 32 } else { width };
-        let cursor = a.add(start, scan);
-        let bias = a.bin(cursor, SUB, offsets);
-        let stop = a.add(HP, scan);
         let output = match plan.destination {
             Destination::Exit(_) => {
                 a.push_length(len);
@@ -711,7 +1823,11 @@ impl Generator<'_> {
         if let Some(sig) = plan.selector { a.push(&sig); }
         a.push_word(32);
         a.dup(count, 32);
-        a.variable_offsets(cursor, bias, stop, scan, plan.multiple);
+        if let Some(bias) = bias {
+            a.variable_offsets(cursor, bias, scan, plan.multiple, matches!(plan.destination, Destination::Bytes(..)));
+        } else {
+            a.uniform_offsets(cursor, len + 32, width + 32);
+        }
         a.dup(start, 4);
         a.dup(size, 4);
         a.op(DUP);
@@ -744,8 +1860,225 @@ impl Generator<'_> {
         self.expr(scope, value)
     }
 
+    fn prepare_row<'a>(
+        &self, scope: &Scope, facts: &SliceFacts<'a>, at: usize, fields: &'a [Value],
+        first_stride: Option<Reg>,
+    ) -> Option<PreparedRow<'a>> {
+        let mut slices = Vec::new();
+        for (field, value) in fields.iter().enumerate() {
+            if let Expr::Call { target: Target::Builtin(Builtin::Slice), args, checks } = &value.value {
+                if slices.len() >= 2 || !slices.is_empty() && first_stride.is_none() {
+                    return None;
+                }
+                slices.push(PreparedSlice {
+                    field, source: analysis::local(&args[0])?, start: &args[1], length: &args[2],
+                    checked: !matches!(checks, Checks::Proven), fixed: None, padding: None, lookup: None,
+                });
+            } else if !mutation::scalar(value) {
+                return None;
+            }
+        }
+        let a = &self.a;
+        let lookup = slices.len() == 1 && at < facts.steps.len();
+        for slice in &mut slices {
+            if lookup { slice.lookup = a.slice_lookup(facts, slice); }
+            if slice.lookup.is_some() { continue; }
+            if let Some(&base) = scope.vars.get(&slice.source)
+                && let Some(limit) = facts.slice_limit(slice.source, slice.start)
+            {
+                if let Some(start) = literal(slice.start).and_then(number).map(|n| n as u32)
+                    && let Some(bias) = start.checked_add(32)
+                {
+                    slice.fixed = Some((a.add(base, bias), SliceEnd::Constant(limit - start)));
+                } else if let Some(start) = analysis::local(slice.start)
+                    && facts.initializer(start).is_some()
+                    && let Some(&offset) = scope.vars.get(&start)
+                {
+                    a.dup(base, 32);
+                    a.push_word(32);
+                    a.op(ADD);
+                    a.dup(offset, 32);
+                    a.op(ADD);
+                    a.push_word(limit);
+                    a.dup(offset, 32);
+                    a.op(SUB);
+                    let ptr = a.store_words(2);
+                    slice.fixed = Some((ptr, SliceEnd::Runtime(ptr + 32)));
+                }
+            }
+            if let Some(id) = analysis::local(slice.length)
+                && let Some(&len) = scope.vars.get(&id)
+                && !analysis::any_value(facts.steps, &|v, write| write && references(v, id))
+            {
+                slice.padding = Some(a.record_padding(len));
+            }
+        }
+        let mut row = PreparedRow { fields: fields.iter().collect(), slices, forwarded: false };
+        if let Some(Stmt::Decl { binding, value }) = facts.steps[..at].last()
+            && mutation::scalar(value)
+            && !analysis::escapes(&facts.steps[at..], &[*binding])
+            && fields.iter().map(|v| analysis::uses(v, *binding)).sum::<usize>() == 1
+            && let Some(index) = fields.iter().position(|v| analysis::local(v) == Some(*binding))
+        {
+            row.fields[index] = value;
+            row.forwarded = true;
+        }
+        Some(row)
+    }
+
+    fn emit_prepared_row(
+        &self, scope: &Scope, facts: &SliceFacts<'_>, row: &PreparedRow<'_>,
+        width: u32, first_stride: Option<Reg>, table: Option<&Table>,
+        terminal: Option<(Reg, Reg, u8)>,
+    ) -> Result<()> {
+        let a = &self.a;
+        let mark = a.checkpoint();
+        if let [slice] = row.slices.as_slice() && let Some(lookup) = &slice.lookup {
+            let entry = a.read_slice_lookup(lookup, scope.vars[&lookup.key]);
+            for (i, value) in row.fields.iter().enumerate() {
+                if i == slice.field { a.push_word(width); }
+                else { self.stack(scope, value, 32, i as u32 * 32)?; }
+            }
+            a.dup(entry, 8);
+            a.op(DUP);
+            a.dup(HP, 32);
+            a.push_word(width);
+            a.op(ADD);
+            a.push(&[0; 28]);
+            a.dup(entry, 4);
+            a.op(ADD);
+            if let Some(table) = table {
+                a.pair(HP, 32, SWAP);
+                a.write_record_offset(table);
+            } else {
+                a.store(HP);
+            }
+            a.release(mark, &[]);
+            return Ok(());
+        }
+        let mut tails = Vec::with_capacity(row.slices.len());
+        for slice in &row.slices {
+            let (ptr, len) = if let Some((ptr, limit)) = &slice.fixed {
+                let len = self.slice_operand(scope, slice.length)?;
+                if slice.checked {
+                    a.dup(len, 32);
+                    match limit {
+                        SliceEnd::Constant(n) => a.push_word(*n),
+                        SliceEnd::Runtime(reg) => a.dup(*reg, 32),
+                    }
+                    a.op(LT);
+                    a.require_top();
+                }
+                (*ptr, len)
+            } else {
+                self.record_slice(scope, facts, slice.source, slice.start, slice.length, slice.checked)?
+            };
+            let pad = slice.padding.unwrap_or_else(|| a.record_padding(len));
+            tails.push((ptr, len, pad));
+        }
+        let emit = || -> Result<()> {
+            for (i, value) in row.fields.iter().enumerate() {
+                if row.slices[0].field == i {
+                    a.push_word(width);
+                } else if row.slices.get(1).is_some_and(|s| s.field == i) {
+                    a.dup(first_stride.context("missing second tail offset")?, 32);
+                } else {
+                    self.stack(scope, value, 32, i as u32 * 32)?;
+                }
+            }
+            for &(ptr, len, pad) in &tails {
+                a.emit_record_tail(ptr, len, pad);
+            }
+            Ok(())
+        };
+        let &(_, len, pad) = tails.last().context("missing record tail")?;
+        if let Some((index, count, op)) = terminal {
+            let table = table.context("missing output table")?;
+            let more = a.label();
+            a.dup(index, 32);
+            a.dup(count, 32);
+            a.op(LT);
+            a.branch_top(more);
+            a.dup(HP, 32);
+            a.dup(table.base, 32);
+            a.op(SUB);
+            a.dup(table.next, 4);
+            a.push(&32u32.to_be_bytes());
+            a.op(SWAP);
+            a.pop_top(32);
+            a.dup(HP, 32);
+            a.dup(table.output, 32);
+            a.op(SUB);
+            a.push_word(width + 28);
+            a.op(ADD);
+            a.dup(len, 32);
+            a.op(ADD);
+            a.dup(pad, 32);
+            a.op(ADD);
+            let length = a.take();
+            let total = a.add(length, 4);
+            a.push_length(length);
+            a.dup(table.output, 4);
+            a.push(&4u32.to_be_bytes());
+            a.op(SWAP);
+            a.pop_top(4);
+            emit()?;
+            a.dup(table.output, 4);
+            a.dup(total, 4);
+            a.op(op);
+            a.mark(more);
+        }
+        emit()?;
+        a.dup(HP, 32);
+        if let Some(offset) = first_stride {
+            a.dup(offset, 32);
+            a.op(ADD);
+        }
+        a.dup(len, 32);
+        a.round_row(if first_stride.is_some() { 0 } else { width });
+        a.op(ADD);
+        if let Some(table) = table {
+            a.pair(HP, 32, SWAP);
+            a.write_record_offset(table);
+        } else {
+            a.store(HP);
+        }
+        a.release(mark, &[]);
+        Ok(())
+    }
+
+    fn record_slice(
+        &self, scope: &Scope, facts: &SliceFacts<'_>, source: Local,
+        start: &Value, length: &Value, checked: bool,
+    ) -> Result<(Reg, Reg)> {
+        let a = &self.a;
+        let base = scope.vars[&source];
+        let limit = facts.slice_limit(source, start);
+        let fixed = literal(start).and_then(number).map(|n| n as u32)
+            .filter(|n| *n == 0 || limit.is_some() && *n <= u32::MAX - 32);
+        let offset = if fixed.is_none() { Some(self.slice_operand(scope, start)?) } else { None };
+        let len = self.slice_operand(scope, length)?;
+        if checked {
+            if let Some(limit) = limit {
+                a.dup(len, 32);
+                a.push_word(limit - fixed.unwrap_or_default());
+                if let Some(reg) = offset { a.dup(reg, 32); a.op(SUB); }
+                a.op(LT);
+                a.require_top();
+            } else {
+                a.check_slice(base, offset, len);
+            }
+        }
+        a.dup(base, 32);
+        a.push_word(32 + fixed.unwrap_or_default());
+        a.op(ADD);
+        if let Some(reg) = offset { a.dup(reg, 32); a.op(ADD); }
+        Ok((a.take(), len))
+    }
+
     fn multiple_tails(
-        &self, scope: &Scope, plan: &VariableRecord<'_>, width: u32, zero: Reg, first_stride: Option<Reg>,
+        &self, scope: &Scope, plan: &VariableRecord<'_>, width: u32, first_stride: Option<Reg>,
+        facts: &SliceFacts<'_>,
     ) -> Result<()> {
         let a = &self.a;
         let mut tails: Vec<(Reg, Reg, Reg, Option<Reg>)> = Vec::new();
@@ -754,18 +2087,9 @@ impl Generator<'_> {
             if let Expr::Call { target: Target::Builtin(Builtin::Slice), args, checks } = &field.value {
                 if pending > 0 { a.bump(pending); }
                 pending = 0;
-                let base = scope.vars[&analysis::local(&args[0]).context("missing slice source")?];
-                let from = self.slice_operand(scope, &args[1])?;
-                let len = self.slice_operand(scope, &args[2])?;
-                if !matches!(checks, Checks::Proven) {
-                    a.check_slice(base, Some(from), len);
-                }
-                a.dup(base, 32);
-                a.push_word(32);
-                a.op(ADD);
-                a.dup(from, 32);
-                a.op(ADD);
-                let ptr = a.take();
+                let source = analysis::local(&args[0]).context("missing slice source")?;
+                let (ptr, len) = self.record_slice(scope, facts, source, &args[1], &args[2],
+                    !matches!(checks, Checks::Proven))?;
                 let padding = a.record_padding(len);
                 if tails.len() == 1 && let Some(next) = first_stride {
                     a.dup(next, 32);
@@ -791,7 +2115,7 @@ impl Generator<'_> {
             pending += 32;
         }
         for &(data, len, padding, _) in &tails {
-            a.emit_record_tail(data, len, padding, zero);
+            a.emit_record_tail(data, len, padding);
         }
         a.dup(HP, 32);
         if let Some(next) = first_stride {
@@ -814,15 +2138,15 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn variable_row(&self, scope: &Scope, plan: &VariableRecord<'_>, width: u32, zero: Reg, first_stride: Option<Reg>) -> Result<()> {
+    fn variable_row(&self, scope: &Scope, plan: &VariableRecord<'_>, width: u32,
+                    first_stride: Option<Reg>, facts: &SliceFacts<'_>) -> Result<()> {
         let a = &self.a;
         let mark = a.checkpoint();
         if plan.multiple {
-            self.multiple_tails(scope, plan, width, zero, first_stride)?;
+            self.multiple_tails(scope, plan, width, first_stride, facts)?;
             a.release(mark, &[]);
             return Ok(());
         }
-        let base = scope.vars[&plan.source];
         let mut data = None;
         for (i, field) in plan.fields.iter().enumerate() {
             if i != plan.bytes {
@@ -830,23 +2154,13 @@ impl Generator<'_> {
                 continue;
             }
             if i != 0 { a.bump(i as u32 * 32); }
-            let from = if literal(plan.from).and_then(number) == Some(0) {
-                None
-            } else {
-                Some(self.expr(scope, plan.from)?)
-            };
-            let len = self.expr(scope, plan.len)?;
-            if plan.checked { a.check_slice(base, from, len); }
-            a.dup(base, 32);
-            a.push_word(32);
-            a.op(ADD);
-            if let Some(from) = from { a.dup(from, 32); a.op(ADD); }
-            let ptr = a.take();
+            let (ptr, len) = self.record_slice(scope, facts, plan.source,
+                plan.from, plan.len, plan.checked)?;
             data = Some((ptr, len, a.record_padding(len)));
             a.push_word(width);
         }
         let (ptr, len, padding) = data.context("missing record tail")?;
-        a.emit_record_tail(ptr, len, padding, zero);
+        a.emit_record_tail(ptr, len, padding);
         a.dup(HP, 32);
         a.dup(len, 32);
         a.round_row(width - plan.bytes as u32 * 32);
@@ -876,18 +2190,44 @@ impl Asm {
         self.require_top();
     }
 
-    fn reserve_table(&self, count: Reg, selector: Option<[u8; 4]>, prefix: u32) -> Table {
+    fn reserve_table(&self, count: Reg, selector: Option<[u8; 4]>, prefix: u32, minimum: u32,
+                     empty: Option<Label>, bound: Option<u32>) -> Table {
+        if bound.is_none_or(|n| n > u32::MAX / minimum) {
+            self.dup(count, 32);
+            self.push_word(u32::MAX / minimum + 1);
+            self.op(LT);
+            self.require_top();
+        }
         let output = self.copy(HP);
-        let remaining = self.copy(count);
         self.push(&[0; 32][..prefix as usize]);
         if let Some(sig) = selector { self.push(&sig); }
         self.push_word(32);
         self.dup(count, 32);
         self.bump(prefix + if selector.is_some() { 68 } else { 64 });
-        let base = self.copy(HP);
-        let next = self.copy(base);
+        if let Some(exit) = empty {
+            self.dup(count, 32);
+            self.push_word(0);
+            self.op(EQ);
+            self.branch_top(exit);
+        }
+        self.dup(HP, 32);
+        self.dup(HP, 32);
+        self.dup(count, 32);
+        self.push_word(32);
+        self.op(MUL);
+        let base = self.store_words(3);
+        let next = base + 32;
+        let size = base + 64;
+        let bulk = self.label();
         let head = self.label();
         let done = self.label();
+        self.dup(count, 32);
+        self.dup(base, 32);
+        self.push_word(32);
+        self.op(DIV);
+        self.op(LT);
+        self.branch_top(bulk);
+        let remaining = self.copy(count);
         self.mark(head);
         self.dup(remaining, 32);
         self.push_word(0);
@@ -898,13 +2238,12 @@ impl Asm {
         self.op(SUB);
         self.pair(remaining, 32, SWAP);
         self.jump(head);
+        self.mark(bulk);
+        self.push(&0u32.to_be_bytes());
+        self.dup(size, 4);
+        self.op(DUP);
         self.mark(done);
-        self.dup(HP, 32);
-        self.dup(count, 32);
-        self.push_word(32);
-        self.op(MUL);
-        self.op(ADD);
-        self.store(HP);
+        self.advance(size);
         Table { output, base, next }
     }
 
@@ -921,13 +2260,31 @@ impl Asm {
         self.op(AND);
     }
 
-    fn variable_offsets(&self, cursor: Reg, bias: Reg, stop: Reg, width: u32, indirect: bool) {
-        let next = self.label();
-        let done = self.label();
+    fn uniform_offsets(&self, cursor: Reg, stop: Reg, stride: u32) {
+        let head = self.label();
+        let end = self.label();
+        self.mark(head);
         self.dup(cursor, 32);
         self.dup(stop, 32);
         self.op(EQ);
-        self.branch_top(done);
+        self.branch_top(end);
+        self.dup(cursor, 32);
+        self.push_word(stride);
+        self.op(ADD);
+        self.pair(cursor, 32, SWAP);
+        self.jump(head);
+        self.mark(end);
+    }
+
+    fn variable_offsets(&self, cursor: Reg, bias: Reg, width: u32, indirect: bool, may_be_empty: bool) {
+        let next = self.label();
+        let done = self.label();
+        if may_be_empty {
+            self.dup(cursor, 32);
+            self.dup(HP, 32);
+            self.op(GT);
+            self.branch_top(done);
+        }
         self.mark(next);
         self.dup(cursor, 32);
         self.load_word(cursor);
@@ -950,7 +2307,7 @@ impl Asm {
         self.dup(bias, 32);
         self.op(SUB);
         self.dup(cursor, 32);
-        self.dup(stop, 32);
+        self.dup(HP, 32);
         self.op(LT);
         self.branch_top(next);
         self.mark(done);

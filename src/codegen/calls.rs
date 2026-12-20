@@ -1,6 +1,129 @@
 use super::*;
 use crate::ir::Builtin;
 
+struct CheckedCall<'a> {
+    args: &'a [Value],
+    reply: Local,
+    error: Option<&'a [u8]>,
+}
+
+impl<'a> CheckedCall<'a> {
+    fn parse(call: &'a Stmt, guard: &'a Stmt) -> Option<Self> {
+        let Stmt::TupleDecl { bindings, value } = call else { return None };
+        let [ok, reply] = bindings.as_slice() else { return None };
+        let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value else { return None };
+        let Stmt::If { condition, then_body, else_branch: None } = guard else { return None };
+        let Expr::Unary { op: Token::Not, operand } = &condition.value else { return None };
+        if analysis::local(operand)? != *ok { return None; }
+        let error = match then_body.as_slice() {
+            [Stmt::Revert(None)] => None,
+            [Stmt::Revert(Some(Value { ty: Ty::Bytes, value: Expr::Constant(data), .. }))] => Some(data.as_slice()),
+            _ => return None,
+        };
+        Some(Self { args, reply: *reply, error })
+    }
+}
+
+pub(super) struct SelectedReply<'a> {
+    pub(super) slots: &'a [crate::abi::Slot],
+    pub(super) reply: Local,
+    pub(super) binding: Local,
+    pub(super) rest: &'a [Stmt],
+    pub(super) input: external::SelectedInput,
+    prior: Option<CheckedCall<'a>>,
+    request: CheckedCall<'a>,
+}
+
+impl<'a> SelectedReply<'a> {
+    pub(super) fn parse(input: external::SelectedInput, tail: &'a [Stmt]) -> Option<Self> {
+        let (prior, tail) = match tail {
+            [call, guard, Stmt::TupleDecl { .. }, ..] => {
+                let prior = CheckedCall::parse(call, guard)?;
+                if !matches!(prior.args[0].value, Expr::Constant(_) | Expr::Call { target: Target::Builtin(Builtin::Caller), .. })
+                    || !prior.args[1..].iter().all(|v| matches!(v.value, Expr::Constant(_)))
+                { return None; }
+                (Some(prior), &tail[2..])
+            }
+            _ => (None, tail),
+        };
+        let [send, ok, Stmt::Decl { binding, value: decode }, rest @ ..] = tail else { return None };
+        let request = CheckedCall::parse(send, ok)?;
+        let Expr::Call { target: Target::Decode { slots, selector: None }, args, .. } = &decode.value
+            else { return None };
+        if analysis::local(&args[0])? != request.reply || analysis::local(&request.args[2])? != input.id
+            || !request.args[..2].iter().all(|v| matches!(v.value, Expr::Constant(_)))
+        { return None; }
+        Some(Self { slots, reply: request.reply, binding: *binding, rest, input, prior, request })
+    }
+}
+
+impl Generator<'_> {
+    pub(super) fn send_selected_reply(&self, plan: &SelectedReply<'_>, raw: Reg) -> Result<()> {
+        let a = &self.a;
+        let scope = Scope::default();
+        if let Some(prior) = &plan.prior {
+            let [recipient, amount, payload] = prior.args else { unreachable!() };
+            let (Expr::Constant(amount), Expr::Constant(payload)) = (&amount.value, &payload.value) else { unreachable!() };
+            if !payload.is_empty() { a.push(payload); }
+            self.stack(&scope, recipient, 20, 0)?;
+            a.push_parts(amount, &u32::try_from(payload.len())?.to_be_bytes());
+            a.op(CALL);
+            a.checked_response(raw, prior.error, true)?;
+        }
+        self.send_selected(&scope, &plan.input, plan.request.args, 32, None)?;
+        a.checked_response(raw, plan.request.error, false)
+    }
+}
+
+impl Asm {
+    fn checked_response(&self, raw: Reg, error: Option<&[u8]>, discard: bool) -> Result<()> {
+        let success = self.label();
+        self.branch_top(success);
+        let drop_bytes = || {
+            self.pair(SCRATCH, 4, SWAP);
+            self.pair(raw, 4, POP);
+            self.push(&raw.to_be_bytes());
+            self.pair(SCRATCH, 4, DUP);
+            self.op(POP);
+        };
+        if let Some(data) = error {
+            drop_bytes();
+            let size = u32::try_from(data.len())?;
+            self.push_parts(&size.to_le_bytes(), data);
+            self.pair(if discard { raw } else { raw + 32 }, size.checked_add(4).context("error too large")?, REVERT);
+        } else {
+            self.pair(0, 0, REVERT);
+        }
+        self.mark(success);
+        if discard { drop_bytes(); }
+        Ok(())
+    }
+}
+
+fn zero(value: &Value) -> bool {
+    matches!(&value.value, Expr::Constant(bytes) if bytes.iter().all(|&byte| byte == 0))
+}
+
+fn joined_prefix(args: &[Value]) -> Option<(Local, Local, Local)> {
+    fn slice(v: &Value) -> Option<&[Value]> {
+        match &v.value {
+            Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } => Some(args),
+            _ => None,
+        }
+    }
+    let [base, start, cut] = slice(&args[0])? else { return None };
+    let [source, offset, len] = slice(&args[1])? else { return None };
+    let Expr::Binary { op: Token::Minus, left, right, .. } = &len.value else { return None };
+    let base = analysis::local(base)?;
+    let cut = analysis::local(cut)?;
+    if !zero(start) || analysis::local(source) != Some(base)
+        || analysis::local(offset) != Some(cut) || analysis::local(right) != Some(cut)
+    {
+        return None;
+    }
+    Some((base, cut, analysis::local(left)?))
+}
+
 impl Generator<'_> {
     pub(super) fn invoke(&self, scope: &Scope, node: &Value) -> Result<Vec<Reg>> {
         at_expression(node, self.invoke_inner(scope, node))
@@ -40,8 +163,8 @@ impl Generator<'_> {
                 && matches!(&args[1].value, Expr::Constant(n) if n.iter().all(|&b| b == 0)) =>
                 self.literal_prefix(scope, args, required),
             Target::Builtin(op @ (Builtin::Slice | Builtin::Concat))
-                if scope.jumps.is_some() && node.ty == Ty::Bytes =>
-                self.loop_bytes(scope, *op, args, required),
+                if node.ty == Ty::Bytes =>
+                self.build_bytes(scope, *op, args, required),
             Target::Builtin(name) => {
                 let regs = self.args(scope, args)?;
                 self.emit_builtin(*name, &regs, &node.ty, required)
@@ -61,13 +184,57 @@ impl Generator<'_> {
         let a = &self.a;
         match &input.value {
             Expr::Cast { value, .. } if let Some(width) = values::width(&value.ty) => {
-                let reg = self.expr(scope, value)?;
+                let reg = self.read_operand(scope, value)?;
                 Ok((a.num(reg + 32 - width), a.num(width)))
             }
+            Expr::Call { target: Target::Builtin(Builtin::Slice), args, checks }
+                if let Expr::Constant(data) = &args[0].value && zero(&args[1]) =>
+            {
+                let (len, size) = self.prefix_length(scope, &args[2], data.len(), !matches!(checks, Checks::Proven))?;
+                let ptr = a.copy(HP);
+                if size != 0 {
+                    a.push(data);
+                    a.bump(size);
+                }
+                Ok((ptr, len))
+            }
+            Expr::Call { target: Target::Builtin(Builtin::Slice), args, checks }
+                if let Some(base) = analysis::local(&args[0]) && zero(&args[1]) =>
+            {
+                let base = scope.vars[&base];
+                let len = self.read_operand(scope, &args[2])?;
+                if !matches!(checks, Checks::Proven) { a.check_prefix(base, len); }
+                Ok((a.add(base, 32), len))
+            }
             Expr::Call { target: Target::Builtin(Builtin::Slice), args, checks } => {
+                if let Expr::Call { target: Target::Builtin(Builtin::Slice), args: inner, checks: first } = &args[0].value
+                    && let Some(id) = analysis::local(&inner[0]) && zero(&inner[1])
+                    && let Expr::Constant(bytes) = &args[1].value
+                    && bytes.len() == 32 && bytes[..28].iter().all(|&b| b == 0)
+                    && let offset = u32::from_be_bytes(bytes[28..].try_into()?)
+                    && offset > 0 && offset <= u32::MAX - 32
+                {
+                    let base = scope.vars[&id];
+                    let size = self.read_operand(scope, &inner[2])?;
+                    if !matches!(first, Checks::Proven) { a.check_prefix(base, size); }
+                    let len = self.read_operand(scope, &args[2])?;
+                    if !matches!(checks, Checks::Proven) {
+                        a.push_word(offset - 1);
+                        a.dup(size, 32);
+                        a.op(LT);
+                        a.require_top();
+                        a.dup(len, 32);
+                        a.dup(size, 32);
+                        a.push_word(offset - 1);
+                        a.op(SUB);
+                        a.op(LT);
+                        a.require_top();
+                    }
+                    return Ok((a.add(base, 32 + offset), len));
+                }
                 let (ptr, size) = self.hash_range(scope, &args[0])?;
                 if matches!(&args[1].value, Expr::Constant(bytes) if bytes.iter().all(|&b| b == 0)) {
-                    let len = self.expr(scope, &args[2])?;
+                    let len = self.read_operand(scope, &args[2])?;
                     if !matches!(checks, Checks::Proven) {
                         a.dup(len, 32);
                         a.dup(size, 32);
@@ -78,14 +245,25 @@ impl Generator<'_> {
                     }
                     return Ok((ptr, len));
                 }
-                let offset = self.expr(scope, &args[1])?;
-                let len = self.expr(scope, &args[2])?;
+                let offset = self.read_operand(scope, &args[1])?;
+                let len = self.read_operand(scope, &args[2])?;
                 if !matches!(checks, Checks::Proven) {
                     self.slice_bounds(|| a.dup(size, 32), offset, len);
                 }
                 Ok((a.bin(ptr, ADD, offset), len))
             }
             Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } => {
+                if let Some((base, cut, end)) = joined_prefix(args) {
+                    let (base, cut, end) = (scope.vars[&base], scope.vars[&cut], scope.vars[&end]);
+                    a.check_prefix(base, end);
+                    a.dup(cut, 32);
+                    a.dup(end, 32);
+                    a.push_word(1);
+                    a.op(ADD);
+                    a.op(LT);
+                    a.require_top();
+                    return Ok((a.add(base, 32), end));
+                }
                 let (left, x) = self.hash_range(scope, &args[0])?;
                 let (right, y) = self.hash_range(scope, &args[1])?;
                 let start = a.copy(HP);
@@ -128,17 +306,17 @@ impl Generator<'_> {
         a.mark(valid);
     }
 
-    fn loop_bytes(&self, scope: &Scope, op: Builtin, args: &[Value], required: bool) -> Result<Vec<Reg>> {
+    fn build_bytes(&self, scope: &Scope, op: Builtin, args: &[Value], required: bool) -> Result<Vec<Reg>> {
         let a = &self.a;
-        let operand = |v: &Value| match v.value {
-            Expr::Local(id) => Ok(scope.vars[&id]),
-            _ => self.expr(scope, v),
-        };
-        let x = operand(&args[0])?;
-        let y = operand(&args[1])?;
+        let x = self.read_operand(scope, &args[0])?;
         let mut parts = Vec::with_capacity(2);
-        if op == Builtin::Slice {
-            let len = operand(&args[2])?;
+        if op == Builtin::Slice && zero(&args[1]) {
+            let len = self.read_operand(scope, &args[2])?;
+            if required { a.check_prefix(x, len); }
+            parts.push((a.add(x, 32), len));
+        } else if op == Builtin::Slice {
+            let y = self.read_operand(scope, &args[1])?;
+            let len = self.read_operand(scope, &args[2])?;
             if required {
                 self.slice_bounds(|| a.load_word(x), y, len);
             }
@@ -149,6 +327,7 @@ impl Generator<'_> {
             a.op(ADD);
             parts.push((a.take(), len));
         } else {
+            let y = self.read_operand(scope, &args[1])?;
             for ptr in [x, y] {
                 parts.push((a.add(ptr, 32), a.length(ptr)));
             }
@@ -200,17 +379,23 @@ impl Generator<'_> {
         Ok(Vec::new())
     }
 
-    fn literal_prefix(&self, scope: &Scope, args: &[Value], required: bool) -> Result<Vec<Reg>> {
-        let Expr::Constant(data) = &args[0].value else { bail!("expected literal bytes") };
+    fn prefix_length(&self, scope: &Scope, value: &Value, size: usize, required: bool) -> Result<(Reg, u32)> {
         let a = &self.a;
-        let len = self.expr(scope, &args[2])?;
-        let size = u32::try_from(data.len())?;
+        let len = self.read_operand(scope, value)?;
+        let size = u32::try_from(size)?;
         if required {
             a.dup(len, 32);
             a.push_word(size.checked_add(1).context("slice too large")?);
             a.op(LT);
             a.require_top();
         }
+        Ok((len, size))
+    }
+
+    fn literal_prefix(&self, scope: &Scope, args: &[Value], required: bool) -> Result<Vec<Reg>> {
+        let Expr::Constant(data) = &args[0].value else { bail!("expected literal bytes") };
+        let a = &self.a;
+        let (len, size) = self.prefix_length(scope, &args[2], data.len(), required)?;
         let ptr = a.copy(HP);
         a.dup(len, 32);
         a.push(data);
@@ -271,6 +456,15 @@ impl Generator<'_> {
 }
 
 impl Asm {
+    pub(super) fn check_prefix(&self, base: Reg, len: Reg) {
+        self.dup(len, 32);
+        self.load_word(base);
+        self.push_word(1);
+        self.op(ADD);
+        self.op(LT);
+        self.require_top();
+    }
+
     fn copy_code(&self, address: Reg, offset: Reg, len: Reg) -> Reg {
         let max = self.num(u32::MAX);
         let in_range = self.label();

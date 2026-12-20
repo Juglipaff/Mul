@@ -74,6 +74,88 @@ fn patterned(n: usize) -> Vec<u8> {
     (0..n).map(|i|(i*73+19) as u8).collect()
 }
 
+mod selected_forwarding {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn dispatch(target: &str, inputs: &[Vec<u8>], exit: &str) -> String {
+        let mut source = format!("bytes payload={};", literal(&inputs[0]));
+        for (i, data) in inputs.iter().enumerate().skip(1) {
+            source.push_str(&format!("if((callvalue() & 255)=={i}){{payload={};}}", literal(data)));
+        }
+        format!("{source}(bool ok,bytes reply)=call({target},0,payload);{exit}")
+    }
+
+    #[test]
+    fn actual_reply_overrides_request_size_and_contents() {
+        let inputs = [0, 1, 32, 33, 257].map(patterned);
+        for target in ["$echo", "$fail", "$counter"] {
+            let code = dispatch(target, &inputs, "if(!ok){revert;}halt reply;");
+            let cases = [0, 1, 2, 3, 4, 5, 255, 257].map(|value| {
+                let chosen = inputs.get((value & 255) as usize).unwrap_or(&inputs[0]);
+                let outcome = match target {
+                    "$echo" => Returned(bytes(chosen)),
+                    "$counter" => Returned(bytes(&word(1))),
+                    _ => Reverted(vec![]),
+                };
+                (value, outcome)
+            });
+            run(&code, &cases);
+        }
+    }
+
+    #[test]
+    fn plain_comparisons_do_not_truncate_high_bits() {
+        let inputs = [0, 12, 32, 63, 256].map(patterned);
+        let code = dispatch("$echo", &inputs, "if(!ok){revert;}halt reply;")
+            .replace("(callvalue() & 255)", "callvalue()");
+        run(&code, &[(4,Returned(bytes(&inputs[4]))),
+            ((1u128 << 95) | 4, Returned(bytes(&inputs[0])))]);
+    }
+
+    #[test]
+    fn overlapping_and_duplicate_guards_keep_the_last_assignment() {
+        let init = "bytes payload='base';
+            if((callvalue() & 3)==1){payload='old';}
+            if((callvalue() & 3)==2){payload='two';}
+            if((callvalue() & 3)==1){payload='new';}
+            if((callvalue() & 4)==4){payload='last';}";
+        let code = format!("{init}(bool ok,bytes reply)=call($echo,0,payload);if(!ok){{revert;}}revert reply;");
+        run(&code, &[(0,Reverted(bytes(b"base"))), (1,Reverted(bytes(b"new"))),
+            (2,Reverted(bytes(b"two"))), (5,Reverted(bytes(b"last")))]);
+    }
+
+    #[test]
+    fn checked_guards_and_later_reads_still_observe_the_input() {
+        let code = "bytes payload='default';if(callvalue()==1){payload='one';}
+            if(7/callvalue()==3){payload='two';}
+            if(callvalue()<3){payload='last';}
+            (bool ok,bytes reply)=call($counter,0,payload);if(!ok){revert;}
+            halt concat(payload,reply);";
+        run(code, &[(0,Reverted(vec![])),
+            (1,Returned(bytes(&[b"last".to_vec(), word(1)].concat()))),
+            (3,Returned(bytes(&[b"default".to_vec(), word(1)].concat())))]);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(18))]
+
+        #[test]
+        fn runtime_selection_frames_every_length_and_preserves_failures(
+            widths in prop::collection::vec(0usize..600, 4..9),
+            key in 0u128..11, high in any::<u64>(), fail in any::<bool>(),
+        ) {
+            let inputs: Vec<_> = widths.into_iter().map(|n| patterned(if n == 20 { 21 } else { n })).collect();
+            let target = if fail { "$fail" } else { "$echo" };
+            let expected = inputs.get(key as usize).unwrap_or(&inputs[0]);
+            let value = key | (u128::from(high) << 8);
+            let checked = dispatch(target, &inputs, "if(!ok){revert;}halt reply;");
+            run(&checked, &[(value, if fail { Reverted(vec![]) } else { Returned(bytes(expected)) })]);
+            run(&dispatch(target, &inputs, "halt reply;"), &[(value, Returned(bytes(expected)))]);
+        }
+    }
+}
+
 mod behavior {
     use super::*;
     use sha3::{Digest,Keccak256};

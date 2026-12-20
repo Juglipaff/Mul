@@ -60,6 +60,166 @@ mod benchmark {
     }
 
     #[test]
+    fn batch_packing_stays_within_five_times_handwritten_execution() {
+        compare_execution("pack/", record_layouts::cases, &["layout/pack/"], 177);
+    }
+
+    #[test]
+    fn decoding_and_rejection_stay_within_five_times_handwritten_execution() {
+        compare_execution("decode/", record_layouts::cases, &["layout/decode/", "layout/invalid/"], 269);
+    }
+
+    #[test]
+    fn scratch_and_retention_stay_within_five_times_handwritten_execution() {
+        compare_execution("scratch/", composite_controls::cases, &["retention/"], 27);
+    }
+
+    #[test]
+    fn decoded_record_mutations_stay_within_five_times_handwritten_execution() {
+        compare_execution("records/", |_| Vec::new(), &[], 52);
+    }
+
+    #[test]
+    fn ragged_and_consecutive_frames_stay_within_five_times_handwritten_execution() {
+        compare_execution("ragged/", |_| scalar_controls::frames(), &["runtime_frame/"], 28);
+    }
+
+    #[test]
+    fn snapshots_require_canonical_rows_even_when_no_edits_run() {
+        let env = &fixture().0;
+        let check = |raw: &[u8], expected: Option<Vec<u8>>| {
+            let source = format!("struct Item {{address owner;uint amount;bytes memo;}}
+                (bool ok,bytes reply)=call(0x0000000000000000000000000000000000000004,0,0x{});
+                if(!ok){{revert 'call';}} Item[] live=(Item[]).decode(reply);Item[] saved=live;
+                uint i=0;while{{if(i==callvalue()){{break;}}
+                    uint k=i%len(live);live[k].amount=live[k].amount+i;i=i+1;}}
+                halt concat(saved,live);", hex::encode(raw));
+            let code = mulc::compile(&source).unwrap();
+            let case = Case {
+                name: "decoded snapshot".into(), source, value: 0, calls: 1, revert: expected.is_none(),
+                expected: expected.unwrap_or_default(), native: vec![], hand: vec![],
+            };
+            env.measure(&case, "snapshot", Some(&code));
+        };
+        for width in [0usize,1,32,33] {
+            let memo = vec![0x39; width];
+            let rows = [7u128,9].map(|n| Token::Tuple(vec![
+                address(env.executor), num(n), Token::Bytes(memo.clone()),
+            ]));
+            let raw = encode(&[Token::Array(rows.to_vec())]);
+            let values = [7u128,9].map(|n| frame(&[env.executor.as_slice().to_vec(),word(n),frame(&memo)].concat()));
+            check(&raw, Some(table(&[values.clone(),values].concat())));
+            let last = 128 + 128 + width.div_ceil(32)*32;
+            for index in [0,31,32,63,64,95,96,127,128,223,224,255,last,last+95,last+96,last+127] {
+                let mut invalid = raw.clone();
+                invalid[index] ^= 1;
+                check(&invalid, None);
+            }
+            if width%32 != 0 {
+                let mut invalid = raw.clone();
+                *invalid.last_mut().unwrap() = 1;
+                check(&invalid, None);
+            }
+            check(&raw[..raw.len()-1], None);
+            check(&[raw,vec![0;32]].concat(), None);
+        }
+    }
+
+    #[test]
+    fn retained_output_respects_the_seed_counter_filter_and_field_order() {
+        let source = records::scratch_program(false);
+        let owner = fixture().0.executor.as_slice();
+        let row = |i, edited| {
+            let memo = if edited { frame(&[255]) } else { frame(&[]) };
+            frame(&[owner.to_vec(), word(i), memo].concat())
+        };
+        let pair = |even, odd| table(&[row(even, false), row(odd, false)]);
+        let digest = |seed: &[u8], counters: &[u128]| {
+            frame(&counters.iter().fold(seed.to_vec(), |prev, &i| {
+                Keccak256::new().chain_update(prev).chain_update(word(i)).finalize().to_vec()
+            }))
+        };
+        let regular = digest(&[], &[1,2,3,4]);
+        for (from, to, fields) in [
+            ("xs,saved,other", "saved,xs,other", [pair(2,1), pair(4,3), row(4,true), regular.clone()]),
+            ("i%3==0", "i%3!=0", [pair(4,3), pair(2,1), row(3,true), regular]),
+            ("i=i+1", "i=i+2", [pair(4,0), pair(2,0), row(4,true), digest(&[], &[2,4])]),
+            ("digest=0x;", "digest=0x42;", [pair(4,3), pair(2,1), row(4,true), digest(&[66], &[1,2,3,4])]),
+        ] {
+            let code = mulc::compile(&source.replace(from, to)).unwrap();
+            sample(to, &code, 4 | (2 << 8), frame(&fields.concat()));
+        }
+    }
+
+    #[test]
+    fn selected_requests_preserve_call_order_payloads_and_rollback() {
+        let (env, imports) = fixture();
+        let rows = |marker| encode(&[Token::Array(vec![Token::Tuple(vec![
+            Token::Bytes(vec![marker; 33]), num(73), Token::Bytes(vec![marker; 7]),
+        ])])]);
+        let (default, first, second) = (rows(1), rows(2), rows(3));
+        let trailing = [rows(4), vec![0; 32]].concat();
+        let hex = |data: &[u8]| format!("0x{}", hex::encode(data));
+        let selector = format!("bytes input={};
+            if((callvalue() & 1)==1){{input={};}}
+            if(callvalue()==3){{input={};}}
+            if(callvalue()==5){{input={};}}",
+            hex(&default), hex(&first), hex(&second), hex(&trailing));
+        for n in [0, 1, 4, 31, 32, 65] {
+            let tail = format!("(bool paid,bytes note)=call(0x0000000000000000000000000000000000000004,1,{});
+                if(!paid){{revert 'pay';}}
+                (bool ok,bytes reply)=call(0x0000000000000000000000000000000000000004,0,input);
+                if(!ok){{revert 'echo';}}
+                Row[] xs=((bytes,uint8,bytes)[]).decode(reply); halt xs[0].id;", hex(&vec![0xab;n]));
+            let source = |init: &str| format!("struct Row {{ bytes first; uint id; bytes last; }}{init}{tail}");
+            let selected = mulc::compile(&source(&selector)).unwrap();
+            for (value, payload) in [(1, &first), (2, &default), (3, &second),
+                (5, &trailing), ((1u128 << 96) + 3, &first)] {
+                let reject = value == 5;
+                let case = Case {
+                    name: format!("selected reply {n}/{value}"), value, calls: 2, revert: reject,
+                    expected: if reject { vec![] } else { word(73) },
+                    source: source(&format!("bytes input={};",hex(payload))), native: vec![], hand: vec![],
+                };
+                let (_, actual) = env.measure(&case, "selected", Some(&selected));
+                let (_, expected) = env.measure(&case, "direct", Some(&compile(&case,imports)));
+                assert_eq!(actual, expected, "{}", case.name);
+            }
+        }
+    }
+
+    fn compare_execution(prefix: &str, pairs: fn(&Env) -> Vec<Comparison>, groups: &[&str], minimum: usize) {
+        let (env, imports) = fixture();
+        let mut programs = BTreeMap::new();
+        let mut failures = Vec::new();
+        let mut measured = std::collections::BTreeSet::new();
+        let mut measure = |c: &Case| {
+            let code = programs.entry(c.source.clone()).or_insert_with(|| compile(c, imports));
+            let (mul, observed) = env.measure(c, "Mul", Some(code));
+            let (hand, expected) = env.measure(c, "hand", Some(&c.hand));
+            assert_eq!(observed, expected, "{} effects", c.name);
+            let gas = metrics::signed(&mul, "execution_gas");
+            let reference = metrics::signed(&hand, "execution_gas");
+            if gas > 5 * reference {
+                failures.push(format!("{} {gas} > 5 * {reference}", c.name));
+            }
+            assert!(measured.insert(c.name.clone()), "duplicate workload {}", c.name);
+        };
+        for c in catalog(env).0.iter().filter(|c| c.name.starts_with(prefix)) {
+            measure(c);
+        }
+        for pair in pairs(env).into_iter().filter(|c| groups.iter().any(|group| c.name.starts_with(group))) {
+            let (hand, native, ..) = reference_programs(env, &pair);
+            measure(&Case {
+                name: pair.name, source: pair.source, value: pair.value, expected: pair.expected,
+                calls: pair.calls, revert: pair.revert, hand, native,
+            });
+        }
+        assert!(measured.len() >= minimum, "only {} {prefix} workloads", measured.len());
+        assert!(failures.is_empty(), "{} over budget\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
     fn native_framing_cost_tracks_returned_rows() {
         let (env, imports) = fixture();
         let cases = catalog(env).0;
@@ -286,6 +446,88 @@ mod benchmark {
 
     fn table(rows: &[Vec<u8>]) -> Vec<u8> {
         [(rows.len() as u32).to_le_bytes().to_vec(), rows.concat()].concat()
+    }
+
+    fn edited_literal(width: usize, index: Option<usize>, alias: bool, reverse: bool, reject: bool) {
+        let pool: Vec<u8> = (0..97).map(|i| (31*i+5) as u8).collect();
+        let mut rows = vec![row(20,&[0xaa]),row(30,&[]),row(40,&[0xba,0xbe])];
+        let (ty,initial,update) = if let Some(i) = index {
+            ("Row[]", "[Row(20,0xaa),Row(30,0x),Row(40,0xbabe)]",
+                format!("live[{i}]=Row(91,next);"))
+        } else {
+            ("Row", "Row(20,0xaa)", "live.memo=next;".to_owned())
+        };
+        let edit = if alias { format!("{ty} saved=live;{update}") }
+            else { format!("{update}{ty} saved={initial};") };
+        let pair = if reverse { "live,saved" } else { "saved,live" };
+        let exit = if reject { "revert" } else { "halt" };
+        let source = format!("struct Row {{uint amount;bytes memo;}}
+            struct State {{{ty} first;{ty} second;}}
+            bytes next=slice(0x{},0,callvalue());{ty} live={initial};{edit}
+            {exit} State({pair});", hex::encode(&pool));
+        let invalid = width > pool.len() || index.is_some_and(|i| i >= rows.len());
+        let expected = if invalid {
+            Vec::new()
+        } else {
+            let encode = |rows: &[Vec<u8>]| if index.is_some() { table(rows) } else { rows[0].clone() };
+            let saved = encode(&rows);
+            rows[index.unwrap_or(0)] = row(if index.is_some() { 91 } else { 20 }, &pool[..width]);
+            let live = encode(&rows);
+            if reverse { frame(&[live,saved].concat()) } else { frame(&[saved,live].concat()) }
+        };
+        let case = Case { name: "edited literal".into(), source, value: width as u128, expected,
+            revert: reject || invalid, calls: 0, hand: vec![], native: vec![] };
+        let (gas,_) = costs("edited literal", &compile(&case,&fixture().1), &case);
+        if !invalid { assert!(gas < 185_000, "{index:?} width={width} gas={gas}"); }
+    }
+
+    #[test]
+    fn edited_literal_snapshots_frame_only_the_replaced_bytes() {
+        for width in [0,1,31,32,33,65,97,98] {
+            for index in [None,Some(0),Some(1),Some(2),Some(3)] {
+                edited_literal(width,index,true,false,false);
+                edited_literal(width,index,false,true,true);
+            }
+        }
+    }
+
+    #[test]
+    fn edited_literal_nested_fields_update_all_parent_lengths_without_changing_counts() {
+        let source = "struct Row {uint amount;bytes memo;}
+            struct Portfolio {Row[] rows;bool enabled;}
+            struct Pair {Portfolio old;Portfolio live;}
+            bytes next=slice('abcdefgh',0,callvalue());
+            Portfolio live=Portfolio([Row(1,0x),Row(2,0xaa)],true);
+            Portfolio old=live;live.rows[1].memo=next;halt Pair(old,live);";
+        let portfolio = |bytes: &[u8]| frame(&[table(&[row(1,&[]),row(2,bytes)]), vec![1]].concat());
+        let code = mulc::compile(source).unwrap();
+        for width in [0,1,5,8] {
+            let expected = frame(&[portfolio(&[0xaa]),portfolio(&b"abcdefgh"[..width])].concat());
+            let work = sample("nested edit",&code,width as u128,expected);
+            assert!(work.gas < 185_000);
+        }
+    }
+
+    #[test]
+    fn edited_literal_replacement_cannot_erase_a_failing_initializer() {
+        let source = "struct Row {uint amount;bytes memo;}
+            struct Pair {Row old;Row live;}
+            bytes next=bytes(callvalue());Row live=Row(1,slice(0xaa,callvalue(),1));
+            live.memo=next;Row old=Row(2,0xbb);halt Pair(old,live);";
+        let case = Case { name: "failing initializer".into(), source: source.into(), value: 1,
+            expected: vec![], revert: true, calls: 0, hand: vec![], native: vec![] };
+        costs("failing initializer", &compile(&case,&fixture().1), &case);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20))]
+        #[test]
+        fn edited_literal_snapshots_keep_independent_lengths(
+            width in 0usize..100, index in proptest::option::of(0usize..4),
+            alias in any::<bool>(), reverse in any::<bool>(), reject in any::<bool>(),
+        ) {
+            edited_literal(width,index,alias,reverse,reject);
+        }
     }
 
     #[test]

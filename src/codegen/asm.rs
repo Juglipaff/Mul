@@ -52,6 +52,7 @@ pub struct Asm {
     labels: RefCell<Vec<Option<usize>>>,
     patches: RefCell<Vec<(usize,Label)>>,
     registers: RefCell<Registers>,
+    initial_blob: std::cell::Cell<Option<(Reg, u32)>>,
 }
 
 type Fixup = (usize, Label);
@@ -171,6 +172,12 @@ impl Asm {
         out[0] = PUSH;
         out[1..5].copy_from_slice(&size.to_be_bytes());
         out[33..37].copy_from_slice(&size.to_be_bytes());
+        if let Some((reg, bytes)) = self.initial_blob.get() {
+            let limit = size.checked_add(bytes).context("initial bytes exceed V1 limit")?;
+            out[33..37].copy_from_slice(&limit.to_be_bytes());
+            let pointer = 33 + reg as usize;
+            out[pointer..pointer+4].copy_from_slice(&size.to_be_bytes());
+        }
         out.extend(code);
         bytecode::validate(&out)?;
         Ok(out)
@@ -181,6 +188,20 @@ impl Asm {
         debug_assert!(regs.live.is_empty() && regs.free.is_empty());
         regs.top = size;
         regs.peak = regs.peak.max(size);
+    }
+
+    pub(super) fn seed_blob(&self, data: &[u8]) -> Option<Reg> {
+        if !self.code.borrow().is_empty() || !self.labels.borrow().is_empty() || self.top() < ARGS {
+            return None;
+        }
+        let len = u32::try_from(data.len()).ok()?;
+        let bytes = len.checked_add(32)?;
+        let ptr = self.reg();
+        let mut header = [0; 32];
+        header[28..].copy_from_slice(&len.to_be_bytes());
+        self.push_parts(&header, data);
+        self.initial_blob.set(Some((ptr, bytes)));
+        Some(ptr)
     }
 
     pub fn zeroed_reg(&self) -> Reg {
@@ -279,6 +300,23 @@ impl Asm {
         let r = self.reg();
         self.store(r);
         r
+    }
+
+    pub(super) fn reg_group(&self, words: u32) -> Reg {
+        let mut regs = self.registers.borrow_mut();
+        let first = regs.top;
+        regs.live.extend((0..words).map(|index| first + index * 32));
+        regs.top += words * 32;
+        regs.peak = regs.peak.max(regs.top);
+        first
+    }
+
+    pub(super) fn store_words(&self, words: u32) -> Reg {
+        let size = words * 32;
+        let first = self.reg_group(words);
+        self.pair(first, size, SWAP);
+        self.pop_top(size);
+        first
     }
 
     pub fn set(&self, dst: Reg, src: Reg) {
@@ -423,11 +461,21 @@ impl Asm {
     }
 
     pub fn zero(&self, a: Reg) -> Reg {
-        self.bin(a,EQ,self.num(0))
+        self.push(&[0; 31]);
+        self.dup(a, 32);
+        self.push_word(0);
+        self.op(EQ);
+        self.take()
     }
 
     pub fn le(&self, a: Reg, b: Reg) -> Reg {
-        self.zero(self.bin(b,LT,a))
+        self.push(&[0; 62]);
+        self.dup(b, 32);
+        self.dup(a, 32);
+        self.op(LT);
+        self.push_word(0);
+        self.op(EQ);
+        self.take()
     }
 
     pub fn repeat(&self, count: Reg, body: impl FnOnce(Reg) -> Result<()>) -> Result<()> {
@@ -436,9 +484,15 @@ impl Asm {
         let head = self.label();
         let end = self.label();
         self.mark(head);
-        self.temporaries(|| self.branch(self.bin(i,EQ,count),end));
+        self.dup(i, 32);
+        self.dup(count, 32);
+        self.op(EQ);
+        self.branch_top(end);
         body(i)?;
-        self.set(i,self.add(i,1));
+        self.dup(i, 32);
+        self.push_word(1);
+        self.op(ADD);
+        self.store(i);
         self.jump(head);
         self.mark(end);
         self.release(mark,&[]);

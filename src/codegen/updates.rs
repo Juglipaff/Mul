@@ -1,5 +1,125 @@
 use super::*;
 
+impl Generator<'_> {
+    pub(super) fn reduce_record_tail(
+        &self, scope: &mut Scope, id: Local, original: Reg, count: Reg, actions: &[Stmt], trim: Option<&Value>,
+    ) -> Result<Option<Reg>> {
+        let Some((Stmt::While(body), prefix @ [Stmt::Decl { .. }, Stmt::Decl { .. }])) =
+            actions.split_last() else { return Ok(None) };
+        let Some(loop_info) = Counted::parse(body) else { return Ok(None) };
+        let Some((table, column, heap::WordFold::SumTail { accumulator, pop })) =
+            heap::WordFold::parse(loop_info.steps, loop_info.id) else { return Ok(None) };
+        if table != id || !loop_info.zero_based(prefix) { return Ok(None); }
+        let Some(seed) = initializer(prefix, accumulator) else { return Ok(None) };
+        if seed.ty != Ty::Uint || !matches!(seed.value, Expr::Constant(_)) { return Ok(None); }
+        match (pop, trim.map(|v| &v.value)) {
+            (true, None) => (),
+            (false, Some(Expr::Binary { op: Token::Minus, left, right, .. }))
+                if local(right) == Some(loop_info.id)
+                    && matches!(&left.value, Expr::Call { target: Target::Builtin(Builtin::Len), args, .. }
+                        if local(&args[0]) == Some(id)) => (),
+            _ => return Ok(None),
+        }
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let removed = self.read_operand(scope, loop_info.limit)?;
+        a.dup(removed, 32);
+        a.dup(count, 32);
+        a.push_word(1);
+        a.op(ADD);
+        a.op(LT);
+        a.require_top();
+        let kept = a.bin(count, SUB, removed);
+        let sum = self.read_operand(scope, seed)?;
+        let base = a.add(original, 32 * (column as u32 + 1));
+        a.sum_record_tail(original, kept, removed, base, sum)?;
+        a.release(mark, &[sum, removed, kept]);
+        scope.vars.insert(accumulator, sum);
+        scope.vars.insert(loop_info.id, removed);
+        Ok(Some(kept))
+    }
+}
+
+impl Asm {
+    pub(in crate::codegen) fn sum_record_tail(
+        &self, ptr: Reg, kept: Reg, removed: Reg, base: Reg, sum: Reg,
+    ) -> Result<()> {
+        let head = self.label();
+        let done = self.label();
+        self.dup(removed, 32);
+        self.push_word(0);
+        self.op(EQ);
+        self.branch_top(done);
+        let start = self.bin(ptr, ADD, self.scale(kept, true));
+        let cursor = self.bin(start, ADD, self.scale(removed, true));
+        let first = self.add(start, 32);
+        self.dup(sum, 32);
+        self.mark(head);
+        self.push(&[0; 4]);
+        self.load_word(cursor);
+        self.dup(base, 32);
+        self.op(ADD);
+        self.push(&32u32.to_be_bytes());
+        self.op(DUP);
+        self.op(ADD);
+        self.op(ADD);
+        self.dup(cursor, 32);
+        self.push_word(32);
+        self.op(SUB);
+        self.pair(cursor, 32, SWAP);
+        self.dup(first, 32);
+        self.op(GT);
+        self.branch_top(head);
+        self.store(sum);
+        self.mark(done);
+        Ok(())
+    }
+
+    pub(in crate::codegen) fn retained_indices(
+        &self, count: Reg, pick: Reg, period: u32, start: u32,
+    ) -> [Reg; 5] {
+        let pair = |n| {
+            self.dup(n, 32);
+            self.push_word(254);
+            self.op(AND);
+            self.dup(n, 32);
+            self.push_word(1);
+            self.op(SUB);
+            self.push_word(1);
+            self.op(OR);
+        };
+        pair(count);
+        let snapshot = self.label();
+        let detached = self.label();
+        self.dup(pick, 32);
+        self.push_word(1);
+        self.op(SUB);
+        self.dup(count, 32);
+        self.op(LT);
+        self.branch_top(snapshot);
+        self.push(&[0; 64]);
+        self.jump(detached);
+        self.mark(snapshot);
+        pair(pick);
+        self.mark(detached);
+        if period == 2 {
+            self.dup(start + 32, 32);
+        } else {
+            self.dup(count, 32);
+            if period <= u8::MAX as u32 {
+                self.push(&[0; 31]);
+                self.dup(count, 32);
+                self.push_word(period);
+                self.op(MOD);
+                self.push_word(0);
+                self.op(EQ);
+                self.op(SUB);
+            }
+        }
+        std::array::from_fn(|i| start + 32 * i as u32)
+    }
+}
+
 #[derive(Clone,Copy)]
 enum Part<'a> {
     Constant(u32),
@@ -116,7 +236,141 @@ impl<'a> Write<'a> {
     }
 }
 
+#[derive(Default)]
+struct SnapshotFrame {
+    data: Vec<u8>,
+    payload: Option<(Local, usize)>,
+    lengths: Vec<(usize, u32)>,
+}
+
+impl SnapshotFrame {
+    fn literal(value: &Value) -> bool {
+        matches!(value.value, Expr::Constant(_))
+            || children(value).is_some_and(|items| items.iter().all(Self::literal))
+    }
+
+    fn append(
+        &mut self, value: &Value, edit: Option<(&[Part<'_>], &Value)>,
+    ) -> Option<bool> {
+        if let Some(([], replacement)) = edit { return self.append(replacement, None); }
+        match &value.value {
+            Expr::Local(id) if value.ty == Ty::Bytes && self.payload.is_none() => {
+                self.payload = Some((*id, self.data.len()));
+                self.data.extend([0;4]);
+                Some(true)
+            }
+            Expr::Constant(bytes) => {
+                if self.data.len().checked_add(bytes.len())? > 64 * 1024 { return None; }
+                if value.ty == Ty::Bytes { self.data.extend((bytes.len() as u32).to_le_bytes()); }
+                else if values::width(&value.ty)? as usize != bytes.len() { return None; }
+                self.data.extend_from_slice(bytes);
+                Some(value.ty == Ty::Bytes)
+            }
+            _ => {
+                let items = children(value)?;
+                let count = matches!(value.ty, Ty::Array(_, None));
+                if items.is_empty() && !count { return None; }
+                let begin = self.data.len();
+                if begin > 64 * 1024 { return None; }
+                self.data.extend([0;4]);
+                let previous = self.payload.is_some();
+                let mut sized = false;
+                for (i, item) in items.iter().enumerate() {
+                    let child = match edit {
+                        Some(([Part::Constant(n), rest @ ..], new)) if *n as usize == i => Some((rest, new)),
+                        _ => None,
+                    };
+                    sized |= self.append(item, child)?;
+                }
+                if count {
+                    self.data[begin..begin+4].copy_from_slice(&u32::try_from(items.len()).ok()?.to_le_bytes());
+                } else if !sized {
+                    self.data.drain(begin..begin+4);
+                } else {
+                    let size = u32::try_from(self.data.len() - begin - 4).ok()?;
+                    if !previous && self.payload.is_some() { self.lengths.push((begin,size)); }
+                    else { self.data[begin..begin+4].copy_from_slice(&size.to_le_bytes()); }
+                }
+                Some(count || sized)
+            }
+        }
+    }
+
+    fn parse(body: &[Stmt]) -> Option<(Self, u8)> {
+        let [Stmt::Decl { binding: live, value: init }, second, third, exit] = body else { return None };
+        let (saved, original, assignment) = match (second, third) {
+            (Stmt::Decl { binding, value }, edit) if local(value) == Some(*live) =>
+                (binding, init, edit),
+            (edit, Stmt::Decl { binding, value }) if Self::literal(value) =>
+                (binding, value, edit),
+            _ => return None,
+        };
+        let (result, op) = match exit {
+            Stmt::Halt(Some(v)) => (v, RETURN),
+            Stmt::Revert(Some(v)) => (v, REVERT),
+            _ => return None,
+        };
+        let Expr::Call { target: Target::Constructor, args, .. } = &result.value else { return None };
+        let [left, right] = args.as_slice() else { return None };
+        let (first, last) = (local(left)?, local(right)?);
+        if !((first == *saved && last == *live) || (first == *live && last == *saved)) { return None; }
+        let write = Write::parse(assignment)?;
+        if write.root != *live || !write.fixed(init) || !Self::literal(init) { return None; }
+        let mut frame = Self::default();
+        frame.data.extend([0;4]);
+        for id in [first, last] {
+            if id == *saved { frame.append(original,None)?; }
+            else { frame.append(init,Some((&write.path,write.value)))?; }
+        }
+        let (payload, _) = frame.payload?;
+        if payload == *saved || payload == *live { return None; }
+        frame.lengths.push((0, u32::try_from(frame.data.len() - 4).ok()?));
+        Some((frame, op))
+    }
+
+    fn emit(&self, a: &Asm, ptr: Reg, at: usize, op: u8) {
+        let mark = a.checkpoint();
+        let len = a.length(ptr);
+        a.dup(ptr, 32);
+        a.push_word(32);
+        a.op(ADD);
+        a.dup(len, 32);
+        a.push_word(self.data.len() as u32);
+        a.op(ADD);
+        for &(_, base) in self.lengths.iter().rev() {
+            a.dup(len, 32);
+            a.push_word(base);
+            a.op(ADD);
+        }
+        let data = a.store_words(2 + self.lengths.len() as u32);
+        let mut pos = 0;
+        for (i, &(offset, _)) in self.lengths.iter().rev().enumerate() {
+            if pos < offset { a.push(&self.data[pos..offset]); }
+            a.push_prefix(data + 64 + 32 * i as u32);
+            pos = offset + 4;
+        }
+        if pos < at { a.push(&self.data[pos..at]); }
+        a.push_prefix(len);
+        a.dup(data, 4);
+        a.dup(len, 4);
+        a.op(DUP);
+        if at + 4 < self.data.len() { a.push(&self.data[at+4..]); }
+        a.dup(HP, 4);
+        a.dup(data + 32, 4);
+        a.op(op);
+        a.release(mark, &[]);
+    }
+}
+
 impl Generator<'_> {
+    pub(super) fn literal_snapshot(&self, scope: &Scope, body: &[Stmt]) -> bool {
+        let Some((frame, op)) = SnapshotFrame::parse(body) else { return false };
+        let Some((id, offset)) = frame.payload else { return false };
+        let Some(&ptr) = scope.vars.get(&id) else { return false };
+        frame.emit(&self.a, ptr, offset, op);
+        true
+    }
+
     fn emit_bytes(&self, scope: &Scope, value: &Value, depth: u32) -> Result<u32> {
         match &value.value {
             Expr::Constant(data) => {self.a.push(data);Ok(data.len() as u32)}
