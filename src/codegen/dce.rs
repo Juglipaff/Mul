@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use analysis::{Live, discardable, pure_functions};
 
 #[path = "affine.rs"]
-mod affine;
+pub(super) mod affine;
 #[path = "cse.rs"]
 mod cse;
 

@@ -278,7 +278,7 @@ impl Generator<'_> {
     }
 
     pub(super) fn selected_entry(&self, body: &[Stmt]) -> Result<bool> {
-        let Some((input, rest)) = SelectedInput::parse(body, None) else { return self.identity_literal(body) };
+        let Some((input, rest)) = SelectedInput::parse(body, None) else { return self.literal_reply(body) };
         if let [Stmt::TupleDecl { bindings, value }, check, terminal] = rest
             && let [status, data] = bindings.as_slice()
             && let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value

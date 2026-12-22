@@ -206,14 +206,15 @@ fn digest_as_word_avoids_framing_round_trip() {
 }
 
 #[test]
-fn hash_only_slice_avoids_retained_buffer_cost() {
+fn direct_and_named_slices_share_hash_cost() {
     let direct = compile("bytes x=bytes(callvalue());halt uint(keccak(slice(x,1,callvalue())));");
     let retained = compile("bytes x=bytes(callvalue());bytes y=slice(x,1,callvalue());halt uint(keccak(y));");
-    for n in [0, 1, 15, 31] {
+    for (n, ceiling) in [(0, 37_240), (1, 37_246), (15, 37_246), (31, 37_246)] {
         let expected = Returned(Keccak256::digest(&word(n)[1..1+n as usize]).to_vec());
-        let fast = cost(&direct, n, &expected);
-        let baseline = cost(&retained, n, &expected);
-        assert!(fast < baseline, "hash-only {fast} stored {baseline}");
+        let direct_gas = cost(&direct, n, &expected);
+        let named_gas = cost(&retained, n, &expected);
+        assert_eq!(direct_gas, named_gas, "slice length {n}");
+        assert!(direct_gas <= ceiling, "slice length {n} cost {direct_gas}, limit {ceiling}");
     }
 }
 

@@ -4,22 +4,35 @@ use super::*;
 mod reply;
 
 #[derive(Clone, Copy)]
-enum Layout {
+enum Layout<'a> {
     Dynamic,
     Fixed(u32),
-    Groups,
+    Groups { fixed: Option<u32>, element: &'a Slot },
     Pair,
 }
 
-impl Layout {
-    fn recognize(slots: &[Slot]) -> Option<(Self, &[Slot])> {
+impl<'a> Layout<'a> {
+    fn array(slot: &'a Slot) -> Self {
+        let Slot::Array(element, count) = slot else { unreachable!() };
+        let fixed = count.map(|n| n as u32);
+        if matches!(element.as_ref(), Slot::Array(..)) {
+            Self::Groups { fixed, element }
+        } else {
+            fixed.map_or(Self::Dynamic, Self::Fixed)
+        }
+    }
+
+    fn recognize(slots: &'a [Slot]) -> Option<(Self, &'a [Slot])> {
         match slots {
-            [Slot::Array(elem, None)] => match elem.as_ref() {
-                Slot::Array(row, None) => Some((Self::Groups, record_fields(row)?)),
-                row => Some((Self::Dynamic, record_fields(row)?)),
-            },
-            [Slot::Array(elem, Some(n))] if *n > 0 => {
-                Some((Self::Fixed(u32::try_from(*n).ok()?), record_fields(elem)?))
+            [root @ Slot::Array(..)] => {
+                let mut row = root;
+                while let Slot::Array(elem, count) = row {
+                    if let Some(n) = count && (*n == 0 || u32::try_from(*n).is_err()) {
+                        return None;
+                    }
+                    row = elem;
+                }
+                Some((Self::array(root), record_fields(row)?))
             }
             [Slot::Tuple(parts)] => {
                 let [Slot::Array(elem, None), Slot::Bytes | Slot::String] = parts.as_ref() else {
@@ -30,6 +43,31 @@ impl Layout {
             _ => None,
         }
     }
+
+    fn fixed(self) -> Option<u32> {
+        match self {
+            Self::Fixed(n) => Some(n),
+            Self::Groups { fixed, .. } => fixed,
+            _ => None,
+        }
+    }
+
+    fn path(self, id: Local, mut base: &Value) -> Option<Vec<&Value>> {
+        let mut path = Vec::new();
+        let mut layout = self;
+        while let Self::Groups { element, .. } = layout {
+            let Expr::Index { base: parent, index, .. } = &base.value else { return None };
+            path.push(index.as_ref());
+            base = parent;
+            layout = Self::array(element);
+        }
+        if matches!(layout, Self::Pair) {
+            let Expr::Field { base: parent, index: 0 } = &base.value else { return None };
+            base = parent;
+        }
+        path.reverse();
+        (analysis::local(base) == Some(id)).then_some(path)
+    }
 }
 
 struct Table {
@@ -39,7 +77,7 @@ struct Table {
 }
 
 struct Projection<'a> {
-    group: Option<&'a Value>,
+    groups: Vec<&'a Value>,
     index: &'a Value,
     field: usize,
 }
@@ -48,19 +86,12 @@ impl<'a> Projection<'a> {
     fn parse(layout: Layout, id: Local, value: &'a Value) -> Option<Self> {
         let Expr::Field { base, index: field } = &value.value else { return None };
         let Expr::Index { base, index, .. } = &base.value else { return None };
-        let (root, group) = match layout {
-            Layout::Pair => {
-                let Expr::Field { base, index: 0 } = &base.value else { return None };
-                (base, None)
-            }
-            Layout::Groups => {
-                let Expr::Index { base, index, .. } = &base.value else { return None };
-                (base, Some(index.as_ref()))
-            }
-            _ => (base, None),
-        };
-        if analysis::local(root) != Some(id) || analysis::uses(value, id) != 1 { return None; }
-        Some(Self { group, index, field: *field })
+        if analysis::uses(value, id) != 1 { return None; }
+        Some(Self { groups: layout.path(id, base)?, index, field: *field })
+    }
+
+    fn literal_groups(&self) -> Option<Vec<u32>> {
+        self.groups.iter().map(|v| literal(v)).collect()
     }
 }
 
@@ -79,7 +110,7 @@ fn length_of(v: &Value) -> Option<&Value> {
 struct Reduction {
     seed: u32,
     columns: Vec<usize>,
-    group: Option<u32>,
+    groups: Vec<u32>,
 }
 
 impl Reduction {
@@ -113,30 +144,33 @@ impl Reduction {
         if *op != step_op || analysis::local(cursor)? != *i || literal(step)? != 1 {
             return None;
         }
-        let group = match layout {
-            Layout::Groups => {
-                let Expr::Index { base, index, .. } = &length_of(limit)?.value else { return None };
-                if analysis::local(base)? != id { return None; }
-                Some(literal(index)?.checked_mul(32)?)
-            }
-            Layout::Dynamic if analysis::local(length_of(limit)?)? == id => None,
-            Layout::Fixed(n) if literal(limit) == Some(n)
-                || analysis::local(length_of(limit)?)? == id => None,
-            _ => return None,
-        };
         let mut columns = Vec::new();
+        let mut groups = None;
         let mut term = update;
         while let Expr::Binary { op: Token::Plus, left, right, .. } = &term.value {
             let projection = Projection::parse(layout, id, length_of(right).unwrap_or(right))?;
+            let path = projection.literal_groups()?;
             if analysis::local(projection.index)? != *i
-                || projection.group.and_then(literal).and_then(|n| n.checked_mul(32)) != group {
+                || groups.as_ref().is_some_and(|previous| previous != &path) {
                 return None;
             }
+            groups = Some(path);
             columns.push(projection.field);
             term = left;
         }
-        if columns.is_empty() || analysis::local(term)? != *total { return None; }
-        Some(Self { seed: literal(seed)?, columns, group })
+        let groups = groups?;
+        if analysis::local(term)? != *total || groups.iter().any(|n| n.checked_mul(32).is_none()) {
+            return None;
+        }
+        if let Some(array) = length_of(limit) {
+            let path = layout.path(id, array)?;
+            if !path.iter().map(|v| literal(v)).eq(groups.iter().copied().map(Some)) { return None; }
+        } else {
+            let mut leaf = layout;
+            while let Layout::Groups { element, .. } = leaf { leaf = Layout::array(element); }
+            if literal(limit)? != leaf.fixed()? { return None; }
+        }
+        Some(Self { seed: literal(seed)?, columns, groups })
     }
 }
 
@@ -169,14 +203,13 @@ fn increment(layout: Layout, id: Local, fields: &[Slot], slots: &[Slot], rest: &
     }
     let Expr::Binary { op: Token::Plus, left, right, .. } = &next.value else { return None };
     if analysis::local(left)? != *i || literal(right)? != 1 { return None; }
-    let Expr::Binary { op: Token::Plus, left, right, .. } = &value.value else { return None };
     let write = Projection::parse(layout, id, target)?;
-    let read = Projection::parse(layout, id, left)?;
+    let (read, amount) = Projection::added_field(layout, id, value)?;
     if write.field != read.field || !fields[write.field].unrestricted()
         || analysis::local(write.index)? != *i || analysis::local(read.index)? != *i {
         return None;
     }
-    Some((write.field, literal(right)?, op))
+    Some((write.field, amount, op))
 }
 
 struct TailExtent {
@@ -197,19 +230,20 @@ impl TailExtent {
             Some(value)
         };
         let mut group = None;
-        let (base, count) = match layout {
-            Layout::Dynamic => (64u32, read(32)?),
-            Layout::Fixed(n) => (32, n),
-            Layout::Groups => {
-                let groups = read(32)?;
-                let slot = groups.checked_sub(1)?.checked_mul(32)?.checked_add(64)?;
-                if groups >= 2 { group = Some(slot); }
-                let start = read(slot)?.checked_add(64)?;
-                (start.checked_add(32)?, read(start)?)
-            }
-            Layout::Pair => return None,
+        let mut layout = layout;
+        let mut at = 32u32;
+        if matches!(layout, Layout::Pair) { return None; }
+        let (base, slot) = loop {
+            let (base, count) = match layout.fixed() {
+                Some(n) => (at, n),
+                None => (at.checked_add(32)?, read(at)?),
+            };
+            let slot = base.checked_add(count.checked_sub(1)?.checked_mul(32)?)?;
+            let Layout::Groups { element, .. } = layout else { break (base, slot) };
+            if at == 32 && layout.fixed().is_none() && count >= 2 { group = Some(slot); }
+            at = base.checked_add(read(slot)?)?;
+            layout = Layout::array(element);
         };
-        let slot = base.checked_add(count.checked_sub(1)?.checked_mul(32)?)?;
         let row = base.checked_add(read(slot)?)?;
         let last = fields.iter().rposition(Slot::dynamic)?;
         let offset = if fields[..last].iter().any(Slot::dynamic) {
@@ -220,7 +254,9 @@ impl TailExtent {
         let length_at = row.checked_add(offset)?;
         let payload = length_at.checked_add(32)?;
         let end = payload.checked_add(read(length_at)?.checked_next_multiple_of(32)?)?;
-        if length_at % 32 != 0 || path.iter().any(|&(at, _)| at > length_at) { return None; }
+        if path.len() > 8 || length_at % 32 != 0 || path.iter().any(|&(at, _)| at > length_at) {
+            return None;
+        }
         Some(Self { path, group, payload, end })
     }
 
@@ -288,6 +324,59 @@ fn independent(v: &Value) -> bool {
     closed && mutation::scalar(v) && expressions::stackable(v)
 }
 
+fn row_read(layout: Layout, id: Local, value: &Value) -> bool {
+    let value = length_of(value).unwrap_or(value);
+    let row = match &value.value {
+        Expr::Field { base, .. } => base.as_ref(),
+        _ => value,
+    };
+    let Expr::Index { base, index, .. } = &row.value else { return false };
+    independent(index) && layout.path(id, base)
+        .is_some_and(|groups| groups.into_iter().all(|g| literal(g).is_some()))
+}
+
+fn inline_projections<'a>(layout: Layout, id: Local, rest: &'a [Stmt]) -> std::borrow::Cow<'a, [Stmt]> {
+    use std::borrow::Cow;
+
+    const MAX_BINDINGS: usize = 32;
+    const MAX_NODES: usize = 1024;
+    let count = rest.iter().take_while(|s| matches!(s, Stmt::Decl { .. })).count();
+    if count == 0 || count > MAX_BINDINGS { return Cow::Borrowed(rest); }
+    let write = match &rest[count..] {
+        [Stmt::Halt(_) | Stmt::Revert(_)] => false,
+        [Stmt::Assign { target, .. }, Stmt::Halt(_) | Stmt::Revert(_)]
+            if analysis::root(target) == Some(id) => true,
+        _ => return Cow::Borrowed(rest),
+    };
+    let mut budget = MAX_NODES;
+    let mut normalized = rest.to_vec();
+    for pos in 0..count {
+        let (decl, tail) = normalized[pos..].split_first_mut().unwrap();
+        let Stmt::Decl { binding, value } = decl else { unreachable!() };
+        let scalar = independent(value);
+        if !scalar && (!row_read(layout, id, value)
+            || write && analysis::escapes(&tail[tail.len()-1..], &[*binding]))
+        {
+            return Cow::Borrowed(rest);
+        }
+        let mut uses = 0;
+        for stmt in &mut *tail {
+            analysis::values_mut(stmt, &mut |v| uses += analysis::uses(v, *binding));
+        }
+        if uses == 0 && !scalar { return Cow::Borrowed(rest); }
+        let mut size = 0;
+        analysis::visit(value, &mut |_| size += 1);
+        let Some(left) = budget.checked_sub(uses.saturating_mul(size)) else { return Cow::Borrowed(rest) };
+        budget = left;
+        for stmt in tail {
+            analysis::values_mut(stmt, &mut |v| {
+                inline::substitute(v, &[*binding], std::slice::from_ref(value));
+            });
+        }
+    }
+    Cow::Owned(normalized.split_off(count))
+}
+
 impl<'a> IdentityUse<'a> {
     fn parse(layout: Layout, fields: &[Slot], slots: &[Slot], id: Local, reply: Local, rest: &'a [Stmt]) -> Option<Self> {
         if let Some(sum) = Reduction::parse(layout, id, rest) {
@@ -299,14 +388,13 @@ impl<'a> IdentityUse<'a> {
         if let [Stmt::Decl { binding, value: index }, Stmt::Assign { target, value }, exit] = rest
             && matches!(layout, Layout::Dynamic)
             && let Some(RecordUse::Exit(op)) = record_use(std::slice::from_ref(exit), id, slots)
-            && let Expr::Binary { op: Token::Plus, left, right, .. } = &value.value
             && let Some(write) = Projection::parse(layout, id, target)
-            && let Some(read) = Projection::parse(layout, id, left)
+            && let Some((read, amount)) = Projection::added_field(layout, id, value)
             && write.field == read.field && fields[write.field].unrestricted()
             && analysis::local(read.index) == Some(*binding) && analysis::local(write.index) == Some(*binding)
             && independent(index)
         {
-            return Some(Self::Edit(index, write.field, literal(right)?, op));
+            return Some(Self::Edit(index, write.field, amount, op));
         }
         let (value, op) = match rest {
             [Stmt::Halt(Some(value))] => (value, RETURN),
@@ -321,15 +409,15 @@ impl<'a> IdentityUse<'a> {
         }
         if independent(value) { return Some(Self::Scalar(value, values::width(&value.ty)?, op)); }
         let read = Projection::parse(layout, id, value)?;
-        if !independent(read.index) || read.group.is_some_and(|g| literal(g).is_none()) { return None; }
+        if !independent(read.index) || read.literal_groups().is_none() { return None; }
         Some(Self::Field(read, values::width(&value.ty), op))
     }
 
-    fn selected_group(&self) -> Option<usize> {
+    fn selected_groups(&self) -> Vec<u32> {
         match self {
-            Self::Field(read, ..) => read.group.and_then(literal).map(|n| n as usize),
-            Self::Sum(r) => r.group.map(|n| n as usize / 32),
-            _ => None,
+            Self::Field(read, ..) => read.literal_groups().unwrap(),
+            Self::Sum(r) => r.groups.clone(),
+            _ => Vec::new(),
         }
     }
 }
@@ -339,19 +427,19 @@ fn wire_offset(raw: &[u8], pos: usize) -> Option<u32> {
     Some(u32::from_be_bytes(word[28..].try_into().ok()?))
 }
 
-fn known_rows<'a>(value: &'a Value, raw: &[u8], group: Option<usize>) -> Option<(usize, &'a [Value])> {
-    match &value.value {
-        Expr::Call { target: Target::Constructor, args, .. } => {
-            let Expr::Array(rows) = &args[0].value else { return None };
-            Some((128, rows))
-        }
-        Expr::Array(arrays) if let Some(group) = group => {
-            let Expr::Array(rows) = &arrays.get(group)?.value else { return None };
-            let offset = wire_offset(raw, 64 + 32 * group)?;
-            Some((96 + offset as usize, rows))
-        }
-        Expr::Array(rows) => Some((if matches!(value.ty, Ty::Array(_, Some(_))) { 32 } else { 64 }, rows)),
-        _ => None,
+fn known_rows<'a>(value: &'a Value, raw: &[u8], groups: &[u32]) -> Option<(usize, &'a [Value])> {
+    let (mut array, mut start) = match &value.value {
+        Expr::Call { target: Target::Constructor, args, .. } => (&args[0], 96usize),
+        _ => (value, 32usize),
+    };
+    let mut path = groups.iter();
+    loop {
+        let Expr::Array(rows) = &array.value else { return None };
+        let base = if matches!(array.ty, Ty::Array(_, Some(_))) { start } else { start.checked_add(32)? };
+        let Some(&index) = path.next() else { return Some((base, rows)) };
+        array = rows.get(index as usize)?;
+        let offset = wire_offset(raw, base.checked_add(index as usize * 32)?)?;
+        start = base.checked_add(offset as usize)?;
     }
 }
 
@@ -404,7 +492,7 @@ impl Generator<'_> {
         let a = &self.a;
         let len = u32::try_from(raw.len())?.checked_add(4).context("reply too large")?;
         let end = frame.checked_add(len).and_then(|end| end.checked_add(4)).context("reply too large")?;
-        let Some((base, rows)) = known_rows(decoded, raw, action.selected_group()) else {
+        let Some((base, rows)) = known_rows(decoded, raw, &action.selected_groups()) else {
             a.pair(0, 0, REVERT);
             return Ok(());
         };
@@ -498,32 +586,6 @@ impl Generator<'_> {
         frame.checked_add(error_bytes).context("reply offset too large")
     }
 
-    pub(in crate::codegen) fn identity_literal(&self, body: &[Stmt]) -> Result<bool> {
-        if self.literal_reply(body)? { return Ok(true); }
-        let [Stmt::TupleDecl { bindings, value }, check,
-            Stmt::Decl { binding, value: decode }, rest @ ..] = body else { return Ok(false) };
-        let [ok, reply] = bindings.as_slice() else { return Ok(false) };
-        if !external::failure_guard(check, *ok) || analysis::escapes(rest, bindings) { return Ok(false); }
-        let Expr::Call { target: Target::Builtin(crate::ir::Builtin::Call), args, .. } = &value.value
-            else { return Ok(false) };
-        let (Expr::Constant(to), Expr::Constant(amount), Expr::Constant(raw)) =
-            (&args[0].value, &args[1].value, &args[2].value) else { return Ok(false) };
-        if !external::is_identity(to) || amount.iter().any(|&b| b != 0) { return Ok(false); }
-        let Expr::Call { target: Target::Decode { slots, selector: None }, args, .. } = &decode.value
-            else { return Ok(false) };
-        if analysis::local(&args[0]) != Some(*reply) { return Ok(false); }
-        let Some((Layout::Dynamic, fields)) = Layout::recognize(slots) else { return Ok(false) };
-        let Some(decoded) = abi_fold::read_aggregate(&slots[0], &decode.ty, raw, self.fields)
-            else { return Ok(false) };
-        self.a.reserve_prefix(ARGS);
-        if let Some(action) = IdentityUse::parse(Layout::Dynamic, fields, slots, *binding, *reply, rest) {
-            let frame = self.call_identity(ARGS, to, amount, None, raw)?;
-            self.identity_exit(&action, raw, &decoded, frame)?;
-            return Ok(true);
-        }
-        self.constant_record_tail(raw, fields, *binding, rest)
-    }
-
     pub(in crate::codegen) fn identity_batch(&self, plan: &SelectedReply<'_>) -> Result<bool> {
         let Some((to, amount, error)) = plan.identity() else { return Ok(false) };
         let Some((layout, fields)) = Layout::recognize(plan.slots) else { return Ok(false) };
@@ -558,7 +620,7 @@ impl Generator<'_> {
             } if slots == plan.slots && analysis::local(&args[0]) == Some(plan.binding));
         if !forward && !matches!(value.value, Expr::Constant(_)) {
             let Some(read) = Projection::parse(layout, plan.binding, value) else { return Ok(false) };
-            if literal(read.index).is_none() || read.group.is_some_and(|v| literal(v).is_none()) {
+            if literal(read.index).is_none() || read.literal_groups().is_none() {
                 return Ok(false);
             }
         }
@@ -621,9 +683,9 @@ impl Generator<'_> {
         }
         let Some((layout, fields)) = Layout::recognize(slots) else { return Ok(false) };
         let empty: &[u32] = match layout {
-            Layout::Dynamic | Layout::Groups => &[32, 0],
+            Layout::Dynamic | Layout::Groups { fixed: None, .. } => &[32, 0],
             Layout::Pair => &[32, 64, 96, 0, 0],
-            Layout::Fixed(_) => return Ok(false),
+            Layout::Fixed(_) | Layout::Groups { fixed: Some(_), .. } => return Ok(false),
         };
         let (output, op) = if let Some((field, amount, op)) = increment(layout, *binding, fields, slots, rest) {
             (RecordOutput::Increment { field, amount }, op)
@@ -661,7 +723,7 @@ impl Generator<'_> {
             let length = if matches!(layout, Layout::Dynamic) {
                 a.validate_flat(input, fields, Some(output), FlatInput::AlignedWithSingletonPath).2
             } else {
-                a.validate_table(layout, input, fields, output, None).length
+                a.validate_table(layout, input, fields, output, &[]).length
             };
             let (ptr, len) = a.framed_range(input, length, false);
             a.dup(ptr, 4);
@@ -701,7 +763,7 @@ impl Generator<'_> {
             let input = scope.vars[&source];
             a.isolated(|| {
                 let output = RecordOutput::Increment { field, amount };
-                let table = a.validate_table(layout, input, fields, output, None);
+                let table = a.validate_table(layout, input, fields, output, &[]);
                 let (ptr, size) = a.framed_range(input, table.length, false);
                 a.dup(ptr, 4);
                 a.dup(size, 4);
@@ -715,7 +777,7 @@ impl Generator<'_> {
             a.isolated(|| {
                 let total = a.num(reduction.seed);
                 let output = RecordOutput::Sum { total, columns: &reduction.columns, selected: None };
-                a.validate_table(layout, scope.vars[&source], fields, output, reduction.group);
+                a.validate_table(layout, scope.vars[&source], fields, output, &reduction.groups);
                 a.pair(total, 32, RETURN);
                 Ok(())
             })?;
@@ -741,7 +803,7 @@ impl Generator<'_> {
                 let (base, count, length) = a.validate_flat(input, fields, Some(RecordOutput::Ignore), FlatInput::Aligned);
                 Table { base, count, length }
             } else {
-                a.validate_table(layout, input, fields, RecordOutput::Ignore, None)
+                a.validate_table(layout, input, fields, RecordOutput::Ignore, &[])
             };
             if forward {
                 let (ptr, size) = a.framed_range(input, table.length, false);
@@ -750,14 +812,7 @@ impl Generator<'_> {
                 a.op(op);
                 consumed = 2;
             } else if let Some(read) = projection {
-                let mut base = table.base;
-                let mut count = table.count;
-                if let Some(group) = read.group {
-                    let start = self.indexed_row(scope, base, count, group)?;
-                    count = a.length(start);
-                    base = a.add(start, 32);
-                }
-                let row = self.indexed_row(scope, base, count, read.index)?;
+                let row = self.project_row(scope, layout, &table, &read)?;
                 let offset = read.field as u32 * 32;
                 if fields[read.field].dynamic() {
                     let raw = if fields[..read.field].iter().any(Slot::dynamic) {
@@ -785,6 +840,21 @@ impl Generator<'_> {
             Ok(())
         })?;
         Ok(consumed)
+    }
+
+    fn project_row(&self, scope: &Scope, mut layout: Layout, table: &Table, read: &Projection<'_>) -> Result<Reg> {
+        let mut base = table.base;
+        let mut count = table.count;
+        for group in &read.groups {
+            let Layout::Groups { element, .. } = layout else { unreachable!() };
+            layout = Layout::array(element);
+            let start = self.indexed_row(scope, base, count, group)?;
+            (base, count) = match layout.fixed() {
+                Some(n) => (start, self.a.num(n)),
+                None => (self.a.add(start, 32), self.a.length(start)),
+            };
+        }
+        self.indexed_row(scope, base, count, read.index)
     }
 
     fn indexed_row(&self, scope: &Scope, base: Reg, count: Reg, index: &Value) -> Result<Reg> {
@@ -817,10 +887,10 @@ impl Generator<'_> {
 
 impl Asm {
     pub(super) fn validate_record_pair(&self, input: Reg, fields: &[Slot]) -> Reg {
-        self.validate_table(Layout::Pair, input, fields, RecordOutput::Ignore, None).length
+        self.validate_table(Layout::Pair, input, fields, RecordOutput::Ignore, &[]).length
     }
 
-    fn validate_table(&self, layout: Layout, input: Reg, fields: &[Slot], output: RecordOutput<'_>, group: Option<u32>) -> Table {
+    fn validate_table(&self, layout: Layout, input: Reg, fields: &[Slot], output: RecordOutput<'_>, groups: &[u32]) -> Table {
         if matches!(layout, Layout::Dynamic) {
             let (base, count, length) = self.validate_flat(input, fields, Some(output), FlatInput::Unchecked);
             return Table { base, count, length };
@@ -828,9 +898,9 @@ impl Asm {
         let fail = self.label();
         let valid = self.label();
         let header = match layout {
-            Layout::Fixed(_) => 32,
-            Layout::Groups | Layout::Dynamic => 64,
             Layout::Pair => 128,
+            _ if layout.fixed().is_some() => 32,
+            _ => 64,
         };
         self.load_word(input);
         self.push_word(header);
@@ -838,8 +908,8 @@ impl Asm {
         self.branch_top(fail);
         let length = self.read_words(input, header / 32 + 1);
         self.expect_word(length + 32, 32);
-        let count = match layout {
-            Layout::Fixed(n) => self.num(n),
+        let count = match layout.fixed() {
+            Some(n) => self.num(n),
             _ => {
                 let n = length + header;
                 self.require_bits(n, 32);
@@ -849,7 +919,8 @@ impl Asm {
         let base = self.add(input, header + 32);
         let end = self.bin(input, ADD, length);
         let last = match layout {
-            Layout::Groups => self.validate_groups(base, count, fields, end, fail, valid, output, group),
+            Layout::Groups { element, .. } =>
+                self.validate_groups(Layout::array(element), base, count, fields, end, fail, Some(valid), output, groups),
             Layout::Fixed(_) if matches!(output, RecordOutput::Ignore) =>
                 self.validate_backwards(base, count, end, length, header, fields, fail),
             Layout::Fixed(_) => self.walk_records(base, count, end, fields, output, fail),
@@ -914,8 +985,8 @@ impl Asm {
         self.mark(done);
     }
 
-    fn validate_groups(&self, base: Reg, count: Reg, fields: &[Slot], end: Reg, fail: Label, valid: Label,
-        output: RecordOutput<'_>, group: Option<u32>) -> Reg {
+    fn validate_groups(&self, child: Layout, base: Reg, count: Reg, fields: &[Slot], end: Reg, fail: Label,
+        valid: Option<Label>, output: RecordOutput<'_>, groups: &[u32]) -> Reg {
         self.dup(base, 32);
         self.dup(base, 32);
         self.dup(count, 32);
@@ -927,14 +998,28 @@ impl Asm {
         let slot = self.store_words(2);
         let last = slot + 32;
         let cursor = self.copy(last);
-        let output = if let (Some(offset), RecordOutput::Sum { total, columns, .. }) = (group, output) {
-            let wanted = self.add(base, offset);
+        let (output, groups) = if let ([index, rest @ ..], RecordOutput::Sum { total, columns, selected }) = (groups, output) {
+            let wanted = self.add(base, index * 32);
+            let skip = selected.map(|(parent, target)| {
+                let active = self.label();
+                let done = self.label();
+                self.dup(parent, 32);
+                self.dup(target, 32);
+                self.op(EQ);
+                self.branch_top(active);
+                self.push_word(0);
+                self.store(wanted);
+                self.jump(done);
+                self.mark(active);
+                done
+            });
             self.dup(wanted, 32);
             self.dup(last, 32);
             self.op(GT);
             self.branch_top(fail);
-            RecordOutput::Sum { total, columns, selected: Some((slot, wanted)) }
-        } else { output };
+            if let Some(done) = skip { self.mark(done); }
+            (RecordOutput::Sum { total, columns, selected: Some((slot, wanted)) }, rest)
+        } else { (output, groups) };
         let next = self.label();
         let advance = self.label();
         let done = self.label();
@@ -964,28 +1049,38 @@ impl Asm {
         self.load_word(slot);
         self.op(EQ);
         self.require_top();
-        self.load_word(cursor);
-        self.push_word(0);
-        self.op(EQ);
-        self.branch_top(advance);
-        if matches!(output, RecordOutput::Ignore | RecordOutput::Sum { .. }) {
-            let regular = self.label();
-            self.dup(slot, 32);
-            self.dup(last, 32);
-            self.op(LT);
-            self.branch_top(regular);
-            self.load_word(cursor);
-            self.push_word(1);
-            self.op(GT);
-            self.branch_top(regular);
-            self.temporaries(|| self.validate_single_record(self.add(cursor, 32), end, fields, output, fail));
-            self.jump(valid);
-            self.mark(regular);
-        }
-        let n = self.length(cursor);
-        self.require_bits(n, 32);
-        let start = self.add(cursor, 32);
-        let row = self.walk_records(start, n, end, fields, output, fail);
+        let (start, n) = if let Some(n) = child.fixed() {
+            (cursor, self.num(n))
+        } else {
+            if matches!(child, Layout::Dynamic) {
+                self.load_word(cursor);
+                self.push_word(0);
+                self.op(EQ);
+                self.branch_top(advance);
+                if let Some(valid) = valid && matches!(output, RecordOutput::Ignore | RecordOutput::Sum { .. }) {
+                    let regular = self.label();
+                    self.dup(slot, 32);
+                    self.dup(last, 32);
+                    self.op(LT);
+                    self.branch_top(regular);
+                    self.load_word(cursor);
+                    self.push_word(1);
+                    self.op(GT);
+                    self.branch_top(regular);
+                    self.temporaries(|| self.validate_single_record(self.add(cursor, 32), end, fields, output, fail));
+                    self.jump(valid);
+                    self.mark(regular);
+                }
+            }
+            let count = self.length(cursor);
+            self.require_bits(count, 32);
+            (self.add(cursor, 32), count)
+        };
+        let row = if let Layout::Groups { element, .. } = child {
+            self.validate_groups(Layout::array(element), start, n, fields, end, fail, None, output, groups)
+        } else {
+            self.walk_records(start, n, end, fields, output, fail)
+        };
         self.set(cursor, row);
         self.dup(last, 32);
         self.dup(slot, 32);

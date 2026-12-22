@@ -192,23 +192,6 @@ fn measure(
     (row, effects)
 }
 
-#[cfg(test)]
-fn check(variant: &Variant) {
-    measure(&Programs::default(), variant, SpecId::PRAGUE);
-}
-
-#[cfg(test)]
-fn replay(from: &Variant, to: &Variant) {
-    assert_eq!(from.source, to.source);
-    assert_eq!(from.control, to.control);
-    assert!(from.hand.is_some());
-    assert_eq!(from.hand, to.hand, "{}: reference changes with input", from.key());
-    assert_eq!(from.control_hand, to.control_hand);
-    let programs = Programs::default();
-    measure(&programs, from, SpecId::PRAGUE);
-    measure(&programs, to, SpecId::PRAGUE);
-}
-
 fn inventory() -> &'static [Variant] {
     static ROWS: OnceLock<Vec<Variant>> = OnceLock::new();
     ROWS.get_or_init(|| {

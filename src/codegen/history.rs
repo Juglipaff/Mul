@@ -155,6 +155,10 @@ impl History {
                 right: Box::new((**y).clone()), check_divisor: false }
         };
         let word = Value { ty: v.ty.clone(), origin: None, value: expr };
+        let word = match op {
+            Token::Plus | Token::Minus | Token::Star => dce::affine::compact(&word).unwrap_or(word),
+            _ => word,
+        };
         expressions::stackable(&word).then(|| Object::Scalar(Rc::new(word)))
     }
 

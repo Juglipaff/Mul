@@ -258,9 +258,24 @@ impl<'a> Resolver<'a> {
             }
         }
         let (window, output) = self.output(value)?;
-        let pieces = self.fixed(window.source)?;
+        let mut pieces = self.fixed(window.source)?;
+        self.limit(&window, size(&pieces)?)?;
+        let mut start = window.start;
+        let mut skipped = 0;
+        for piece in &mut pieces {
+            let width = piece.width()?;
+            if start < width {
+                if let Piece::Raw(bytes) = piece {
+                    *bytes = &bytes[start as usize..];
+                    start = 0;
+                }
+                break;
+            }
+            skipped += 1;
+            start -= width;
+        }
+        pieces.drain(..skipped);
         let extent = size(&pieces)?;
-        self.limit(&window, extent)?;
         if self.used.len() != self.defs.len() { return None; }
         if self.checks.is_empty() && !(matches!(output, Consumer::Bytes)
             && integer(&window.len).is_some() && pieces.iter().any(|p| matches!(p, Piece::Scalar(_))))
@@ -268,7 +283,7 @@ impl<'a> Resolver<'a> {
             return None;
         }
         self.checks.sort_by_key(|(_,limit)| integer(limit).is_none());
-        Some(Plan { pieces, start: window.start, extent, len: window.len, checks: self.checks, output, op })
+        Some(Plan { pieces, start, extent, len: window.len, checks: self.checks, output, op })
     }
 }
 
@@ -303,7 +318,18 @@ impl Generator<'_> {
         }
         self.stack(&Scope::default(), &plan.len, 32, 0)?;
         let fail = a.label();
+        let mut shared_failure = false;
         for (left,right) in &plan.checks {
+            if plan.checks.len() == 1 && dce::same_scalar(left, &plan.len)
+                && let Some(limit) = integer(right).and_then(|n| n.checked_add(1))
+            {
+                a.dup(0, 32);
+                a.push_word(limit);
+                a.op(LT);
+                a.require_top();
+                continue;
+            }
+            shared_failure = true;
             for (i,v) in [left,right].into_iter().enumerate() {
                 if dce::same_scalar(v,&plan.len) { a.dup(0,32); }
                 else { self.stack(&Scope::default(), v, 32, 32 + 32 * i as u32)?; }
@@ -324,7 +350,13 @@ impl Generator<'_> {
             a.op(ADD);
             base += 32;
         }
-        self.window_parts(&plan.pieces, base, None)?;
+        if base == 32 && let [Piece::Scalar(word)] = plan.pieces.as_slice()
+            && dce::same_scalar(word, &plan.len)
+        {
+            base = 0;
+        } else {
+            self.window_parts(&plan.pieces, base, None)?;
+        }
         let ptr = base + plan.start;
         let end = base + plan.extent;
         match plan.output {
@@ -357,7 +389,7 @@ impl Generator<'_> {
             }
         }
         a.mark(fail);
-        a.pair(0,0,REVERT);
+        if shared_failure { a.pair(0,0,REVERT); }
         Ok(true)
     }
 }

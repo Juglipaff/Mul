@@ -3,8 +3,8 @@ use super::*;
 #[path = "reply_reference.rs"]
 mod reply_reference;
 
-const SERVICE: [u8; 20] = [0x88; 20];
-const AUDITOR: [u8; 20] = [0x77; 20];
+pub(super) const SERVICE: [u8; 20] = [0x88; 20];
+pub(super) const AUDITOR: [u8; 20] = [0x77; 20];
 const REQUEST: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
 
 fn literal(data: &[u8]) -> String {
@@ -35,7 +35,7 @@ fn reply_size(t: &mut Tape, end: u32, len: u32) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Shape {
+pub(super) enum Shape {
     List,
     Fixed,
     Groups,
@@ -44,7 +44,7 @@ enum Shape {
 }
 
 impl Shape {
-    fn layout(self) -> (&'static str, &'static str) {
+    pub(super) fn layout(self) -> (&'static str, &'static str) {
         match self {
             Self::List => ("[]", "rows"),
             Self::Fixed => ("[2]", "rows"),
@@ -64,7 +64,7 @@ impl Shape {
         }
     }
 
-    fn wire(self, rows: &[(u8, Vec<u8>)], bytes_first: bool) -> Vec<u8> {
+    pub(super) fn wire(self, rows: &[(u8, Vec<u8>)], bytes_first: bool) -> Vec<u8> {
         let inner = rows.iter().map(|(id, data)| {
             let mut fields = vec![num((*id).into()), Token::Bytes(data.clone())];
             if bytes_first { fields.reverse(); }
@@ -83,7 +83,7 @@ impl Shape {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Action {
+pub(super) enum Action {
     Forward,
     Validate,
     Field,
@@ -109,14 +109,14 @@ impl Action {
     }
 }
 
-struct Batch {
-    shape: Shape,
-    rows: Vec<(u8, Vec<u8>)>,
-    bytes_first: bool,
+pub(super) struct Batch {
+    pub(super) shape: Shape,
+    pub(super) rows: Vec<(u8, Vec<u8>)>,
+    pub(super) bytes_first: bool,
 }
 
 impl Batch {
-    fn new(shape: Shape, widths: &[usize], seed: u8, bytes_first: bool) -> Self {
+    pub(super) fn new(shape: Shape, widths: &[usize], seed: u8, bytes_first: bool) -> Self {
         if matches!(shape, Shape::Fixed | Shape::FixedRows) { assert_eq!(widths.len(), 2); }
         let rows = widths.iter().enumerate().map(|(i, &len)| {
             let data = (0..len).map(|k| (seed as usize + 19*i + 13*k) as u8).collect();
@@ -125,7 +125,7 @@ impl Batch {
         Self { shape, rows, bytes_first }
     }
 
-    fn wire(&self) -> Vec<u8> {
+    pub(super) fn wire(&self) -> Vec<u8> {
         self.shape.wire(&self.rows, self.bytes_first)
     }
 
@@ -269,7 +269,7 @@ impl Batch {
         t.0
     }
 
-    fn variant(&self, family: &'static str, name: &str, action: Action, pick: usize, known: bool) -> Variant {
+    pub(super) fn variant(&self, family: &'static str, name: &str, action: Action, pick: usize, known: bool) -> Variant {
         let target = if known { identity() } else { SERVICE };
         let request = if known { self.wire() } else { REQUEST.to_vec() };
         let variant = Variant::new(family, format!("{name}/{}", action.key()),
@@ -284,14 +284,14 @@ impl Batch {
         if known { variant } else { variant.reply(target, self.wire(), true) }
     }
 
-    fn failed(&self, family: &'static str, name: &str, action: Action, data: Vec<u8>) -> Variant {
+    pub(super) fn failed(&self, family: &'static str, name: &str, action: Action, data: Vec<u8>) -> Variant {
         let mut case = self.variant(family, name, action, 0, false);
         case.expected = frame(b"upstream");
         case.contracts.clear();
         case.reply(SERVICE, data, false).reverting()
     }
 
-    fn invalid(&self, name: &str, action: Action, kind: usize) -> Variant {
+    pub(super) fn invalid(&self, name: &str, action: Action, kind: usize) -> Variant {
         let mut data = self.wire();
         let start = self.shape.header(self.rows.len() as u32).len()*32;
         let last = self.rows.len()-1;
@@ -321,7 +321,7 @@ impl Batch {
     }
 }
 
-fn delayed(hops: usize, reply: Vec<u8>, failed: Option<usize>, branch: bool) -> Variant {
+pub(super) fn delayed(hops: usize, reply: Vec<u8>, failed: Option<usize>, branch: bool) -> Variant {
     let mut source = String::new();
     let mut control = String::new();
     let mut guards = Vec::new();
@@ -389,7 +389,7 @@ fn delayed(hops: usize, reply: Vec<u8>, failed: Option<usize>, branch: bool) -> 
     if failed.is_some() || !valid { case.reverting() } else { case }
 }
 
-fn dispatch(tags: &[u8], key: u8, shift: u8, mask: u8, nested: bool) -> Variant {
+pub(super) fn dispatch(tags: &[u8], key: u8, shift: u8, mask: u8, nested: bool) -> Variant {
     let value = (u128::from(key) << shift) | ((1u128 << shift)-1);
     let selector = format!("((callvalue() >> {shift}) & {mask})");
     let mut source = "bytes request=0x09;".to_owned();
@@ -501,153 +501,4 @@ pub(super) fn cases() -> Vec<Variant> {
         }
     }
     rows
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[test]
-    fn one_request_and_one_program_accept_different_canonical_replies() {
-        let programs = Programs::default();
-        for action in [Action::Forward,Action::Validate,Action::Field,Action::Memo,
-            Action::Both,Action::Iterate,Action::Encode,Action::Edit] {
-            let mut first = None;
-            let mut reference = None;
-            for (seed, widths) in [(0,vec![0]), (6,vec![1,31,32]), (123,vec![33,63,64,65])] {
-                let batch = Batch::new(Shape::List,&widths,seed,false);
-                let row = batch.variant("opaque","replay",action,0,false);
-                let code = programs.get(&row.source,"replay");
-                if let Some(ref previous) = first { assert!(Arc::ptr_eq(previous,&code)); }
-                if let Some(ref prior) = reference { assert_eq!(row.hand.as_ref(), Some(prior)); }
-                reference = row.hand.clone();
-                first = Some(code);
-                measure(&programs,&row,SpecId::PRAGUE);
-            }
-        }
-    }
-
-    #[test]
-    fn failed_request_precedes_decoding_and_the_index_is_checked_at_runtime() {
-        let batch = Batch::new(Shape::List,&[0,1],1,false);
-        check(&batch.failed("opaque", "failure", Action::Field, vec![0xff]));
-        let mut outside = batch.variant("opaque","index",Action::Field,1,false);
-        outside.value = 2;
-        outside.expected.clear();
-        check(&outside.reverting());
-    }
-
-    #[test]
-    fn reply_programs_reuse_validation_across_status_size_padding_and_index_changes() {
-        for (shape, reversed) in [(Shape::List,false), (Shape::Fixed,true), (Shape::Groups,true)] {
-            let first = Batch::new(shape,&[0,33],4,reversed);
-            let second = Batch::new(shape,&[65,31],9,reversed);
-            for action in [Action::Field,Action::Encode] {
-                let valid = second.variant("projection","valid",action,1,false);
-                let failed = first.failed("projection","failed",action,vec![0x03]);
-                replay(&failed,&valid);
-                for kind in 0..8 {
-                    let bad = first.invalid("broken",action,kind);
-                    assert_eq!(bad.hand, valid.hand);
-                    check(&bad);
-                }
-            }
-            for action in [Action::Field,Action::Both,Action::Memo,Action::Edit] {
-                let fixed = |index| first.variant("projection","identity",action,index,true);
-                replay(&fixed(0),&fixed(1));
-            }
-        }
-    }
-
-    #[test]
-    fn grouped_replies_follow_runtime_offsets_and_ignore_unselected_values_after_validation() {
-        let batch = Batch::new(Shape::Groups, &[1,33], 4, true);
-        let group = |id: u128, width: usize| Token::Array(vec![
-            Token::Tuple(vec![Token::Bytes(vec![0xab; width]), num(id)])
-        ]);
-        for action in [Action::Iterate, Action::Both, Action::Memo, Action::Edit] {
-            let original = batch.variant("projection", "groups", action, 0, false);
-            let wire = |id| encode(&[Token::Array(vec![group(42, 33), group(id, 65), group(99, 1)])]);
-            let mut changed = original.clone();
-            changed.contracts.clear();
-            changed.expected = match action {
-                Action::Iterate | Action::Both => word(72),
-                Action::Memo => frame(&[0xab; 65]),
-                Action::Edit => frame(&wire(8)),
-                _ => unreachable!(),
-            };
-            replay(&original, &changed.reply(SERVICE, wire(7), true));
-        }
-    }
-
-    #[test]
-    fn deferred_checks_commit_or_roll_back_transfers_storage_and_logs_together() {
-        for failed in [None,Some(0),Some(1),Some(2)] {
-            let case = delayed(2,word(1),failed,true);
-            let (_,effects) = measure(&Programs::default(),&case,SpecId::PRAGUE);
-            let committed = failed.is_none();
-            assert_eq!(effects.logs.len(),if committed {2} else {0});
-            assert_eq!(effects.storage.len(),if committed {2} else {0});
-            for i in [1u8,2] {
-                let target = Address::from([AUDITOR[0]+i;20]);
-                assert_eq!(effects.storage.get(&(target,U256::ZERO)).copied(),
-                    committed.then_some(U256::from(1)));
-                assert_eq!(effects.balances.get(&target).copied(),committed.then_some(U256::from(1)));
-            }
-        }
-        check(&delayed(2,vec![0xff],Some(1),true));
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(24))]
-
-        #[test]
-        fn opaque_data_changes_without_changing_program_or_input(
-            widths in prop::collection::vec(0usize..67,1..8), seed in any::<u8>(),
-            bytes_first in any::<bool>(), mode in 0u8..6,
-        ) {
-            let programs = Programs::default();
-            let action = [Action::Validate,Action::Memo,Action::Field,Action::Iterate,
-                Action::Encode,Action::Edit][mode as usize];
-            let mut original = None;
-            for salt in [seed,seed.wrapping_add(1)] {
-                let batch = Batch::new(Shape::List,&widths,salt,bytes_first);
-                let row = batch.variant("opaque","change",action,widths.len()/2,false);
-                if let Some(ref before) = original { prop_assert_eq!(&row.source,before); }
-                original = Some(row.source.clone());
-                measure(&programs,&row,SpecId::PRAGUE);
-            }
-        }
-
-        #[test]
-        fn nested_projections_reject_invalid_unselected_rows(
-            shape in 0usize..5, first in any::<bool>(), width in 0usize..68, fault in 0usize..8,
-            seed in any::<u8>(),
-        ) {
-            let kind = [Shape::List,Shape::Fixed,Shape::Groups,Shape::FixedGroups,Shape::FixedRows][shape];
-            let batch = Batch::new(kind,&[width,33],seed,first);
-            check(&batch.variant("projection","clean",Action::Both,0,false));
-            check(&batch.invalid("dirty",Action::Both,fault));
-        }
-
-        #[test]
-        fn deferred_status_precedes_word_validation(
-            hops in 1usize..4, failed in 0usize..5, data in prop_oneof![
-                any::<u8>().prop_map(|b| word(u128::from(b))),
-                prop::collection::vec(any::<u8>(),0..35)
-            ], branch in any::<bool>(),
-        ) {
-            check(&delayed(hops,data,(failed<=hops).then_some(failed),branch));
-        }
-
-        #[test]
-        fn conditional_request_respects_last_matching_write_and_default(
-            tags in prop::collection::vec(0u8..17,1..8), key in any::<u8>(),
-            shift in 0u8..16, mask in prop::sample::select(vec![3u8,7,15,31,255]),
-            echo in any::<bool>(),
-        ) {
-            check(&dispatch(&tags,key,shift,mask,echo));
-        }
-    }
 }

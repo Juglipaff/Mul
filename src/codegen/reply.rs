@@ -1,29 +1,22 @@
 use super::*;
-use std::borrow::Cow;
 
-fn inline_index(rest: &[Stmt]) -> Cow<'_, [Stmt]> {
-    let [Stmt::Decl { binding, value }, tail @ ..] = rest else { return Cow::Borrowed(rest) };
-    if !independent(value) || !matches!(tail, [_] | [Stmt::Assign { .. }, _])
-        || analysis::any_value(tail, &|v, write| write && analysis::root(v) == Some(*binding))
-    {
-        return Cow::Borrowed(rest);
+impl<'a> Projection<'a> {
+    pub(super) fn added_field(layout: Layout, id: Local, value: &'a Value) -> Option<(Self, u32)> {
+        let Expr::Binary { op: Token::Plus, left, right, .. } = &value.value else { return None };
+        let (field, amount) = match literal(right) {
+            Some(amount) => (left, amount),
+            None => (right, literal(left)?),
+        };
+        Some((Self::parse(layout, id, field)?, amount))
     }
-    let mut normalized = tail.to_vec();
-    for stmt in &mut normalized {
-        analysis::values_mut(stmt, &mut |v|
-            inline::substitute(v, &[*binding], std::slice::from_ref(value)));
-    }
-    Cow::Owned(normalized)
-}
 
-impl Projection<'_> {
     fn stable(&self) -> bool {
-        independent(self.index) && self.group.is_none_or(|g| literal(g).is_some())
+        independent(self.index) && self.literal_groups().is_some()
     }
 
     fn same_row(&self, other: &Self) -> bool {
         self.stable() && other.stable() && dce::same_scalar(self.index, other.index)
-            && self.group.and_then(literal) == other.group.and_then(literal)
+            && self.literal_groups() == other.literal_groups()
     }
 }
 
@@ -42,15 +35,14 @@ impl<'a> RowExit<'a> {
     fn parse(layout: Layout, id: Local, fields: &[Slot], slots: &[Slot], body: &'a [Stmt]) -> Option<Self> {
         if let [Stmt::Assign { target, value }, exit] = body {
             let RecordUse::Exit(op) = record_use(std::slice::from_ref(exit), id, slots)? else { return None };
-            let Expr::Binary { op: Token::Plus, left, right, .. } = &value.value else { return None };
             let write = Projection::parse(layout, id, target)?;
-            let read = Projection::parse(layout, id, left)?;
+            let (read, amount) = Projection::added_field(layout, id, value)?;
             if write.field != read.field || !write.same_row(&read) { return None; }
             let bits = match fields[read.field] {
                 Slot::Uint(bits) | Slot::Int(bits) => bits,
                 _ => return None,
             };
-            let action = RowAction::Add { amount: literal(right)?, bits };
+            let action = RowAction::Add { amount, bits };
             return Some(Self { read, action, op });
         }
         let (mut value, op) = match body {
@@ -148,12 +140,8 @@ impl Generator<'_> {
     fn checked_row(&self, input: Reg, layout: Layout, fields: &[Slot], exit: &RowExit<'_>) -> Result<()> {
         let a = &self.a;
         let scope = Scope::default();
-        let table = a.validate_table(layout, input, fields, RecordOutput::Ignore, None);
-        let (base, count) = if let Some(group) = exit.read.group {
-            let start = self.indexed_row(&scope, table.base, table.count, group)?;
-            (a.add(start, 32), a.length(start))
-        } else { (table.base, table.count) };
-        let row = self.indexed_row(&scope, base, count, exit.read.index)?;
+        let table = a.validate_table(layout, input, fields, RecordOutput::Ignore, &[]);
+        let row = self.project_row(&scope, layout, &table, &exit.read)?;
         if matches!(exit.action, RowAction::Add { .. }) {
             let (ptr, size) = a.framed_range(input, table.length, false);
             exit.emit(a, row, fields);
@@ -166,7 +154,7 @@ impl Generator<'_> {
         Ok(())
     }
 
-    pub(super) fn literal_reply(&self, body: &[Stmt]) -> Result<bool> {
+    pub(in crate::codegen) fn literal_reply(&self, body: &[Stmt]) -> Result<bool> {
         let [Stmt::TupleDecl { bindings, value }, check, mut_tail @ ..] = body else { return Ok(false) };
         let [ok, raw] = bindings.as_slice() else { return Ok(false) };
         let Some(error) = external::failure_payload(check, *ok) else { return Ok(false) };
@@ -192,23 +180,28 @@ impl Generator<'_> {
             a.pair(frame, u32::try_from(data.len())?.checked_add(4).context("reply too large")?, op);
             return Ok(true);
         }
-        let [Stmt::Decl { binding, value: decode }, rest @ ..] = tail else { return Ok(false) };
+        let [Stmt::Decl { binding, value: decode }, original @ ..] = tail else { return Ok(false) };
         let Expr::Call { target: Target::Decode { slots, selector: None }, args: input, .. } = &decode.value
             else { return Ok(false) };
         if analysis::local(&input[0]) != Some(source) { return Ok(false); }
         let Some((layout, fields)) = Layout::recognize(slots) else { return Ok(false) };
-        let rest = inline_index(rest);
+        let rest = inline_projections(layout, *binding, original);
         let action = IdentityUse::parse(layout, fields, slots, *binding, source, &rest);
         let row = RowExit::parse(layout, *binding, fields, slots, &rest);
-        if action.is_none() && row.is_none() { return Ok(false); }
+        let snapshot = action.is_none() && row.is_none();
+        if snapshot && (!known || error.is_some() || source != *raw
+            || !matches!(layout, Layout::Dynamic) || analysis::escapes(original, bindings)) {
+            return Ok(false);
+        }
         if known {
             let Some(decoded) = abi_fold::read_aggregate(&slots[0], &decode.ty, data, self.fields)
                 else { return Ok(false) };
             a.reserve_prefix(ARGS);
+            if snapshot { return self.constant_record_tail(data, fields, *binding, original); }
             let frame = self.call_identity(ARGS, to, amount, error, data)?;
             if let Some(exit) = row {
-                let group = exit.read.group.and_then(literal).map(|n| n as usize);
-                let Some((base, rows)) = known_rows(&decoded, data, group) else {
+                let groups = exit.read.literal_groups().unwrap();
+                let Some((base, rows)) = known_rows(&decoded, data, &groups) else {
                     a.pair(0, 0, REVERT);
                     return Ok(true);
                 };

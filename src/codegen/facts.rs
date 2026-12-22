@@ -66,6 +66,10 @@ impl Scalar {
         self.constant()?.to_u32()
     }
 
+    pub(super) fn lower(&self) -> u32 {
+        self.low.to_u32().unwrap_or(u32::MAX)
+    }
+
     pub(super) fn upper(&self) -> Option<u32> {
         self.high.to_u32()
     }

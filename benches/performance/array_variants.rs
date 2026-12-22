@@ -69,7 +69,7 @@ fn digest_tape(steps: usize, data: &[u8]) -> Vec<u8> {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum History {
+pub(super) enum History {
     Digest,
     WithCopy,
     Reordered,
@@ -183,7 +183,7 @@ fn retained_tape(size: usize, steps: usize, pick: usize, address: [u8; 20], hist
     t.0
 }
 
-fn scratch(size: usize, rounds: usize, stop: usize, width: usize, owner: u8, history: History) -> Variant {
+pub(super) fn scratch(size: usize, rounds: usize, stop: usize, width: usize, owner: u8, history: History) -> Variant {
     let pool = pool_bytes();
     let value = (width as u128) << 8 | u128::from(owner);
     let address = [owner; 20];
@@ -248,7 +248,7 @@ fn scratch(size: usize, rounds: usize, stop: usize, width: usize, owner: u8, his
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Product {
+pub(super) enum Product {
     Rows,
     Saved,
     Stream,
@@ -543,7 +543,7 @@ fn stream_tape(period: usize, phase: usize, width: usize, product: Product,
     t.0
 }
 
-fn growth(rounds: usize, period: usize, phase: usize, width: usize, product: Product,
+pub(super) fn growth(rounds: usize, period: usize, phase: usize, width: usize, product: Product,
           response: Option<(usize, bool)>) -> Variant {
     let pool = pool_bytes();
     let target = [0x42; 20];
@@ -629,6 +629,10 @@ fn nested_row(id: u128, note: &[u8], data: &[u8]) -> Vec<u8> {
 
 fn snapshot_tape(n: usize, index: usize, reverse: bool, dynamic: bool) -> Vec<u8> {
     let mut t = Tape::default();
+    if !dynamic && index >= n {
+        t.range(REVERT, 0, 0);
+        return t.0;
+    }
     let base = 4 + n as u32 * 51;
     let total = 3 * base + 34;
     let start = if dynamic { 96u32 } else { 0 };
@@ -684,7 +688,7 @@ fn snapshot_tape(n: usize, index: usize, reverse: bool, dynamic: bool) -> Vec<u8
     t.finish(start + base, 4 + total)
 }
 
-fn snapshot(n: usize, index: usize, seed: u8, reverse: bool, dynamic: bool) -> Variant {
+pub(super) fn snapshot(n: usize, index: usize, seed: u8, reverse: bool, dynamic: bool) -> Variant {
     let value = (u128::from(seed) << 8) + index as u128;
     let init = (1..=n).map(|id| format!("Item(Meta({id},0xaa),0xbbee)")).collect::<Vec<_>>().join(",");
     let pos = if dynamic { "callvalue()&255".into() } else { index.to_string() };
@@ -718,6 +722,49 @@ fn snapshot(n: usize, index: usize, seed: u8, reverse: bool, dynamic: bool) -> V
     if reverse { versions.reverse(); }
     let row = Variant::new("snapshot", label, make(true), make(false), value, frame(&versions.concat()));
     row.hand(reference)
+}
+
+fn snapshot_boundaries() -> Vec<Variant> {
+    let mut rows = Vec::new();
+    for reverse in [false, true] {
+        for index in [5, 6, 7, 255] {
+            let original = snapshot(6, index, 22, reverse, false);
+            let mut helper = original.clone();
+            helper.name.push_str("/input_helper");
+            let body = original.source.replace("callvalue()", "readBudget()");
+            helper.source = format!("fn readBudget()->uint{{return callvalue();}}\n{body}");
+            rows.extend([original, helper]);
+        }
+    }
+    rows
+}
+
+fn ordered_snapshot_failures() -> [Variant; 2] {
+    let target = [0x77; 20];
+    let request = [0x12, 0x34];
+    let prefix = format!("call(0x{},0,0x{});if(callvalue()==0){{revert 'first';}}",
+        hex::encode(target), hex::encode(request));
+    let mut update = snapshot(6, 7, 22, false, false);
+    update.source.insert_str(0, &prefix);
+    update.control.insert_str(0, &prefix);
+
+    let first = frame(b"first");
+    let mut tape = Tape::default();
+    tape.push(&[first.as_slice(), &request, &target, &[0; 32], &(request.len() as u32).to_be_bytes()].concat());
+    tape.op(CALL);
+    tape.op(VALUE);
+    tape.number(0);
+    tape.op(EQ);
+    let prior = tape.branch();
+    tape.range(REVERT, 0, 0);
+    tape.mark(prior);
+    tape.range(REVERT, 0, first.len() as u32);
+
+    [("prior", 0, first), ("bounds", 1, vec![])].map(|(label, value, expected)| {
+        Variant::new("snapshot", format!("ordered/{label}"), &update.source, &update.control, value, expected)
+            .hand(tape.0.clone()).reply(target, vec![], true)
+            .trace(vec![(target, 0, request.to_vec())]).reverting()
+    })
 }
 
 fn cyclic_tape(size: usize, rounds: usize, skip: bool, dynamic: bool) -> Vec<u8> {
@@ -783,7 +830,7 @@ fn cyclic_tape(size: usize, rounds: usize, skip: bool, dynamic: bool) -> Vec<u8>
     t.finish(start, 4 + 2 * bytes)
 }
 
-fn cyclic(size: usize, period: usize, rounds: usize, skip: bool, dynamic: bool) -> Variant {
+pub(super) fn cyclic(size: usize, period: usize, rounds: usize, skip: bool, dynamic: bool) -> Variant {
     let init = (1..=size).map(|i| format!("Point({i},0)")).collect::<Vec<_>>().join(",");
     let value = 0x300 + period as u128;
     let stride = if dynamic { "callvalue()&255".into() } else { period.to_string() };
@@ -825,7 +872,7 @@ fn cyclic(size: usize, period: usize, rounds: usize, skip: bool, dynamic: bool) 
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Column {
+pub(super) enum Column {
     Amount,
     Width,
     Both,
@@ -892,7 +939,7 @@ fn reduction_tape(size: usize, column: Column, refill: bool, retain: bool) -> Ve
     t.0
 }
 
-fn reduction(size: usize, removed: usize, column: Column, refill: bool, retain: bool) -> Variant {
+pub(super) fn reduction(size: usize, removed: usize, column: Column, refill: bool, retain: bool) -> Variant {
     let value = 0x200 + removed as u128;
     let init = (1..=size).map(|i| format!("Row(callvalue()+{i},0x{})", "ae".repeat(i%4)))
         .collect::<Vec<_>>().join(",");
@@ -990,6 +1037,8 @@ pub(super) fn cases() -> Vec<Variant> {
         reduction(7, 7, Column::Both, true, true).held_out(),
         reduction(7, 8, Column::Both, true, true).held_out(),
     ];
+    rows.extend(snapshot_boundaries());
+    rows.extend(ordered_snapshot_failures());
     for (len, ok) in [(0, true), (1, true), (31, true), (32, true), (33, true), (5, false)] {
         rows.push(growth(9, 3, 1, 33, Product::Stream, Some((len, ok))));
     }
@@ -1000,118 +1049,4 @@ pub(super) fn cases() -> Vec<Variant> {
         }
     }
     rows
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[test]
-    fn scratch_lifetimes_follow_executed_iterations() {
-        for stop in [0, 1, 5, 12] {
-            check(&scratch(3, 10, stop, 66, 0x62, History::WithCopy));
-            check(&scratch(5, 10, stop, 65, 0x72, History::Reordered));
-        }
-    }
-
-    #[test]
-    fn selected_calls_use_the_returned_width_and_stop_on_failure() {
-        let inputs = [(0, true), (31, true), (65, true), (1, false)];
-        let programs = Programs::default();
-        for response in inputs {
-            let row = growth(9, 3, 1, 33, Product::Stream, Some(response));
-            measure(&programs, &row, SpecId::PRAGUE);
-        }
-        check(&growth(2, 3, 0, 33, Product::Lengths, Some((1, false))));
-    }
-
-    #[test]
-    fn growth_replays_local_shapes_for_different_runtime_counts() {
-        for product in [Product::Saved, Product::Stream, Product::Lengths, Product::TwoSnapshots] {
-            let base = growth(9, 3, 1, 65, product, None);
-            for rounds in [0, 1, 6, 14] {
-                replay(&base, &growth(rounds, 3, 1, 65, product, None));
-            }
-        }
-    }
-
-    #[test]
-    fn growth_replays_skipped_and_selected_calls_with_changing_replies() {
-        for product in [Product::Rows, Product::Saved, Product::Stream, Product::Lengths, Product::TwoSnapshots] {
-            let base = growth(9, 3, 0, 33, product, Some((31, true)));
-            for (rounds, reply) in [(0, (1, true)), (2, (5, false)), (3, (0, true)),
-                                    (8, (33, true)), (13, (65, true)), (10, (5, false))] {
-                replay(&base, &growth(rounds, 3, 0, 33, product, Some(reply)));
-            }
-        }
-    }
-
-    #[test]
-    fn earlier_snapshots_survive_both_nested_and_outer_field_writes() {
-        for index in [0, 2, 4, 5] {
-            check(&snapshot(5, index, 27, true, true));
-        }
-    }
-
-    #[test]
-    fn unexecuted_cyclic_writes_do_not_check_a_zero_divisor() {
-        for rounds in [0, 1, 5] {
-            check(&cyclic(3, 0, rounds, false, true));
-        }
-    }
-
-    #[test]
-    fn removing_exactly_the_remaining_rows_preserves_the_original_on_refill() {
-        for removed in [0, 4, 5, 6] {
-            check(&reduction(5, removed, Column::Both, true, true));
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(20))]
-
-        #[test]
-        fn rolling_hash_retains_only_the_requested_versions(
-            size in 1usize..8, rounds in 0usize..16, stop in 0usize..17,
-            width in 0usize..68, owner in any::<u8>(),
-            mode in prop_oneof![Just(History::Digest), Just(History::WithCopy), Just(History::Reordered)],
-        ) {
-            check(&scratch(size, rounds, stop, width, owner, mode));
-        }
-
-        #[test]
-        fn filtering_and_insertions_independently_determine_output_lengths(
-            rounds in 0usize..18, period in 1usize..8, residue in 0usize..9, width in 0usize..66,
-            form in prop_oneof![Just(Product::Rows), Just(Product::Saved), Just(Product::Stream),
-                Just(Product::Lengths), Just(Product::TwoSnapshots)],
-            response in prop::option::of((0usize..68, any::<bool>())),
-        ) {
-            check(&growth(rounds, period, residue % period, width, form, response));
-        }
-
-        #[test]
-        fn helper_edits_detach_nested_values_at_each_snapshot(
-            n in 1usize..8, pos in 0usize..10, seed in any::<u8>(), reverse in any::<bool>(),
-            dynamic in any::<bool>(),
-        ) {
-            check(&snapshot(n, if dynamic { pos } else { pos % n }, seed, reverse, dynamic));
-        }
-
-        #[test]
-        fn cyclic_slot_ownership_survives_wraparound_and_skips(
-            size in 1usize..10, period in 0usize..12, n in 0usize..19,
-            skip in any::<bool>(), dynamic in any::<bool>(),
-        ) {
-            check(&cyclic(size, if dynamic { period } else { size }, n, skip, dynamic));
-        }
-
-        #[test]
-        fn opposite_traversals_agree_on_tails_and_overremoval(
-            n in 1usize..10, removed in 0usize..12, refill in any::<bool>(), retain in any::<bool>(),
-            column in prop_oneof![Just(Column::Amount), Just(Column::Width), Just(Column::Both)],
-        ) {
-            check(&reduction(n, removed, column, refill, retain));
-        }
-    }
 }

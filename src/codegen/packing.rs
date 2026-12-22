@@ -101,7 +101,61 @@ impl<'a> RecordLoop<'a> {
     }
 }
 
+struct OutputGate<'a> {
+    key: Local,
+    input: &'a Value,
+    fallback: &'a [u8],
+    op: u8,
+}
+
+struct OutputChoice<'a> {
+    gate: OutputGate<'a>,
+    encoded: Value,
+    native: Value,
+    native_op: u8,
+}
+
+impl<'a> OutputGate<'a> {
+    fn split(body: &'a [Stmt]) -> Option<(Self, &'a [Stmt])> {
+        let [Stmt::Decl { binding, value }, Stmt::If { condition, then_body, else_branch: None },
+             rest @ .., default] = body else { return None };
+        if value.ty != Ty::Uint || !mutation::scalar(value) { return None; }
+        let (out, op) = exit(default)?;
+        if out.ty != Ty::Bytes { return None; }
+        let fallback = literal(out)?;
+        let Expr::Binary { op: test, left, right, .. } = &condition.value else { return None };
+        if analysis::local(left) != Some(*binding) || small(right)? != 0 { return None; }
+        let build = match test {
+            Token::NotEq | Token::Gt if rest.is_empty() => then_body.as_slice(),
+            Token::EqEq | Token::Le => {
+                let [early] = then_body.as_slice() else { return None };
+                let (bytes, action) = exit(early)?;
+                if action != op || bytes.ty != Ty::Bytes || literal(bytes)? != fallback { return None; }
+                rest
+            }
+            _ => return None,
+        };
+        Some((Self { key: *binding, input: value, fallback, op }, build))
+    }
+
+    fn choice(self, plan: &VariableRecord<'_>) -> Option<OutputChoice<'a>> {
+        if !plan.rest.is_empty() { return None; }
+        let tag = |test: &Value| {
+            let (x, y) = operands(test, Token::EqEq)?;
+            let value = if analysis::local(x) == Some(self.key) { y }
+                else if analysis::local(y) == Some(self.key) { x } else { return None };
+            (small(value)? != 0).then(|| value.clone())
+        };
+        let encoded = tag(plan.guard?)?;
+        let (condition, native_op) = plan.native?;
+        let native = tag(condition)?;
+        if dce::same_scalar(&encoded, &native) { return None; }
+        Some(OutputChoice { gate: self, encoded, native, native_op })
+    }
+}
+
 struct SelectedTails<'a> {
+    choice: Option<OutputChoice<'a>>,
     lanes: Vec<(Local, u32)>,
     count: Local,
     index: Local,
@@ -128,6 +182,10 @@ fn skipped_residue(value: &Value, id: Local) -> Option<(u32,u32)> {
 
 impl<'a> SelectedTails<'a> {
     fn parse(body: &'a [Stmt]) -> Option<Self> {
+        let (gate, body) = match OutputGate::split(body) {
+            Some((gate, inner)) => (Some(gate), inner),
+            None => (None, body),
+        };
         let pos = body.iter().position(|s| matches!(s,Stmt::While(_)))?;
         let prefix = &body[..pos];
         let [Stmt::While(loop_body), rest @ ..] = &body[pos..] else { return None };
@@ -157,7 +215,7 @@ impl<'a> SelectedTails<'a> {
         let count = batch_count(prefix,&steps)?;
         let mut send = None;
         let (plan, hash) = if let Some(plan) = VariableRecord::parse(fields,rest,id) {
-            if plan.guard.is_some() { return None; }
+            if plan.guard.is_some() != gate.is_some() { return None; }
             (plan,false)
         } else if matches!(rest, [Stmt::TupleDecl { .. }, ..] | [Stmt::Decl { .. }, Stmt::TupleDecl { .. }, ..]) {
             let mut tail = rest.to_vec();
@@ -242,7 +300,11 @@ impl<'a> SelectedTails<'a> {
                 if !valid { return None; }
             }
         }
-        let mut plan = Self { lanes, count, index: *index, filter, data, start, length, fields,
+        let choice = if let Some(gate) = gate {
+            if filter.is_some() || override_field.is_some() { return None; }
+            Some(gate.choice(&plan)?)
+        } else { None };
+        let mut plan = Self { lanes, choice, count, index: *index, filter, data, start, length, fields,
             tail: plan.bytes, selector: plan.selector, op, hash, send, override_field };
         if (plan.send.is_some() || plan.override_field.is_some())
             && (plan.filter.is_some() || plan.modular_width().is_none()) { return None; }
@@ -293,7 +355,13 @@ impl Generator<'_> {
             return Ok(true);
         }
         if self.literal_tails(body)? { return Ok(true); }
-        self.guarded_single_tail(body,None)
+        let Some(plan) = SelectedTails::parse(body) else { return Ok(false) };
+        let guard = if let Some(choice) = &plan.choice {
+            let fallback = self.select_output(&plan, choice)?;
+            Some((choice.gate.input, &choice.encoded, fallback))
+        } else { None };
+        self.emit_tails(&plan, guard)?;
+        Ok(true)
     }
 
     fn literal_tails(&self, body: &[Stmt]) -> Result<bool> {
@@ -398,22 +466,181 @@ impl Generator<'_> {
         Ok(true)
     }
 
-    pub(super) fn empty_single_tail(body: &[Stmt]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        if let Some(sig) = SelectedTails::parse(body).unwrap().selector { bytes.extend(sig); }
-        bytes.extend(word(32));
-        bytes.extend(word(0));
-        bytes
+    fn select_output(&self, plan: &SelectedTails<'_>, choice: &OutputChoice<'_>) -> Result<Label> {
+        let a = &self.a;
+        let scope = Scope::default();
+        let gate = &choice.gate;
+        let lane = plan.lanes.iter().find(|(id, _)| *id == plan.count).unwrap().1;
+        let regs = std::array::from_fn(|_| a.reg());
+        let base = a.reg_group(plan.lanes.len() as u32);
+        let raw = a.peak();
+        let fallback = a.label();
+        let encoded = a.label();
+        let native = a.label();
+        let live = a.label();
+        let mut blank = Vec::new();
+        if let Some(sig) = plan.selector { blank.extend(sig); }
+        blank.extend(word(32));
+        blank.extend(word(0));
+        let same_empty = gate.op == plan.op && gate.fallback == blank;
+        if let Some((source, bits)) = operands(gate.input, Token::Shr)
+            && matches!(source.value, Expr::Call { target: Target::Builtin(Builtin::CallValue), .. })
+            && let Some(shift) = small(bits).filter(|&n| n <= 224)
+        {
+            let threshold = |word: u32, target| {
+                let bytes = (num_bigint::BigUint::from(word) << shift).to_bytes_be();
+                a.push_parts(&[0;32][bytes.len()..], &bytes);
+                a.op(LT);
+                a.branch_top(target);
+            };
+            let tag = small(&choice.native).unwrap();
+            a.op(CALLVALUE);
+            if same_empty && lane == 31 && shift >= 8 {
+                let nonempty = a.label();
+                let check = a.label();
+                a.branch_top(nonempty);
+                a.push(&[0]);
+                threshold(tag, fallback);
+                a.jump(check);
+                a.mark(nonempty);
+                a.push(&[0]);
+                threshold(1, fallback);
+                a.op(CALLVALUE);
+                threshold(tag, encoded);
+                a.mark(check);
+            } else {
+                threshold(1, fallback);
+                a.op(CALLVALUE);
+                threshold(tag, encoded);
+            }
+        } else {
+            self.stack(&scope, gate.input, 32, 0)?;
+            a.push_word(0);
+            a.op(EQ);
+            a.branch_top(fallback);
+        }
+        self.stack(&scope, gate.input, 32, 0)?;
+        self.stack(&scope, &choice.native, 32, 32)?;
+        a.op(EQ);
+        a.branch_top(native);
+        a.mark(encoded);
+        a.op(CALLVALUE);
+        a.pair(raw + lane, 1, DUP);
+        a.branch_top(live);
+        a.pair(raw, 32, POP);
+        if same_empty {
+            a.jump(fallback);
+        } else {
+            self.stack(&scope, gate.input, 32, 0)?;
+            self.stack(&scope, &choice.encoded, 32, 32)?;
+            a.op(EQ);
+            let empty = a.label();
+            a.branch_top(empty);
+            a.jump(fallback);
+            a.mark(empty);
+            a.push_parts(&(blank.len() as u32).to_le_bytes(), &blank);
+            a.pair(raw, blank.len() as u32 + 4, plan.op);
+        }
+        a.mark(native);
+        self.native_rows(plan, base, regs, choice.native_op)?;
+        a.mark(fallback);
+        let len = u32::try_from(gate.fallback.len())?;
+        a.push_parts(&len.to_le_bytes(), gate.fallback);
+        a.pair(raw, len.checked_add(4).context("output too large")?, gate.op);
+        a.mark(live);
+        Ok(fallback)
     }
 
-    pub(in crate::codegen) fn supports_single_tail(body: &[Stmt]) -> bool {
-        SelectedTails::parse(body).is_some()
+    fn native_rows(&self, plan: &SelectedTails<'_>, base: Reg, regs: [Reg; 6], op: u8) -> Result<()> {
+        let a = &self.a;
+        let [index, data, width, output, size, total] = regs;
+        let mut scope = Scope::default();
+        a.op(CALLVALUE);
+        a.store(LINK);
+        for (pos, &(id, lane)) in plan.lanes.iter().enumerate() {
+            let reg = base + 32 * pos as u32;
+            a.pair(LINK + lane, 1, DUP);
+            a.pair(reg + 31, 1, SWAP);
+            a.pop_top(1);
+            scope.vars.insert(id, reg);
+        }
+        let count = scope.vars[&plan.count];
+        scope.vars.insert(plan.index, index);
+        a.push_word(1);
+        a.store(index);
+        let start = scope.vars[&plan.start];
+        a.dup(HP, 32);
+        a.dup(start, 32);
+        a.op(ADD);
+        a.store(data);
+        let fixed = 4 + plan.fields.iter().filter_map(|field| values::width(&field.ty)).sum::<u32>();
+        a.push(plan.data);
+        a.bump(plan.data.len() as u32);
+        a.set(output, HP);
+        a.push_prefix(count);
+        a.bump(4);
+        let head = a.label();
+        let done = a.label();
+        a.mark(head);
+        a.dup(index, 32);
+        a.dup(count, 32);
+        a.op(GT);
+        a.branch_top(done);
+        self.stack(&scope, &plan.length, 32, 0)?;
+        a.store(width);
+        if plan.data.len() < 255 {
+            a.dup(start, 32);
+            a.push_word(plan.data.len() as u32 + 1);
+            a.op(LT);
+            a.require_top();
+        }
+        a.dup(width, 32);
+        a.push_word(plan.data.len() as u32);
+        a.dup(start, 32);
+        a.op(SUB);
+        a.op(GT);
+        let failed = a.label();
+        a.branch_top(failed);
+        a.dup(width, 32);
+        a.push_word(fixed);
+        a.op(ADD);
+        a.store(size);
+        a.dup(size, 32);
+        a.push_word(4);
+        a.op(ADD);
+        a.store(total);
+        a.push_prefix(size);
+        for (pos, field) in plan.fields.iter().enumerate() {
+            if pos == plan.tail {
+                a.push_prefix(width);
+                a.dup(data, 4);
+                a.dup(width, 4);
+                a.op(DUP);
+            } else {
+                let n = values::width(&field.ty).context("expected scalar field")?;
+                self.stack(&scope, field, n, 0)?;
+            }
+        }
+        a.advance(total);
+        a.dup(index, 32);
+        a.push_word(1);
+        a.op(ADD);
+        a.store(index);
+        a.jump(head);
+        a.mark(failed);
+        a.pair(0, 0, REVERT);
+        a.mark(done);
+        a.dup(HP, 32);
+        a.dup(output, 32);
+        a.op(SUB);
+        a.store(total);
+        a.dup(output, 4);
+        a.dup(total, 4);
+        a.op(op);
+        Ok(())
     }
 
-    pub(in crate::codegen) fn guarded_single_tail(
-        &self, body: &[Stmt], guard: Option<(&Value, &Value, Label)>,
-    ) -> Result<bool> {
-        let Some(plan) = SelectedTails::parse(body) else { return Ok(false) };
+    fn emit_tails(&self, plan: &SelectedTails<'_>, guard: Option<(&Value, &Value, Label)>) -> Result<()> {
         let a = &self.a;
         let raw = a.peak();
         let select = |top: Option<u32>, end: Reg| -> Result<()> {
@@ -587,7 +814,7 @@ impl Generator<'_> {
             top += 32;
             top-32
         } else { count };
-        if self.compact_tails(&plan,&mut scope,top,selected,ptr,limit,header,guard)? { return Ok(true); }
+        if self.compact_tails(plan,&mut scope,top,selected,ptr,limit,header,guard)? { return Ok(()); }
         let index = top;
         scope.vars.insert(plan.index,index);
         let len = index+32;
@@ -718,7 +945,7 @@ impl Generator<'_> {
             a.dup(SCRATCH,4);
             a.op(plan.op);
         }
-        Ok(true)
+        Ok(())
     }
 
     fn uniform_selection(&self, plan: &SelectedTails<'_>, scope: &mut Scope, top: Reg, selected: Reg,

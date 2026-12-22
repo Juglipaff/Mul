@@ -1,6 +1,6 @@
 use super::*;
 
-const RESPONDER: [u8; 20] = [0x73; 20];
+pub(super) const RESPONDER: [u8; 20] = [0x73; 20];
 const IDENTITY: &str = "0x0000000000000000000000000000000000000004";
 const RETURN: u8 = 2;
 const REVERT: u8 = 3;
@@ -34,7 +34,7 @@ fn request() -> String {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Output {
+pub(super) enum Output {
     Return,
     Revert,
     Hash,
@@ -601,16 +601,16 @@ impl Batch {
 }
 
 #[derive(Clone, Copy)]
-struct Packing {
-    tails: usize,
-    id: usize,
-    nested: bool,
-    separate: bool,
-    external_width: bool,
+pub(super) struct Packing {
+    pub(super) tails: usize,
+    pub(super) id: usize,
+    pub(super) nested: bool,
+    pub(super) separate: bool,
+    pub(super) external_width: bool,
 }
 
 impl Packing {
-    fn case(self, n: usize, a: usize, b: usize, output: Output) -> Variant {
+    pub(super) fn case(self, n: usize, a: usize, b: usize, output: Output) -> Variant {
         let Self { tails, id, nested, separate, external_width } = self;
         assert!((1..=4).contains(&tails) && id <= tails && (!nested || tails >= 2));
         let mut data = pool();
@@ -681,7 +681,7 @@ impl Packing {
     }
 }
 
-fn consecutive(n: usize, width: usize, seed: usize, stride: usize, extra: bool, rotate: bool) -> Variant {
+pub(super) fn consecutive(n: usize, width: usize, seed: usize, stride: usize, extra: bool, rotate: bool) -> Variant {
     let data = pool();
     let schema = if extra {
         "struct Entry {uint id;bytes body;uint sequence;}"
@@ -717,7 +717,7 @@ fn consecutive(n: usize, width: usize, seed: usize, stride: usize, extra: bool, 
     }.case(&data, rows, Layout::Consecutive { stride, extra })
 }
 
-fn ragged(size: usize, n: usize, salt: usize, step: usize, reordered: bool, remote: bool,
+pub(super) fn ragged(size: usize, n: usize, salt: usize, step: usize, reordered: bool, remote: bool,
           truncate: bool, hash: bool) -> Variant {
     let widths: Vec<usize> = [1, 0, 33, 32, 31, 65, 17, 64].into_iter().cycle().take(size).collect();
     let mut data = Vec::new();
@@ -759,7 +759,7 @@ fn ragged(size: usize, n: usize, salt: usize, step: usize, reordered: bool, remo
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Switch {
+pub(super) enum Switch {
     Shifted,
     EarlyExit,
     Sparse,
@@ -769,7 +769,7 @@ enum Switch {
 #[path = "staged_reference.rs"]
 mod staged_reference;
 
-fn measurements(form: Switch, n: usize, width: usize, start: usize, trim: usize) -> Vec<Variant> {
+pub(super) fn measurements(form: Switch, n: usize, width: usize, start: usize, trim: usize) -> Vec<Variant> {
     let data = pool();
     let mut native = (n as u32).to_le_bytes().to_vec();
     let rows: Option<Rows> = (1..=n).map(|k| {
@@ -894,188 +894,4 @@ pub(super) fn cases() -> Vec<Variant> {
         out.push(consecutive(13,63,1,stride,true,true).held_out());
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[test]
-    fn selecting_a_literal_skips_invalid_work_but_discarding_built_rows_keeps_bounds_checks() {
-        for form in [Switch::Shifted, Switch::EarlyExit] {
-            for variant in measurements(form,3,2,255,0) {
-                check(&variant);
-            }
-        }
-    }
-
-    #[test]
-    fn staged_programs_reuse_dispatch_and_read_runtime_payload_parameters() {
-        for form in [Switch::Shifted, Switch::EarlyExit] {
-            let original = measurements(form, 3, 31, 2, 3);
-            for (n, width, start, trim) in [(0,0,0,0), (5,65,19,6), (7,32,255,0)] {
-                let outputs = measurements(form, n, width, start, trim);
-                for (index, (program, output)) in original.iter().zip(outputs).enumerate() {
-                    assert_eq!(program.hand, original[0].hand);
-                    assert!(program.control_hand.is_some());
-                    let mut changed = program.clone();
-                    changed.value = output.value;
-                    changed.revert = output.revert;
-                    if index >= 2 || output.revert {
-                        changed.expected = output.expected;
-                    }
-                    replay(program, &changed);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn equivalent_stage_exits_share_their_payload_and_keep_native_array_framing_distinct() {
-        let programs = Programs::default();
-        for n in [0,1,7,8,9] {
-            let variants = measurements(Switch::Shifted,n,33,3,5);
-            for variant in &variants {
-                assert_eq!(variant.source, variants[0].source);
-                assert_eq!(variant.hand, variants[0].hand);
-                if variant.stage.is_some() {
-                    assert_eq!(variant.expected, variants[0].expected);
-                } else {
-                    assert_eq!(&variant.expected[..4], &(n as u32).to_le_bytes());
-                }
-                measure(&programs, variant, SpecId::PRAGUE);
-            }
-        }
-    }
-
-    #[test]
-    fn unchanged_references_follow_runtime_lengths_keys_and_replies() {
-        let pair = Packing { tails: 2, id: 1, nested: false, separate: false, external_width: false };
-        replay(&pair.case(7, 0, 31, Output::Return), &pair.case(9, 33, 63, Output::Return));
-        let nested = Packing { tails: 3, nested: true, separate: true, ..pair };
-        for output in [Output::Snapshot, Output::Saved, Output::Hash, Output::Revert, Output::Echo] {
-            replay(&nested.case(0, 33, 63, output), &nested.case(4, 32, 31, output));
-        }
-        let remote = Packing { external_width: true, ..pair };
-        replay(&remote.case(4, 252, 7, Output::Echo), &remote.case(4, 253, 7, Output::Echo));
-        for extra in [true, false] {
-            replay(&consecutive(7, 0, 9, 2, extra, false), &consecutive(9, 33, 14, 2, extra, false));
-        }
-        for hash in [false, true] {
-            replay(&ragged(7, 8, 2, 2, true, false, false, hash),
-                &ragged(7, 4, 5, 2, true, false, false, hash));
-            replay(&ragged(5, 6, 2, 3, false, true, false, hash),
-                &ragged(5, 6, 2, 3, false, true, true, hash));
-        }
-    }
-
-    #[test]
-    fn unchanged_references_handle_long_tables_and_same_size_bank_replacements() {
-        replay(&consecutive(1, 0, 4, 1, false, false), &consecutive(32, 1, 9, 1, false, false));
-        let original = ragged(5, 1, 0, 3, false, true, false, false);
-        let changed = Variant::new("ragged", "replaced_bank", &original.source, &original.control,
-            original.value, frame(&encode(&[Token::Array(vec![
-                Token::Tuple(vec![num(0), Token::Bytes(vec![0x99])]),
-            ])])))
-            .reply(RESPONDER, vec![0x99; 1 + 33 + 32 + 31], true)
-            .trace(vec![(RESPONDER, 0, vec![0xab])])
-            .hand(original.hand.clone().unwrap());
-        replay(&original, &changed);
-    }
-
-    #[test]
-    fn independent_contract_width_changes_padding_without_recompiling_or_changing_the_request() {
-        let plan = Packing { tails: 3, id: 1, nested: true, separate: true, external_width: true };
-        let programs = Programs::default();
-        let first = plan.case(3,0,7,Output::Echo);
-        for width in [0,1,31,32,33,253,254] {
-            let variant = plan.case(3,width,7,Output::Echo);
-            assert_eq!(variant.source, first.source);
-            assert_eq!(variant.value, first.value);
-            assert_eq!(variant.hand, first.hand);
-            measure(&programs, &variant, SpecId::PRAGUE);
-        }
-        for (ok, response) in [(true, vec![0;31]), (true, vec![0;33]), (false, vec![0xaa,0x67])] {
-            let expected = if ok { vec![] } else { frame(&response) };
-            let bad = Variant::new("packing", "width_failure", &first.source, &first.control,
-                first.value, expected).reverting().reply(RESPONDER, response, ok)
-                .trace(vec![(RESPONDER, 0, vec![0xab])]).hand(first.hand.clone().unwrap());
-            measure(&programs, &bad, SpecId::PRAGUE);
-        }
-    }
-
-    #[test]
-    fn only_selected_table_ranges_must_fit_in_the_returned_buffer() {
-        let programs = Programs::default();
-        for n in [0,1,4,5,6] {
-            for truncated in [false,true] {
-                let variant = ragged(5,n,0,1,false,true,truncated,false);
-                assert_eq!(variant.revert, truncated && n >= 5);
-                measure(&programs, &variant, SpecId::PRAGUE);
-            }
-        }
-    }
-
-    #[test]
-    fn empty_and_final_slices_distinguish_end_of_buffer_from_beyond_end() {
-        for (n,width,seed) in [(0,80,257),(1,0,256),(1,0,257),(3,1,245),(3,2,245),(3,0,246),(3,0,247)] {
-            check(&consecutive(n,width,seed,5,true,false));
-        }
-    }
-
-    #[test]
-    fn last_tail_failure_prevents_submission_and_valid_tails_keep_their_distinct_padding() {
-        let plan = Packing { tails: 2, id: 1, nested: false, separate: true, external_width: false };
-        for n in [7,8,9,15,16,17] {
-            for right in [249-n,250-n] {
-                check(&plan.case(n,32,right,Output::Echo));
-            }
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(24))]
-
-        #[test]
-        fn staged_selectors_match_independent_programs(
-            early in any::<bool>(), n in 0usize..=8, width in 0usize..=98,
-            start in prop_oneof![0usize..=16, 192usize..=255], trim in 0usize..=17,
-        ) {
-            let form = if early { Switch::EarlyExit } else { Switch::Shifted };
-            let programs = Programs::default();
-            for variant in measurements(form,n,width,start,trim) {
-                measure(&programs, &variant, SpecId::PRAGUE);
-            }
-        }
-
-        #[test]
-        fn padding_offsets_follow_tail_count_field_order_and_consumer(
-            tails in 1usize..=4, id in 0usize..=4, separate in any::<bool>(), nested in any::<bool>(),
-            n in 0usize..=10, a in 0usize..=255, b in 0usize..=255,
-            operation in prop::sample::select(vec![Output::Return, Output::Revert, Output::Hash,
-                Output::Echo, Output::Saved, Output::Snapshot]),
-        ) {
-            let plan = Packing { tails, id: id.min(tails), separate, nested: nested && tails > 1 && tails < 4,
-                external_width: false };
-            check(&plan.case(n,a,b,operation));
-        }
-
-        #[test]
-        fn ragged_lookup_uses_selected_lengths_even_when_tables_wrap(
-            size in prop::sample::select(vec![1usize,3,5,7,17]), n in 0usize..=12,
-            salt in 0usize..=255, step in 1usize..=5, reversed in any::<bool>(),
-            remote in any::<bool>(), truncate in any::<bool>(), hash in any::<bool>(),
-        ) {
-            check(&ragged(size,n,salt,step,reversed,remote,truncate,hash));
-        }
-
-        #[test]
-        fn affine_slice_positions_do_not_depend_on_ids_or_counter_order(
-            n in 0usize..=12, width in 0usize..=129, seed in 0usize..=257,
-            stride in prop::sample::select(vec![1usize,2,4,5]), extra in any::<bool>(), rotate in any::<bool>(),
-        ) {
-            check(&consecutive(n,width,seed,stride,extra,rotate));
-        }
-    }
 }

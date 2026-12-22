@@ -99,7 +99,9 @@ fn at_expression<T>(node: &Value, result: Result<T>) -> Result<T> {
 }
 
 fn optimize(program: &mut Program) {
+    flow::normalize_guards(&mut program.body);
     for function in &mut program.functions {
+        flow::normalize_guards(&mut function.body);
         dce::forward_returns(&mut function.body);
     }
     inline::expand(program);
@@ -144,8 +146,7 @@ fn emit(program: &mut Program) -> Result<Vec<u8>> {
         .max().unwrap_or(0);
     generator.a.reserve_prefix(ARGS + 32 * slots as u32);
     if generator.terminal_loop(program)?
-        || generator.deferred_word(&program.body)?
-        || generator.guarded_batch_entry(&program.body)?
+        || generator.checked_calls(&program.body)?
         || generator.single_tail_entry(&program.body)?
         || generator.range_digest(&program.body)?
     {

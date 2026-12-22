@@ -22,29 +22,31 @@ pub(super) fn visit(value: &Value, f: &mut impl FnMut(&Expr)) {
 
 pub(super) fn discardable(value: &Value, pure: &HashSet<FunctionId>) -> bool {
     let mut safe = true;
-    visit(value,&mut |expr| {
-        safe &= match expr {
-            Expr::Call { target,checks,.. } => match target {
-                Target::Constructor => true,
-                Target::Function(id) => pure.contains(id),
-                Target::Builtin(Builtin::Slice) => matches!(checks,Checks::Proven),
-                Target::Builtin(op) => matches!(op,
-                    Builtin::Len | Builtin::Concat | Builtin::Keccak | Builtin::BlockHash |
-                    Builtin::Coinbase | Builtin::BaseFee | Builtin::PrevRandao | Builtin::ChainId |
-                    Builtin::GasLimit | Builtin::Number | Builtin::Timestamp | Builtin::Gas |
-                    Builtin::SelfAddress | Builtin::Caller | Builtin::CallValue | Builtin::GasPrice |
-                    Builtin::Origin | Builtin::Balance | Builtin::ExtCodeSize | Builtin::ExtCodeHash),
-                Target::Decode { .. } => false,
-                Target::Encode { .. } => matches!(checks,Checks::Encoding(proven) if proven.iter().all(|v| *v)),
-            },
-            Expr::Index { check_bounds,.. } => !check_bounds,
-            Expr::Binary { check_divisor,.. } => !check_divisor,
-            Expr::Cast { check_width,.. } => !check_width,
-            Expr::Constant(_) | Expr::Local(_) | Expr::Unary { .. } |
-            Expr::Field { .. } | Expr::Array(_) => true,
-        };
-    });
+    visit(value, &mut |expr| safe &= discardable_op(expr, |id| pure.contains(&id)));
     safe
+}
+
+pub(super) fn discardable_op(expr: &Expr, pure: impl FnOnce(FunctionId) -> bool) -> bool {
+    match expr {
+        Expr::Call { target,checks,.. } => match target {
+            Target::Constructor => true,
+            Target::Function(id) => pure(*id),
+            Target::Builtin(Builtin::Slice) => matches!(checks,Checks::Proven),
+            Target::Builtin(op) => matches!(op,
+                Builtin::Len | Builtin::Concat | Builtin::Keccak | Builtin::BlockHash |
+                Builtin::Coinbase | Builtin::BaseFee | Builtin::PrevRandao | Builtin::ChainId |
+                Builtin::GasLimit | Builtin::Number | Builtin::Timestamp | Builtin::Gas |
+                Builtin::SelfAddress | Builtin::Caller | Builtin::CallValue | Builtin::GasPrice |
+                Builtin::Origin | Builtin::Balance | Builtin::ExtCodeSize | Builtin::ExtCodeHash),
+            Target::Decode { .. } => false,
+            Target::Encode { .. } => matches!(checks,Checks::Encoding(proven) if proven.iter().all(|v| *v)),
+        },
+        Expr::Index { check_bounds,.. } => !check_bounds,
+        Expr::Binary { check_divisor,.. } => !check_divisor,
+        Expr::Cast { check_width,.. } => !check_width,
+        Expr::Constant(_) | Expr::Local(_) | Expr::Unary { .. } |
+        Expr::Field { .. } | Expr::Array(_) => true,
+    }
 }
 
 fn unsigned_constant(value: &Value, n: u8) -> bool {

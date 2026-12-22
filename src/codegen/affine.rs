@@ -31,6 +31,18 @@ fn size(v: &Value) -> usize {
 }
 
 impl<'a> Form<'a> {
+    fn collect(value: &'a Value) -> Option<Self> {
+        if value.ty != Ty::Uint || !mutation::scalar(value) { return None; }
+        let mut form = Self {
+            terms: Vec::new(),
+            offset: BigUint::zero(),
+            mask: (BigUint::one() << 256usize) - 1u32,
+            merged: false,
+        };
+        form.add(value, BigUint::one())?;
+        Some(form)
+    }
+
     fn add(&mut self, v: &'a Value, factor: BigUint) -> Option<()> {
         if factor.is_zero() { return Some(()); }
         match &v.value {
@@ -87,15 +99,13 @@ impl<'a> Form<'a> {
     }
 }
 
+pub(in crate::codegen) fn compact(value: &Value) -> Option<Value> {
+    let result = Form::collect(value)?.finish();
+    (size(&result) < size(value)).then_some(result)
+}
+
 fn replacement(prefix: &[Stmt], output: &Value) -> Option<(usize, Value)> {
-    if output.ty != Ty::Uint || !mutation::scalar(output) { return None; }
-    let mut form = Form {
-        terms: Vec::new(),
-        offset: BigUint::zero(),
-        mask: (BigUint::one() << 256usize) - 1u32,
-        merged: false,
-    };
-    form.add(output, BigUint::one())?;
+    let mut form = Form::collect(output)?;
     form.merged = false;
     let mut writes = Live::new();
     let mut repeated = false;

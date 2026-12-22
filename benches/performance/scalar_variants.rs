@@ -33,7 +33,7 @@ fn outcome(case: Variant, fails: bool) -> Variant {
     if fails { case.reverting() } else { case }
 }
 
-fn addition(shape: &str, steps: usize, value: u128, bias: usize) -> Variant {
+pub(super) fn addition(shape: &str, steps: usize, value: u128, bias: usize) -> Variant {
     let mut source = String::new();
     if shape == "helper" {
         source.push_str("fn plus(uint old,uint by)->uint{return old+by;}");
@@ -74,7 +74,7 @@ fn addition(shape: &str, steps: usize, value: u128, bias: usize) -> Variant {
         signed_word(expected)).hand(t.finish(0,32))
 }
 
-fn checked_additions(steps: usize, value: u128) -> Variant {
+pub(super) fn checked_additions(steps: usize, value: u128) -> Variant {
     let body = "x=x+96/d;".repeat(steps);
     let source = format!("uint x=5;uint d=callvalue()%4;{body}d=(d+1)%4;{body}halt x;");
     let control = format!("uint k=callvalue()%4;if(k==0||k==3){{revert;}}
@@ -111,7 +111,7 @@ fn checked_additions(steps: usize, value: u128) -> Variant {
         expected).hand(guarded(t,&failures)), invalid)
 }
 
-fn reduction(shape: &str, count: u128, seed: u16, accumulators: usize) -> Variant {
+pub(super) fn reduction(shape: &str, count: u128, seed: u16, accumulators: usize) -> Variant {
     let ascending = matches!(shape, "ascending" | "helper");
     let update_sum = if shape == "helper" { "a=step(a,i);" } else { "a=a+i;" };
     let mut changes = vec![update_sum];
@@ -192,7 +192,7 @@ fn reduction(shape: &str, count: u128, seed: u16, accumulators: usize) -> Varian
         signed_word(37*a+3*b+c)).hand(t.finish(64,32))
 }
 
-fn recursion(shape: &str, n: u128, seed: u16) -> Variant {
+pub(super) fn recursion(shape: &str, n: u128, seed: u16) -> Variant {
     let source = match shape {
         "inverted" => format!("fn total(uint n)->uint{{if(n>0){{return total(n-1)+n;}}return {seed};}}
             halt total(callvalue());"),
@@ -236,7 +236,7 @@ fn recursion(shape: &str, n: u128, seed: u16) -> Variant {
         word(expected)).hand(t.finish(32,32))
 }
 
-fn input_bits(shape: &str, width: u8, offset: u8, input: u64) -> Variant {
+pub(super) fn input_bits(shape: &str, width: u8, offset: u8, input: u64) -> Variant {
     let value = u128::from(input);
     let mixed = matches!(shape, "mixed_words" | "high_word");
     let high = shape == "high_word";
@@ -306,7 +306,7 @@ fn low_byte(t: &mut Tape) {
     t.op(AND);
 }
 
-fn digest(shape: &str, start: usize, width: usize, split: usize, salt: u8) -> Variant {
+pub(super) fn digest(shape: &str, start: usize, width: usize, split: usize, salt: u8) -> Variant {
     let data: Vec<u8> = (0..192).map(|i| (i as u8).wrapping_mul(73)^salt).collect();
     let prefix = format!("bytes data=0x{};uint n=callvalue()&255;uint k=(callvalue()>>8)&255;",
         hex::encode(&data));
@@ -385,7 +385,7 @@ fn digest(shape: &str, start: usize, width: usize, split: usize, salt: u8) -> Va
     outcome(variant, invalid)
 }
 
-fn scalar_bytes(shape: &str, start: usize, width: usize, payload: u32) -> Variant {
+pub(super) fn scalar_bytes(shape: &str, start: usize, width: usize, payload: u32) -> Variant {
     let value = (u128::from(payload)<<8) | width as u128;
     let checked = matches!(shape, "checked" | "checked_runtime");
     let runtime = matches!(shape, "runtime" | "checked_runtime" | "segments");
@@ -531,137 +531,4 @@ pub(super) fn cases() -> Vec<Variant> {
         out.push(scalar_bytes("flag",start,width,7));
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[test]
-    fn reassigned_operands_keep_old_and_new_values_across_wraparound() {
-        for n in [1,2,3,11,25] {
-            check(&addition("reassigned",n,0,31));
-            check(&addition("temporary",n,1,31));
-        }
-        for value in 0..4 {
-            check(&checked_additions(11,value));
-        }
-    }
-
-    #[test]
-    fn loop_seeds_and_increment_order_preserve_modular_totals() {
-        for n in [0,1,2,31,255,256] {
-            for fields in 1..=3 {
-                check(&reduction("reverse",n,120,fields));
-                check(&reduction("ascending",n,120,fields));
-            }
-        }
-    }
-
-    #[test]
-    fn descending_calls_preserve_return_order_and_frame_arguments() {
-        for n in [0,1,2,5,16] {
-            for shape in ["helper","accumulator","inverted"] {
-                check(&recursion(shape,n,37));
-            }
-        }
-    }
-
-    #[test]
-    fn extracted_fields_preserve_leading_zeroes_and_disjoint_origins() {
-        for x in [0,1,255,256,u64::MAX,0x0180_003f_ff00_02fa] {
-            for shape in ["mixed_words","reverse","mask_first"] {
-                check(&input_bits(shape,8,0,x));
-                check(&input_bits(shape,13,3,x));
-            }
-        }
-    }
-
-    #[test]
-    fn empty_outer_slice_preserves_inner_failure_and_split_bounds() {
-        for width in [0,1,135,136,137,189,190] {
-            check(&digest("inner_bounds",3,width,0,70));
-            check(&digest("split",3,width,width,70));
-            check(&digest("split",3,width,width+1,70));
-        }
-    }
-
-    #[test]
-    fn checked_cast_keeps_both_source_bounds_and_exact_width() {
-        for start in [0,4,5,6,31,32] {
-            for n in [0,1,31,32,33] {
-                check(&scalar_bytes("checked",start,n,0x1234_ff));
-                check(&scalar_bytes("runtime",start,n,0x1234_ff));
-            }
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(24))]
-
-        #[test]
-        fn generated_additions_follow_each_definition(
-            shape in prop::sample::select(vec!["commuted","temporary","reassigned"]),
-            count in 1usize..25, value in 0u128..256, bias in 0usize..512,
-        ) {
-            check(&addition(shape,count,value,bias));
-            check(&checked_additions(count,value));
-        }
-
-        #[test]
-        fn permuting_independent_reductions_preserves_iteration_values(
-            shape in prop::sample::select(vec!["ascending","temporary","reverse"]),
-            n in 0u128..81, seed in any::<u16>(), count in 1usize..=3,
-        ) {
-            check(&reduction(shape,n,seed,count));
-        }
-
-        #[test]
-        fn equivalent_recursions_agree_with_an_iterative_model(
-            shape in prop::sample::select(vec!["inverted","accumulator","helper"]),
-            n in 0u128..25, seed in any::<u16>(),
-        ) {
-            check(&recursion(shape,n,seed));
-        }
-
-        #[test]
-        fn early_revert_on_unwind_precedes_later_frame_checks(
-            n in 2u128..18, pick in 0u128..32, salt in 1u128..32,
-        ) {
-            let stop = pick%(n-1)+1;
-            let source = format!("fn recur(uint n)->uint{{if(n==0){{return {salt};}}
-                uint x=recur(n-1);if(n>={stop}){{revert x;}}return x+n;}}
-                halt recur(callvalue());");
-            let control = format!("uint x={salt};uint i=0;while{{if(i==callvalue()){{break;}}
-                i=i+1;if(i>={stop}){{revert x;}}x=x+i;}}halt x;");
-            let expected = word(salt+stop*(stop-1)/2);
-            check(&Variant::new("recursion","first_unwind_error",source,control,n,expected).reverting());
-        }
-
-        #[test]
-        fn field_positions_and_widths_match_a_bit_model(
-            shape in prop::sample::select(vec!["reverse","commute","mixed_words","mask_first"]),
-            width in 1u8..=16, start in 0u8..=7, value in any::<u64>(),
-        ) {
-            check(&input_bits(shape,width,start,value));
-        }
-
-        #[test]
-        fn hashing_nested_ranges_preserves_bounds_and_later_uses(
-            shape in prop::sample::select(vec!["nested","split","reuse","inner_bounds"]),
-            start in 0usize..50, len in 0usize..235, cut in 0usize..235, salt in any::<u8>(),
-        ) {
-            check(&digest(shape,start,len,cut,salt));
-        }
-
-        #[test]
-        fn scalar_windows_across_segment_boundaries_match_flat_bytes(
-            shape in prop::sample::select(vec!["short","long","runtime","checked"]),
-            start in 0usize..=32, width in prop_oneof![Just(32usize),0usize..88],
-            payload in any::<u32>(),
-        ) {
-            check(&scalar_bytes(shape,start,width,payload));
-        }
-    }
 }

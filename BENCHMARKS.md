@@ -1,8 +1,10 @@
 # Handwritten Multicall4 V1 vs Mul
 
-21 December 2026 UTC · **1,558 workloads** · [Benchmark method](benches/performance/README.md) · [Generality](#generality)
+22 December 2026 UTC · [Method](benches/performance/README.md) · [Catalog](#catalog-changes) · [Development](#generality) · [Held-out replay](#held-out-replay) · [Independent assessment](#independent-assessment)
 
-**All 1,069 catalog workloads and 489 development variants stayed within 3× handwritten gas for both execution and the full transaction.** All 328 comparisons against reusable V1 programs also passed. The limits use exact gas counts before rounding.
+**All 1,833 repository workloads passed both 3× gas limits.** This includes 1,069 catalog workloads, 507 development variants and 257 previously held-out variants. All 328 alternate comparisons against reusable V1 programs also passed. Those comparisons reuse catalog inputs.
+
+**All 633 independent comparisons passed both limits.** The original out-of-bounds update and its input-helper rewrite are now part of the [routine snapshot benchmarks](#snapshot). Each matches handwritten V1 at 1,288 execution gas and 22,784 transaction gas. [See the before and after measurements](#constant-index-outside-the-array).
 
 | Highest ratio | Workload | V1 gas | Mul gas | Mul / V1 |
 | --- | --- | ---: | ---: | ---: |
@@ -10,39 +12,41 @@
 | Catalog · transaction | `decode/packet/forward/0/0` | 29,344 | 87,314 | 2.976× |
 | Runtime V1 · execution | `growth/echo/length/64/129/1` | 2,995,452 | 2,624,455 | 0.876× |
 | Runtime V1 · transaction | `growth/echo/length/64/129/1` | 3,046,856 | 2,675,183 | 0.878× |
-| Generality candidate · execution | `staged/EarlyExit/0/0/3/5/construct` | 42,469 | 125,664 | 2.959× |
-| Generality candidate · transaction | `reduction/temporary/2/0/11` | 55,554 | 115,596 | 2.081× |
-| Generality control · execution | `reduction/ascending/2/0/11` | 31,618 | 85,812 | 2.714× |
-| Generality control · transaction | `staged/EarlyExit/9/65/3/5/native` | 906,438 | 2,015,334 | 2.223× |
+| Development candidate · execution | `projection/contract/Fixed/2/forward` | 21,365 | 58,816 | 2.753× |
+| Development candidate · transaction | `reduction/temporary/2/0/11` | 55,554 | 115,596 | 2.081× |
+| Development control · execution | `reduction/ascending/2/0/11` | 31,618 | 85,812 | 2.714× |
+| Development control · transaction | `staged/EarlyExit/9/65/3/5/native` | 906,438 | 2,015,334 | 2.223× |
+| Held-out candidate · execution | `projection/contract/FixedRows/2/forward` | 21,476 | 58,927 | 2.744× |
+| Held-out candidate · transaction | `reduction/helper/3/0/29` | 58,294 | 118,150 | 2.027× |
+| Held-out control · execution | `reduction/helper/3/0/29` | 34,182 | 93,090 | 2.723× |
+| Held-out control · transaction | `staged/Helper/11/97/11/13/native` | 1,087,410 | 2,428,863 | 2.234× |
 
 ## Catalog changes
 
-Compared with 20 December, execution gas fell in 59 workloads, stayed flat in 1,004 and rose in six. Transaction gas fell in 79, stayed flat in 984 and rose in six. Handwritten gas stayed constant across the catalog.
+The development set gained 18 snapshot workloads. All 1,815 existing workloads reproduced their previous measurements exactly. The benchmark builds completed without warnings.
 
-| Workload group | Cases | Above 3× now | Peak exec Dec 20 | Peak exec Dec 21 | Peak tx Dec 20 | Peak tx Dec 21 |
+| Workload group | Cases | Above 3× | Prior peak exec | Current peak exec | Prior peak tx | Current peak tx |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Hashing](#hashing) | 54 | 0 | 1.675× | 1.398× | 1.350× | 1.096× |
+| [Hashing](#hashing) | 54 | 0 | 1.398× | 1.398× | 1.096× | 1.096× |
 | [Arithmetic and control flow](#arithmetic-and-control-flow) | 195 | 0 | 2.511× | 2.511× | 2.224× | 2.224× |
 | [Calls and responses](#calls-and-responses) | 120 | 0 | 2.611× | 2.611× | 2.297× | 2.297× |
-| [ABI and byte buffers](#abi-and-byte-buffers) | 490 | 0 | 2.990× | 2.990× | 2.984× | 2.976× |
+| [ABI and byte buffers](#abi-and-byte-buffers) | 490 | 0 | 2.990× | 2.990× | 2.976× | 2.976× |
 | [Arrays and memory](#arrays-and-memory) | 210 | 0 | 2.974× | 2.974× | 2.608× | 2.608× |
 
-The largest execution saving was 395,968 gas for `growth_control/helper_echo/64/1`. Each of the six `records/mutate/8/` workloads cost 4,242 more execution gas and 4,618 more transaction gas. All six still cost less than handwritten V1 on both measures.
+Some decoding workloads send known bytes to the identity precompile at `0x04`. Mul can validate those bytes at compile time. It still calls the precompile and checks success. [Contract reply measurements](#contract-replies) separate these cases from replies that need runtime validation.
 
-Some decoding workloads send known byte strings to Ethereum’s identity precompile (address `0x04`). Mul can check canonical ABI encoding at compile time for these inputs. The generated program still makes the call and checks its status. These cases measure the cost of using a predictable reply. Arbitrary contract replies still require runtime validation.
-
-| Mul compared with earlier Mul measurements | Lower | Equal | Higher |
+| Mul vs earlier Mul measurements | Lower | Equal | Higher |
 | --- | ---: | ---: | ---: |
 | Execution gas vs [standard reference](tests/fixtures/performance_reference.txt) | 436 | 36 | 0 |
 | Transaction gas vs standard reference | 436 | 36 | 0 |
 | Program size vs [original baseline](tests/fixtures/benchmark_baseline.txt) | 87 | 1 | 0 |
 | Peak frame memory vs original baseline | 87 | 1 | 0 |
 
-The standard reference covers 472 workloads. The original baseline covers 88. The [catalog validator](scripts/validate-benchmarks.py) checks 472 standard cases and 597 paired comparisons.
+The standard reference covers 472 workloads and the original baseline covers 88. The [catalog validator](scripts/validate-benchmarks.py) checks 472 standard cases and 597 paired comparisons.
 
 ## Reading the tables
 
-**Below 1× means Mul uses less gas.** The tables show two decimal places for individual workloads and three for peaks.
+**Below 1× means Mul uses less gas.** Limits use exact counts. Peaks show three decimal places and individual rows show two. The execution and transaction peaks can come from different programs.
 
 | Comparison | Mul lower | Equal | Mul higher |
 | --- | ---: | ---: | ---: |
@@ -50,16 +54,20 @@ The standard reference covers 472 workloads. The original baseline covers 88. Th
 | Catalog · transaction | 381 | 32 | 656 |
 | Runtime V1 · execution | 328 | 0 | 0 |
 | Runtime V1 · transaction | 328 | 0 | 0 |
-| Generality candidate · execution | 241 | 17 | 231 |
-| Generality candidate · transaction | 238 | 6 | 245 |
-| Generality control · execution | 248 | 36 | 205 |
-| Generality control · transaction | 255 | 25 | 209 |
+| Development candidate · execution | 270 | 18 | 219 |
+| Development candidate · transaction | 263 | 14 | 230 |
+| Development control · execution | 277 | 37 | 193 |
+| Development control · transaction | 285 | 33 | 189 |
+| Held-out candidate · execution | 132 | 2 | 123 |
+| Held-out candidate · transaction | 126 | 0 | 131 |
+| Held-out control · execution | 144 | 15 | 98 |
+| Held-out control · transaction | 153 | 12 | 92 |
 
-**Exec** excludes transaction base and calldata costs and adds back refunds. **Tx** includes base gas and calldata and applies refunds. Both columns use gas units. Each measurement starts with a fresh snapshot in local REVM, Cancun, Solidity 0.8.36, optimizer 200 runs.
+**Exec** excludes transaction base and calldata costs and adds back refunds. **Tx** includes base gas, calldata and refunds. Gas comes from fresh local REVM snapshots under Cancun. The Solidity fixtures use 0.8.36 with 200 optimizer runs. Behavior checks also run under Prague.
 
-The catalog compares each Mul program with its default handwritten V1 reference. For the 597 paired cases, the table reports the Mul candidate’s standalone gas. Some handwritten programs specialize counts, lengths or layouts. The [runtime comparison](#runtime-v1) repeats 328 of these rows against reusable handwritten programs. These rows do not add to the total. Workloads have different sizes and frequencies, so the counts do not predict application costs.
+The catalog compares each Mul program with its default handwritten V1 reference. For the 597 paired cases it shows the Mul candidate’s standalone cost. Some V1 programs specialize counts, lengths or layouts. The runtime comparison repeats 328 cases against reusable V1 programs. These counts give each workload equal weight.
 
-The [generality suite](benches/performance/generality.rs) compares two equivalent Mul programs per workload. Both the candidate and the control must pass against their matched handwritten implementations. The figures cover the development set only.
+The [generality suite](benches/performance/generality.rs) measures a candidate and an equivalent control. Both have to satisfy each gas limit against matched handwritten code. For staged workloads the candidate includes dispatch and the control runs standalone. They have separate V1 references. Other pairs share a reference. Limits apply to whole programs before subtracting any stage costs.
 
 - [Hashing](#hashing) (54)
 - [Arithmetic and control flow](#arithmetic-and-control-flow) (195)
@@ -67,7 +75,9 @@ The [generality suite](benches/performance/generality.rs) compares two equivalen
 - [ABI and byte buffers](#abi-and-byte-buffers) (490)
 - [Arrays and memory](#arrays-and-memory) (210)
 - [Runtime V1](#runtime-v1) (328 alternate comparisons)
-- [Generality](#generality) (489 development variants across 19 families)
+- [Development](#generality) (507)
+- [Held-out replay](#held-out-replay) (257)
+- [Independent assessment](#independent-assessment) (separate probes)
 
 ## Hashing
 
@@ -797,24 +807,24 @@ The [generality suite](benches/performance/generality.rs) compares two equivalen
 | `pack/branch/8/65` | 109,233 | 280,814 | 2.57× | 148,009 | 332,258 | 2.24× |
 | `pack/branch/8/129` | 109,830 | 280,909 | 2.56× | 148,502 | 332,353 | 2.24× |
 | `pack/branch/16/65` | 214,007 | 501,282 | 2.34× | 265,275 | 552,726 | 2.08× |
-| `pack/construct/0/0` | 4,045 | 7,324 | 1.81× | 30,177 | 72,172 | 2.39× |
-| `pack/construct/1/0` | 24,776 | 50,359 | 2.03× | 53,348 | 116,531 | 2.18× |
-| `pack/construct/4/32` | 86,793 | 242,272 | 2.79× | 122,581 | 313,360 | 2.56× |
-| `pack/construct/8/65` | 172,548 | 419,534 | 2.43× | 218,808 | 497,978 | 2.28× |
-| `pack/construct/8/129` | 173,275 | 419,657 | 2.42× | 219,419 | 501,605 | 2.29× |
-| `pack/construct/16/65` | 340,634 | 773,622 | 2.27× | 406,846 | 864,434 | 2.12× |
+| `pack/construct/0/0` | 4,045 | 7,324 | 1.81× | 30,177 | 72,244 | 2.39× |
+| `pack/construct/1/0` | 24,776 | 50,359 | 2.03× | 53,348 | 116,675 | 2.19× |
+| `pack/construct/4/32` | 86,793 | 242,272 | 2.79× | 122,581 | 313,480 | 2.56× |
+| `pack/construct/8/65` | 172,548 | 419,534 | 2.43× | 218,808 | 498,122 | 2.28× |
+| `pack/construct/8/129` | 173,275 | 419,657 | 2.42× | 219,419 | 501,749 | 2.29× |
+| `pack/construct/16/65` | 340,634 | 773,622 | 2.27× | 406,846 | 864,578 | 2.13× |
 | `pack/continue/0/0` | 4,045 | 7,307 | 1.81× | 30,177 | 58,751 | 1.95× |
 | `pack/continue/1/0` | 4,045 | 7,307 | 1.81× | 30,177 | 58,751 | 1.95× |
 | `pack/continue/4/32` | 45,460 | 120,867 | 2.66× | 76,356 | 172,311 | 2.26× |
 | `pack/continue/8/65` | 109,233 | 280,814 | 2.57× | 148,009 | 332,258 | 2.24× |
 | `pack/continue/8/129` | 109,830 | 280,909 | 2.56× | 148,502 | 332,353 | 2.24× |
 | `pack/continue/16/65` | 214,007 | 501,282 | 2.34× | 265,275 | 552,726 | 2.08× |
-| `pack/finalize/0/0` | 4,045 | 7,324 | 1.81× | 30,177 | 72,172 | 2.39× |
-| `pack/finalize/1/0` | 24,776 | 55,751 | 2.25× | 53,348 | 121,923 | 2.29× |
-| `pack/finalize/4/32` | 86,793 | 244,805 | 2.82× | 122,581 | 315,893 | 2.58× |
-| `pack/finalize/8/65` | 172,548 | 421,977 | 2.45× | 218,808 | 500,421 | 2.29× |
-| `pack/finalize/8/129` | 173,275 | 422,082 | 2.44× | 219,419 | 504,030 | 2.30× |
-| `pack/finalize/16/65` | 340,634 | 775,909 | 2.28× | 406,846 | 866,721 | 2.13× |
+| `pack/finalize/0/0` | 4,045 | 7,324 | 1.81× | 30,177 | 72,244 | 2.39× |
+| `pack/finalize/1/0` | 24,776 | 55,751 | 2.25× | 53,348 | 122,067 | 2.29× |
+| `pack/finalize/4/32` | 86,793 | 244,805 | 2.82× | 122,581 | 316,013 | 2.58× |
+| `pack/finalize/8/65` | 172,548 | 421,977 | 2.45× | 218,808 | 500,565 | 2.29× |
+| `pack/finalize/8/129` | 173,275 | 422,082 | 2.44× | 219,419 | 504,174 | 2.30× |
+| `pack/finalize/16/65` | 340,634 | 775,909 | 2.28× | 406,846 | 866,865 | 2.13× |
 | `pack/fixed/8/0` | 169,016 | 317,156 | 1.88× | 214,528 | 345,612 | 1.61× |
 | `pack/fixed/8/1` | 172,604 | 317,660 | 1.84× | 219,400 | 346,268 | 1.58× |
 | `pack/fixed/8/20` | 172,604 | 317,660 | 1.84× | 218,760 | 346,496 | 1.58× |
@@ -837,12 +847,12 @@ The [generality suite](benches/performance/generality.rs) compares two equivalen
 | `pack/helper/8/65` | 172,548 | 407,912 | 2.36× | 218,808 | 452,132 | 2.07× |
 | `pack/helper/8/129` | 173,275 | 408,016 | 2.35× | 219,419 | 452,236 | 2.06× |
 | `pack/helper/16/65` | 340,634 | 761,837 | 2.24× | 406,846 | 806,057 | 1.98× |
-| `pack/literal/0/0` | 2,534 | 7,324 | 2.89× | 24,394 | 72,172 | 2.96× |
-| `pack/literal/1/0` | 2,641 | 6,698 | 2.54× | 25,429 | 72,870 | 2.87× |
-| `pack/literal/4/32` | 3,053 | 7,114 | 2.33× | 30,769 | 78,202 | 2.54× |
-| `pack/literal/8/65` | 3,731 | 7,797 | 2.09× | 38,803 | 86,241 | 2.22× |
-| `pack/literal/8/129` | 3,870 | 7,937 | 2.05× | 42,446 | 89,885 | 2.12× |
-| `pack/literal/16/65` | 4,980 | 9,055 | 1.82× | 52,420 | 99,867 | 1.91× |
+| `pack/literal/0/0` | 2,534 | 7,324 | 2.89× | 24,394 | 72,244 | 2.96× |
+| `pack/literal/1/0` | 2,641 | 6,698 | 2.54× | 25,429 | 73,014 | 2.87× |
+| `pack/literal/4/32` | 3,053 | 7,114 | 2.33× | 30,769 | 78,322 | 2.55× |
+| `pack/literal/8/65` | 3,731 | 7,797 | 2.09× | 38,803 | 86,385 | 2.23× |
+| `pack/literal/8/129` | 3,870 | 7,937 | 2.05× | 42,446 | 90,029 | 2.12× |
+| `pack/literal/16/65` | 4,980 | 9,055 | 1.82× | 52,420 | 100,011 | 1.91× |
 | `pack/pre_hash/0/0` | 4,453 | 9,579 | 2.15× | 26,501 | 34,755 | 1.31× |
 | `pack/pre_hash/1/0` | 4,513 | 9,579 | 2.12× | 27,501 | 34,755 | 1.26× |
 | `pack/pre_hash/4/32` | 4,743 | 9,579 | 2.02× | 32,659 | 34,755 | 1.06× |
@@ -1502,29 +1512,29 @@ Both V1 columns use the reusable handwritten program. Mul measurements match the
 
 ## Generality
 
-Each workload has two rows. The first compares the candidate with handwritten V1. The second compares the equivalent Mul control with V1. For the 40 staged workloads the candidate includes dispatch and the control runs standalone, so each uses its own V1 reference. Other pairs share a reference. The 3× limit applies to each whole program. Differences between stages are excluded from these ratios.
+The development set covers 507 workloads across 19 families. Its 40 staged cases use separate dispatch and standalone references. Reproduce it with `MUL_GENERALITY_SET=development cargo bench --locked --bench generality`.
 
-| Family | Workloads | Peak exec across both programs | Peak tx across both programs |
-| --- | ---: | ---: | ---: |
-| [Addition](#addition) | 13 | 1.939× | 1.332× |
-| [Array reduction](#array-reduction) | 6 | 1.003× | 1.113× |
-| [Consecutive](#consecutive) | 24 | 1.120× | 1.118× |
-| [Cyclic](#cyclic) | 20 | 1.708× | 1.442× |
-| [Deferred](#deferred) | 36 | 2.040× | 1.812× |
-| [Digest](#digest) | 36 | 1.952× | 1.306× |
-| [Dispatch](#dispatch) | 22 | 1.980× | 1.325× |
-| [Growth](#growth) | 11 | 1.722× | 1.508× |
-| [Input bits](#input-bits) | 16 | 1.628× | 1.441× |
-| [Opaque](#opaque) | 36 | 2.742× | 1.929× |
-| [Packing](#packing) | 54 | 1.678× | 1.654× |
-| [Projection](#projection) | 100 | 2.753× | 1.932× |
-| [Ragged](#ragged) | 10 | 1.287× | 1.286× |
-| [Recursion](#recursion) | 12 | 2.253× | 1.684× |
-| [Reduction](#reduction) | 12 | 2.714× | 2.081× |
-| [Scalar bytes](#scalar-bytes) | 32 | 1.000× | 1.000× |
-| [Scratch](#scratch) | 5 | 1.475× | 1.317× |
-| [Snapshot](#snapshot) | 4 | 1.000× | 0.988× |
-| [Staged](#staged) | 40 | 2.959× | 2.223× |
+| Family | Workloads | Above 3× | Peak exec across both programs | Peak tx across both programs |
+| --- | ---: | ---: | ---: | ---: |
+| [Addition](#addition) | 13 | 0 | 1.939× | 1.332× |
+| [Array reduction](#array-reduction) | 6 | 0 | 1.000× | 1.020× |
+| [Consecutive](#consecutive) | 24 | 0 | 1.120× | 1.118× |
+| [Cyclic](#cyclic) | 20 | 0 | 1.708× | 1.442× |
+| [Deferred](#deferred) | 36 | 0 | 1.940× | 1.812× |
+| [Digest](#digest) | 36 | 0 | 1.952× | 1.306× |
+| [Dispatch](#dispatch) | 22 | 0 | 1.980× | 1.325× |
+| [Growth](#growth) | 11 | 0 | 1.722× | 1.508× |
+| [Input bits](#input-bits) | 16 | 0 | 1.628× | 1.441× |
+| [Opaque](#opaque) | 36 | 0 | 2.742× | 1.929× |
+| [Packing](#packing) | 54 | 0 | 1.678× | 1.654× |
+| [Projection](#projection) | 100 | 0 | 2.753× | 1.932× |
+| [Ragged](#ragged) | 10 | 0 | 1.287× | 1.286× |
+| [Recursion](#recursion) | 12 | 0 | 2.253× | 1.684× |
+| [Reduction](#reduction) | 12 | 0 | 2.714× | 2.081× |
+| [Scalar bytes](#scalar-bytes) | 32 | 0 | 1.009× | 1.001× |
+| [Scratch](#scratch) | 5 | 0 | 1.475× | 1.317× |
+| [Snapshot](#snapshot) | 22 | 0 | 1.920× | 1.308× |
+| [Staged](#staged) | 40 | 0 | 2.261× | 2.223× |
 
 ### Addition
 
@@ -1561,18 +1571,18 @@ Each workload has two rows. The first compares the candidate with handwritten V1
 
 | Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `array_reduction/3/0/Amount/false/false` | Candidate | 9,449 | 9,451 | 1.00× | 33,505 | 35,007 | 1.04× |
-| `array_reduction/3/0/Amount/false/false` | Control | 9,449 | 9,451 | 1.00× | 33,505 | 35,007 | 1.04× |
+| `array_reduction/3/0/Amount/false/false` | Candidate | 9,449 | 9,451 | 1.00× | 33,505 | 34,187 | 1.02× |
+| `array_reduction/3/0/Amount/false/false` | Control | 9,449 | 9,451 | 1.00× | 33,505 | 34,187 | 1.02× |
 | `array_reduction/3/3/Width/false/true` | Candidate | 41,274 | 31,255 | 0.76× | 68,310 | 61,647 | 0.90× |
 | `array_reduction/3/3/Width/false/true` | Control | 41,274 | 31,255 | 0.76× | 68,310 | 61,647 | 0.90× |
 | `array_reduction/5/2/Width/false/false` | Candidate | 20,987 | 17,501 | 0.83× | 46,039 | 42,989 | 0.93× |
 | `array_reduction/5/2/Width/false/false` | Control | 20,987 | 17,501 | 0.83× | 46,039 | 42,989 | 0.93× |
-| `array_reduction/5/5/Amount/false/false` | Candidate | 50,109 | 50,249 | 1.00× | 75,421 | 79,009 | 1.05× |
-| `array_reduction/5/5/Amount/false/false` | Control | 50,109 | 50,249 | 1.00× | 75,421 | 79,009 | 1.05× |
-| `array_reduction/5/6/Amount/false/false` | Candidate | 49,737 | 28,787 | 0.58× | 75,049 | 57,547 | 0.77× |
-| `array_reduction/5/6/Amount/false/false` | Control | 49,737 | 28,787 | 0.58× | 75,049 | 57,547 | 0.77× |
-| `array_reduction/7/3/Amount/true/false` | Candidate | 64,819 | 60,101 | 0.93× | 99,467 | 110,701 | 1.11× |
-| `array_reduction/7/3/Amount/true/false` | Control | 64,819 | 60,101 | 0.93× | 99,467 | 110,701 | 1.11× |
+| `array_reduction/5/5/Amount/false/false` | Candidate | 50,109 | 33,768 | 0.67× | 75,421 | 60,160 | 0.80× |
+| `array_reduction/5/5/Amount/false/false` | Control | 50,109 | 33,768 | 0.67× | 75,421 | 60,160 | 0.80× |
+| `array_reduction/5/6/Amount/false/false` | Candidate | 49,737 | 28,787 | 0.58× | 75,049 | 55,179 | 0.74× |
+| `array_reduction/5/6/Amount/false/false` | Control | 49,737 | 28,787 | 0.58× | 75,049 | 55,179 | 0.74× |
+| `array_reduction/7/3/Amount/true/false` | Candidate | 64,819 | 44,462 | 0.69× | 99,467 | 86,022 | 0.86× |
+| `array_reduction/7/3/Amount/true/false` | Control | 64,819 | 44,462 | 0.69× | 99,467 | 86,022 | 0.86× |
 
 ### Consecutive
 
@@ -1676,155 +1686,155 @@ Each workload has two rows. The first compares the candidate with handwritten V1
 
 | Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `deferred/1/false/None/` | Candidate | 48,848 | 91,583 | 1.87× | 73,764 | 122,939 | 1.67× |
-| `deferred/1/false/None/` | Control | 48,848 | 81,241 | 1.66× | 73,764 | 112,493 | 1.53× |
-| `deferred/1/false/None/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 48,900 | 91,635 | 1.87× | 73,828 | 122,991 | 1.67× |
-| `deferred/1/false/None/00000000000000000000000000000000000000000000000000000000000000` | Control | 48,900 | 81,293 | 1.66× | 73,828 | 112,545 | 1.52× |
-| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 56,316 | 114,617 | 2.04× | 81,244 | 145,973 | 1.80× |
-| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000000` | Control | 56,316 | 111,319 | 1.98× | 81,244 | 142,571 | 1.75× |
-| `deferred/1/false/None/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 48,909 | 91,644 | 1.87× | 73,837 | 123,000 | 1.67× |
-| `deferred/1/false/None/000000000000000000000000000000000000000000000000000000000000000000` | Control | 48,909 | 81,302 | 1.66× | 73,837 | 112,554 | 1.52× |
-| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 56,316 | 114,617 | 2.04× | 81,244 | 145,973 | 1.80× |
-| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000001` | Control | 56,316 | 111,319 | 1.98× | 81,244 | 142,571 | 1.75× |
-| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 52,989 | 108,107 | 2.04× | 77,917 | 139,463 | 1.79× |
-| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000002` | Control | 52,989 | 97,765 | 1.85× | 77,917 | 129,017 | 1.66× |
-| `deferred/1/false/Some(0)/` | Candidate | 42,906 | 83,232 | 1.94× | 67,822 | 114,588 | 1.69× |
-| `deferred/1/false/Some(0)/` | Control | 42,906 | 75,339 | 1.76× | 67,822 | 106,591 | 1.57× |
-| `deferred/1/false/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 42,958 | 83,284 | 1.94× | 67,886 | 114,640 | 1.69× |
-| `deferred/1/false/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Control | 42,958 | 75,391 | 1.75× | 67,886 | 106,643 | 1.57× |
-| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 42,958 | 83,284 | 1.94× | 67,886 | 114,640 | 1.69× |
-| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 42,958 | 75,391 | 1.75× | 67,886 | 106,643 | 1.57× |
-| `deferred/1/false/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 42,967 | 83,293 | 1.94× | 67,895 | 114,649 | 1.69× |
-| `deferred/1/false/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 42,967 | 75,400 | 1.75× | 67,895 | 106,652 | 1.57× |
-| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 42,958 | 83,284 | 1.94× | 67,886 | 114,640 | 1.69× |
-| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 42,958 | 75,391 | 1.75× | 67,886 | 106,643 | 1.57× |
-| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 42,958 | 83,284 | 1.94× | 67,886 | 114,640 | 1.69× |
-| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 42,958 | 75,391 | 1.75× | 67,886 | 106,643 | 1.57× |
-| `deferred/1/false/Some(1)/` | Candidate | 44,815 | 86,847 | 1.94× | 69,731 | 118,203 | 1.70× |
-| `deferred/1/false/Some(1)/` | Control | 44,815 | 77,248 | 1.72× | 69,731 | 108,500 | 1.56× |
-| `deferred/1/false/Some(1)/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 44,867 | 86,899 | 1.94× | 69,795 | 118,255 | 1.69× |
-| `deferred/1/false/Some(1)/00000000000000000000000000000000000000000000000000000000000000` | Control | 44,867 | 77,300 | 1.72× | 69,795 | 108,552 | 1.56× |
-| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 44,867 | 86,899 | 1.94× | 69,795 | 118,255 | 1.69× |
-| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 44,867 | 77,300 | 1.72× | 69,795 | 108,552 | 1.56× |
-| `deferred/1/false/Some(1)/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 44,876 | 86,908 | 1.94× | 69,804 | 118,264 | 1.69× |
-| `deferred/1/false/Some(1)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 44,876 | 77,309 | 1.72× | 69,804 | 108,561 | 1.56× |
-| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 44,867 | 86,899 | 1.94× | 69,795 | 118,255 | 1.69× |
-| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 44,867 | 77,300 | 1.72× | 69,795 | 108,552 | 1.56× |
-| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 44,867 | 86,899 | 1.94× | 69,795 | 118,255 | 1.69× |
-| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 44,867 | 77,300 | 1.72× | 69,795 | 108,552 | 1.56× |
+| `deferred/1/false/None/` | Candidate | 48,848 | 46,549 | 0.95× | 73,764 | 71,777 | 0.97× |
+| `deferred/1/false/None/` | Control | 48,848 | 46,549 | 0.95× | 73,764 | 71,789 | 0.97× |
+| `deferred/1/false/None/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 48,900 | 46,601 | 0.95× | 73,828 | 71,829 | 0.97× |
+| `deferred/1/false/None/00000000000000000000000000000000000000000000000000000000000000` | Control | 48,900 | 46,601 | 0.95× | 73,828 | 71,841 | 0.97× |
+| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 56,316 | 54,869 | 0.97× | 81,244 | 80,097 | 0.99× |
+| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000000` | Control | 56,316 | 55,257 | 0.98× | 81,244 | 80,497 | 0.99× |
+| `deferred/1/false/None/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 48,909 | 46,610 | 0.95× | 73,837 | 71,838 | 0.97× |
+| `deferred/1/false/None/000000000000000000000000000000000000000000000000000000000000000000` | Control | 48,909 | 46,610 | 0.95× | 73,837 | 71,850 | 0.97× |
+| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 56,316 | 54,869 | 0.97× | 81,244 | 80,097 | 0.99× |
+| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000001` | Control | 56,316 | 55,257 | 0.98× | 81,244 | 80,497 | 0.99× |
+| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 52,989 | 50,690 | 0.96× | 77,917 | 75,918 | 0.97× |
+| `deferred/1/false/None/0000000000000000000000000000000000000000000000000000000000000002` | Control | 52,989 | 50,690 | 0.96× | 77,917 | 75,930 | 0.97× |
+| `deferred/1/false/Some(0)/` | Candidate | 42,906 | 43,270 | 1.01× | 67,822 | 68,498 | 1.01× |
+| `deferred/1/false/Some(0)/` | Control | 42,906 | 43,270 | 1.01× | 67,822 | 68,510 | 1.01× |
+| `deferred/1/false/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 42,958 | 43,322 | 1.01× | 67,886 | 68,550 | 1.01× |
+| `deferred/1/false/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Control | 42,958 | 43,322 | 1.01× | 67,886 | 68,562 | 1.01× |
+| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 42,958 | 43,322 | 1.01× | 67,886 | 68,550 | 1.01× |
+| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 42,958 | 43,322 | 1.01× | 67,886 | 68,562 | 1.01× |
+| `deferred/1/false/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 42,967 | 43,331 | 1.01× | 67,895 | 68,559 | 1.01× |
+| `deferred/1/false/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 42,967 | 43,331 | 1.01× | 67,895 | 68,571 | 1.01× |
+| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 42,958 | 43,322 | 1.01× | 67,886 | 68,550 | 1.01× |
+| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 42,958 | 43,322 | 1.01× | 67,886 | 68,562 | 1.01× |
+| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 42,958 | 43,322 | 1.01× | 67,886 | 68,550 | 1.01× |
+| `deferred/1/false/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 42,958 | 43,322 | 1.01× | 67,886 | 68,562 | 1.01× |
+| `deferred/1/false/Some(1)/` | Candidate | 44,815 | 40,644 | 0.91× | 69,731 | 65,872 | 0.94× |
+| `deferred/1/false/Some(1)/` | Control | 44,815 | 40,644 | 0.91× | 69,731 | 65,884 | 0.94× |
+| `deferred/1/false/Some(1)/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 44,867 | 40,696 | 0.91× | 69,795 | 65,924 | 0.94× |
+| `deferred/1/false/Some(1)/00000000000000000000000000000000000000000000000000000000000000` | Control | 44,867 | 40,696 | 0.91× | 69,795 | 65,936 | 0.94× |
+| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 44,867 | 40,696 | 0.91× | 69,795 | 65,924 | 0.94× |
+| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 44,867 | 40,696 | 0.91× | 69,795 | 65,936 | 0.94× |
+| `deferred/1/false/Some(1)/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 44,876 | 40,705 | 0.91× | 69,804 | 65,933 | 0.94× |
+| `deferred/1/false/Some(1)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 44,876 | 40,705 | 0.91× | 69,804 | 65,945 | 0.94× |
+| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 44,867 | 40,696 | 0.91× | 69,795 | 65,924 | 0.94× |
+| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 44,867 | 40,696 | 0.91× | 69,795 | 65,936 | 0.94× |
+| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 44,867 | 40,696 | 0.91× | 69,795 | 65,924 | 0.94× |
+| `deferred/1/false/Some(1)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 44,867 | 40,696 | 0.91× | 69,795 | 65,936 | 0.94× |
 | `deferred/2/true/None/` | Candidate | 84,974 | 149,228 | 1.76× | 111,106 | 184,848 | 1.66× |
-| `deferred/2/true/None/` | Control | 84,974 | 127,522 | 1.50× | 111,106 | 160,946 | 1.45× |
+| `deferred/2/true/None/` | Control | 84,974 | 82,748 | 0.97× | 111,106 | 109,016 | 0.98× |
 | `deferred/2/true/None/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 85,026 | 149,281 | 1.76× | 111,170 | 184,901 | 1.66× |
-| `deferred/2/true/None/00000000000000000000000000000000000000000000000000000000000000` | Control | 85,026 | 127,574 | 1.50× | 111,170 | 160,998 | 1.45× |
+| `deferred/2/true/None/00000000000000000000000000000000000000000000000000000000000000` | Control | 85,026 | 82,800 | 0.97× | 111,170 | 109,068 | 0.98× |
 | `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 92,442 | 179,306 | 1.94× | 118,586 | 214,926 | 1.81× |
-| `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000000` | Control | 92,442 | 157,600 | 1.70× | 118,586 | 191,024 | 1.61× |
+| `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000000` | Control | 92,442 | 91,456 | 0.99× | 118,586 | 117,724 | 0.99× |
 | `deferred/2/true/None/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 85,038 | 149,290 | 1.76× | 111,182 | 184,910 | 1.66× |
-| `deferred/2/true/None/000000000000000000000000000000000000000000000000000000000000000000` | Control | 85,038 | 127,583 | 1.50× | 111,182 | 161,007 | 1.45× |
+| `deferred/2/true/None/000000000000000000000000000000000000000000000000000000000000000000` | Control | 85,038 | 82,809 | 0.97× | 111,182 | 109,077 | 0.98× |
 | `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 92,442 | 179,306 | 1.94× | 118,586 | 214,926 | 1.81× |
-| `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Control | 92,442 | 157,600 | 1.70× | 118,586 | 191,024 | 1.61× |
+| `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Control | 92,442 | 91,456 | 0.99× | 118,586 | 117,724 | 0.99× |
 | `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 89,115 | 165,753 | 1.86× | 115,259 | 201,373 | 1.75× |
-| `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000002` | Control | 89,115 | 144,046 | 1.62× | 115,259 | 177,470 | 1.54× |
+| `deferred/2/true/None/0000000000000000000000000000000000000000000000000000000000000002` | Control | 89,115 | 86,889 | 0.98× | 115,259 | 113,157 | 0.98× |
 | `deferred/2/true/Some(0)/` | Candidate | 77,163 | 128,724 | 1.67× | 103,295 | 164,344 | 1.59× |
-| `deferred/2/true/Some(0)/` | Control | 77,163 | 119,711 | 1.55× | 103,295 | 153,135 | 1.48× |
+| `deferred/2/true/Some(0)/` | Control | 77,163 | 77,560 | 1.01× | 103,295 | 103,828 | 1.01× |
 | `deferred/2/true/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 77,215 | 128,777 | 1.67× | 103,359 | 164,397 | 1.59× |
-| `deferred/2/true/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Control | 77,215 | 119,763 | 1.55× | 103,359 | 153,187 | 1.48× |
+| `deferred/2/true/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Control | 77,215 | 77,612 | 1.01× | 103,359 | 103,880 | 1.01× |
 | `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 77,215 | 128,777 | 1.67× | 103,359 | 164,397 | 1.59× |
-| `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 77,215 | 119,763 | 1.55× | 103,359 | 153,187 | 1.48× |
+| `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 77,215 | 77,612 | 1.01× | 103,359 | 103,880 | 1.01× |
 | `deferred/2/true/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 77,227 | 128,786 | 1.67× | 103,371 | 164,406 | 1.59× |
-| `deferred/2/true/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 77,227 | 119,772 | 1.55× | 103,371 | 153,196 | 1.48× |
+| `deferred/2/true/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 77,227 | 77,621 | 1.01× | 103,371 | 103,889 | 1.01× |
 | `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 77,215 | 128,777 | 1.67× | 103,359 | 164,397 | 1.59× |
-| `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 77,215 | 119,763 | 1.55× | 103,359 | 153,187 | 1.48× |
+| `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 77,215 | 77,612 | 1.01× | 103,359 | 103,880 | 1.01× |
 | `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 77,215 | 128,777 | 1.67× | 103,359 | 164,397 | 1.59× |
-| `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 77,215 | 119,763 | 1.55× | 103,359 | 153,187 | 1.48× |
+| `deferred/2/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 77,215 | 77,612 | 1.01× | 103,359 | 103,880 | 1.01× |
 | `deferred/2/true/Some(2)/` | Candidate | 80,981 | 135,954 | 1.68× | 107,113 | 171,574 | 1.60× |
-| `deferred/2/true/Some(2)/` | Control | 80,981 | 123,529 | 1.53× | 107,113 | 156,953 | 1.47× |
+| `deferred/2/true/Some(2)/` | Control | 80,981 | 74,934 | 0.93× | 107,113 | 101,202 | 0.94× |
 | `deferred/2/true/Some(2)/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 81,033 | 136,007 | 1.68× | 107,177 | 171,627 | 1.60× |
-| `deferred/2/true/Some(2)/00000000000000000000000000000000000000000000000000000000000000` | Control | 81,033 | 123,581 | 1.53× | 107,177 | 157,005 | 1.46× |
+| `deferred/2/true/Some(2)/00000000000000000000000000000000000000000000000000000000000000` | Control | 81,033 | 74,986 | 0.93× | 107,177 | 101,254 | 0.94× |
 | `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 81,033 | 136,007 | 1.68× | 107,177 | 171,627 | 1.60× |
-| `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 81,033 | 123,581 | 1.53× | 107,177 | 157,005 | 1.46× |
+| `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 81,033 | 74,986 | 0.93× | 107,177 | 101,254 | 0.94× |
 | `deferred/2/true/Some(2)/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 81,045 | 136,016 | 1.68× | 107,189 | 171,636 | 1.60× |
-| `deferred/2/true/Some(2)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 81,045 | 123,590 | 1.52× | 107,189 | 157,014 | 1.46× |
+| `deferred/2/true/Some(2)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 81,045 | 74,995 | 0.93× | 107,189 | 101,263 | 0.94× |
 | `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 81,033 | 136,007 | 1.68× | 107,177 | 171,627 | 1.60× |
-| `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 81,033 | 123,581 | 1.53× | 107,177 | 157,005 | 1.46× |
+| `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 81,033 | 74,986 | 0.93× | 107,177 | 101,254 | 0.94× |
 | `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 81,033 | 136,007 | 1.68× | 107,177 | 171,627 | 1.60× |
-| `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 81,033 | 123,581 | 1.53× | 107,177 | 157,005 | 1.46× |
+| `deferred/2/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 81,033 | 74,986 | 0.93× | 107,177 | 101,254 | 0.94× |
 
 ### Digest
 
 | Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `digest/inner_bounds/7/0/0/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,536 | 0.98× |
+| `digest/inner_bounds/7/0/0/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,452 | 0.98× |
 | `digest/inner_bounds/7/0/0/31` | Control | 11,883 | 19,220 | 1.62× | 37,239 | 46,728 | 1.25× |
-| `digest/inner_bounds/7/135/7/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,536 | 0.98× |
+| `digest/inner_bounds/7/135/7/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,452 | 0.98× |
 | `digest/inner_bounds/7/135/7/31` | Control | 11,883 | 19,220 | 1.62× | 37,239 | 46,728 | 1.25× |
-| `digest/inner_bounds/7/136/68/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,536 | 0.98× |
+| `digest/inner_bounds/7/136/68/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,452 | 0.98× |
 | `digest/inner_bounds/7/136/68/31` | Control | 11,883 | 19,220 | 1.62× | 37,239 | 46,728 | 1.25× |
-| `digest/inner_bounds/7/137/136/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,536 | 0.98× |
+| `digest/inner_bounds/7/137/136/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,452 | 0.98× |
 | `digest/inner_bounds/7/137/136/31` | Control | 11,883 | 19,220 | 1.62× | 37,239 | 46,728 | 1.25× |
-| `digest/inner_bounds/7/185/86/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,536 | 0.98× |
+| `digest/inner_bounds/7/185/86/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,452 | 0.98× |
 | `digest/inner_bounds/7/185/86/31` | Control | 11,883 | 19,220 | 1.62× | 37,239 | 46,728 | 1.25× |
-| `digest/inner_bounds/7/186/1/31` | Candidate | 8,662 | 7,861 | 0.91× | 34,018 | 33,333 | 0.98× |
+| `digest/inner_bounds/7/186/1/31` | Candidate | 8,662 | 7,861 | 0.91× | 34,018 | 33,249 | 0.98× |
 | `digest/inner_bounds/7/186/1/31` | Control | 8,662 | 16,909 | 1.95× | 34,018 | 44,417 | 1.31× |
-| `digest/inner_bounds/7/31/1/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,536 | 0.98× |
+| `digest/inner_bounds/7/31/1/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,452 | 0.98× |
 | `digest/inner_bounds/7/31/1/31` | Control | 11,883 | 19,220 | 1.62× | 37,239 | 46,728 | 1.25× |
-| `digest/inner_bounds/7/32/32/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,536 | 0.98× |
+| `digest/inner_bounds/7/32/32/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,452 | 0.98× |
 | `digest/inner_bounds/7/32/32/31` | Control | 11,883 | 19,220 | 1.62× | 37,239 | 46,728 | 1.25× |
-| `digest/inner_bounds/7/33/34/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,536 | 0.98× |
+| `digest/inner_bounds/7/33/34/31` | Candidate | 11,883 | 11,064 | 0.93× | 37,239 | 36,452 | 0.98× |
 | `digest/inner_bounds/7/33/34/31` | Control | 11,883 | 19,220 | 1.62× | 37,239 | 46,728 | 1.25× |
-| `digest/nested/7/0/0/31` | Candidate | 12,684 | 11,865 | 0.94× | 38,076 | 37,233 | 0.98× |
-| `digest/nested/7/0/0/31` | Control | 12,684 | 11,865 | 0.94× | 38,076 | 37,233 | 0.98× |
-| `digest/nested/7/135/7/31` | Candidate | 12,714 | 11,895 | 0.94× | 38,106 | 37,263 | 0.98× |
-| `digest/nested/7/135/7/31` | Control | 12,714 | 11,895 | 0.94× | 38,106 | 37,263 | 0.98× |
-| `digest/nested/7/136/68/31` | Candidate | 12,714 | 11,895 | 0.94× | 38,106 | 37,263 | 0.98× |
-| `digest/nested/7/136/68/31` | Control | 12,714 | 11,895 | 0.94× | 38,106 | 37,263 | 0.98× |
-| `digest/nested/7/137/136/31` | Candidate | 12,714 | 11,895 | 0.94× | 38,106 | 37,263 | 0.98× |
-| `digest/nested/7/137/136/31` | Control | 12,714 | 11,895 | 0.94× | 38,106 | 37,263 | 0.98× |
-| `digest/nested/7/185/86/31` | Candidate | 12,720 | 11,901 | 0.94× | 38,112 | 37,269 | 0.98× |
-| `digest/nested/7/185/86/31` | Control | 12,720 | 11,901 | 0.94× | 38,112 | 37,269 | 0.98× |
-| `digest/nested/7/186/1/31` | Candidate | 8,662 | 8,662 | 1.00× | 34,054 | 34,030 | 1.00× |
-| `digest/nested/7/186/1/31` | Control | 8,662 | 8,662 | 1.00× | 34,054 | 34,030 | 1.00× |
-| `digest/nested/7/31/1/31` | Candidate | 12,690 | 11,871 | 0.94× | 38,082 | 37,239 | 0.98× |
-| `digest/nested/7/31/1/31` | Control | 12,690 | 11,871 | 0.94× | 38,082 | 37,239 | 0.98× |
-| `digest/nested/7/32/32/31` | Candidate | 12,690 | 11,871 | 0.94× | 38,082 | 37,239 | 0.98× |
-| `digest/nested/7/32/32/31` | Control | 12,690 | 11,871 | 0.94× | 38,082 | 37,239 | 0.98× |
-| `digest/nested/7/33/34/31` | Candidate | 12,696 | 11,877 | 0.94× | 38,088 | 37,245 | 0.98× |
-| `digest/nested/7/33/34/31` | Control | 12,696 | 11,877 | 0.94× | 38,088 | 37,245 | 0.98× |
-| `digest/reuse/7/0/0/31` | Candidate | 14,341 | 16,483 | 1.15× | 39,921 | 42,215 | 1.06× |
-| `digest/reuse/7/0/0/31` | Control | 14,341 | 16,483 | 1.15× | 39,921 | 42,215 | 1.06× |
-| `digest/reuse/7/135/7/31` | Candidate | 14,371 | 16,513 | 1.15× | 39,951 | 42,245 | 1.06× |
-| `digest/reuse/7/135/7/31` | Control | 14,371 | 16,513 | 1.15× | 39,951 | 42,245 | 1.06× |
-| `digest/reuse/7/136/68/31` | Candidate | 14,371 | 16,513 | 1.15× | 39,951 | 42,245 | 1.06× |
-| `digest/reuse/7/136/68/31` | Control | 14,371 | 16,513 | 1.15× | 39,951 | 42,245 | 1.06× |
-| `digest/reuse/7/137/136/31` | Candidate | 14,371 | 16,513 | 1.15× | 39,951 | 42,245 | 1.06× |
-| `digest/reuse/7/137/136/31` | Control | 14,371 | 16,513 | 1.15× | 39,951 | 42,245 | 1.06× |
-| `digest/reuse/7/185/86/31` | Candidate | 14,377 | 16,519 | 1.15× | 39,957 | 42,251 | 1.06× |
-| `digest/reuse/7/185/86/31` | Control | 14,377 | 16,519 | 1.15× | 39,957 | 42,251 | 1.06× |
-| `digest/reuse/7/186/1/31` | Candidate | 8,662 | 8,662 | 1.00× | 34,242 | 34,394 | 1.00× |
-| `digest/reuse/7/186/1/31` | Control | 8,662 | 8,662 | 1.00× | 34,242 | 34,394 | 1.00× |
-| `digest/reuse/7/31/1/31` | Candidate | 14,347 | 16,489 | 1.15× | 39,927 | 42,221 | 1.06× |
-| `digest/reuse/7/31/1/31` | Control | 14,347 | 16,489 | 1.15× | 39,927 | 42,221 | 1.06× |
-| `digest/reuse/7/32/32/31` | Candidate | 14,347 | 16,489 | 1.15× | 39,927 | 42,221 | 1.06× |
-| `digest/reuse/7/32/32/31` | Control | 14,347 | 16,489 | 1.15× | 39,927 | 42,221 | 1.06× |
-| `digest/reuse/7/33/34/31` | Candidate | 14,353 | 16,495 | 1.15× | 39,933 | 42,227 | 1.06× |
-| `digest/reuse/7/33/34/31` | Control | 14,353 | 16,495 | 1.15× | 39,933 | 42,227 | 1.06× |
-| `digest/split/7/0/0/31` | Candidate | 22,006 | 21,187 | 0.96× | 48,090 | 47,119 | 0.98× |
-| `digest/split/7/0/0/31` | Control | 22,006 | 21,187 | 0.96× | 48,090 | 47,119 | 0.98× |
-| `digest/split/7/135/7/31` | Candidate | 22,036 | 21,217 | 0.96× | 48,120 | 47,149 | 0.98× |
-| `digest/split/7/135/7/31` | Control | 22,036 | 21,217 | 0.96× | 48,120 | 47,149 | 0.98× |
-| `digest/split/7/136/68/31` | Candidate | 22,036 | 21,217 | 0.96× | 48,120 | 47,149 | 0.98× |
-| `digest/split/7/136/68/31` | Control | 22,036 | 21,217 | 0.96× | 48,120 | 47,149 | 0.98× |
-| `digest/split/7/137/136/31` | Candidate | 22,036 | 21,217 | 0.96× | 48,120 | 47,149 | 0.98× |
-| `digest/split/7/137/136/31` | Control | 22,036 | 21,217 | 0.96× | 48,120 | 47,149 | 0.98× |
-| `digest/split/7/185/86/31` | Candidate | 22,042 | 21,223 | 0.96× | 48,126 | 47,155 | 0.98× |
-| `digest/split/7/185/86/31` | Control | 22,042 | 21,223 | 0.96× | 48,126 | 47,155 | 0.98× |
-| `digest/split/7/186/1/31` | Candidate | 8,662 | 8,662 | 1.00× | 34,746 | 34,594 | 1.00× |
-| `digest/split/7/186/1/31` | Control | 8,662 | 8,662 | 1.00× | 34,746 | 34,594 | 1.00× |
-| `digest/split/7/31/1/31` | Candidate | 22,012 | 21,193 | 0.96× | 48,096 | 47,125 | 0.98× |
-| `digest/split/7/31/1/31` | Control | 22,012 | 21,193 | 0.96× | 48,096 | 47,125 | 0.98× |
-| `digest/split/7/32/32/31` | Candidate | 22,012 | 21,193 | 0.96× | 48,096 | 47,125 | 0.98× |
-| `digest/split/7/32/32/31` | Control | 22,012 | 21,193 | 0.96× | 48,096 | 47,125 | 0.98× |
-| `digest/split/7/33/34/31` | Candidate | 17,987 | 17,987 | 1.00× | 44,071 | 43,919 | 1.00× |
-| `digest/split/7/33/34/31` | Control | 17,987 | 17,987 | 1.00× | 44,071 | 43,919 | 1.00× |
+| `digest/nested/7/0/0/31` | Candidate | 12,684 | 11,916 | 0.94× | 38,076 | 37,188 | 0.98× |
+| `digest/nested/7/0/0/31` | Control | 12,684 | 11,916 | 0.94× | 38,076 | 37,188 | 0.98× |
+| `digest/nested/7/135/7/31` | Candidate | 12,714 | 11,946 | 0.94× | 38,106 | 37,218 | 0.98× |
+| `digest/nested/7/135/7/31` | Control | 12,714 | 11,946 | 0.94× | 38,106 | 37,218 | 0.98× |
+| `digest/nested/7/136/68/31` | Candidate | 12,714 | 11,946 | 0.94× | 38,106 | 37,218 | 0.98× |
+| `digest/nested/7/136/68/31` | Control | 12,714 | 11,946 | 0.94× | 38,106 | 37,218 | 0.98× |
+| `digest/nested/7/137/136/31` | Candidate | 12,714 | 11,946 | 0.94× | 38,106 | 37,218 | 0.98× |
+| `digest/nested/7/137/136/31` | Control | 12,714 | 11,946 | 0.94× | 38,106 | 37,218 | 0.98× |
+| `digest/nested/7/185/86/31` | Candidate | 12,720 | 11,952 | 0.94× | 38,112 | 37,224 | 0.98× |
+| `digest/nested/7/185/86/31` | Control | 12,720 | 11,952 | 0.94× | 38,112 | 37,224 | 0.98× |
+| `digest/nested/7/186/1/31` | Candidate | 8,662 | 8,739 | 1.01× | 34,054 | 34,011 | 1.00× |
+| `digest/nested/7/186/1/31` | Control | 8,662 | 8,739 | 1.01× | 34,054 | 34,011 | 1.00× |
+| `digest/nested/7/31/1/31` | Candidate | 12,690 | 11,922 | 0.94× | 38,082 | 37,194 | 0.98× |
+| `digest/nested/7/31/1/31` | Control | 12,690 | 11,922 | 0.94× | 38,082 | 37,194 | 0.98× |
+| `digest/nested/7/32/32/31` | Candidate | 12,690 | 11,922 | 0.94× | 38,082 | 37,194 | 0.98× |
+| `digest/nested/7/32/32/31` | Control | 12,690 | 11,922 | 0.94× | 38,082 | 37,194 | 0.98× |
+| `digest/nested/7/33/34/31` | Candidate | 12,696 | 11,928 | 0.94× | 38,088 | 37,200 | 0.98× |
+| `digest/nested/7/33/34/31` | Control | 12,696 | 11,928 | 0.94× | 38,088 | 37,200 | 0.98× |
+| `digest/reuse/7/0/0/31` | Candidate | 14,341 | 16,491 | 1.15× | 39,921 | 42,127 | 1.06× |
+| `digest/reuse/7/0/0/31` | Control | 14,341 | 16,491 | 1.15× | 39,921 | 42,127 | 1.06× |
+| `digest/reuse/7/135/7/31` | Candidate | 14,371 | 16,521 | 1.15× | 39,951 | 42,157 | 1.06× |
+| `digest/reuse/7/135/7/31` | Control | 14,371 | 16,521 | 1.15× | 39,951 | 42,157 | 1.06× |
+| `digest/reuse/7/136/68/31` | Candidate | 14,371 | 16,521 | 1.15× | 39,951 | 42,157 | 1.06× |
+| `digest/reuse/7/136/68/31` | Control | 14,371 | 16,521 | 1.15× | 39,951 | 42,157 | 1.06× |
+| `digest/reuse/7/137/136/31` | Candidate | 14,371 | 16,521 | 1.15× | 39,951 | 42,157 | 1.06× |
+| `digest/reuse/7/137/136/31` | Control | 14,371 | 16,521 | 1.15× | 39,951 | 42,157 | 1.06× |
+| `digest/reuse/7/185/86/31` | Candidate | 14,377 | 16,527 | 1.15× | 39,957 | 42,163 | 1.06× |
+| `digest/reuse/7/185/86/31` | Control | 14,377 | 16,527 | 1.15× | 39,957 | 42,163 | 1.06× |
+| `digest/reuse/7/186/1/31` | Candidate | 8,662 | 8,739 | 1.01× | 34,242 | 34,375 | 1.00× |
+| `digest/reuse/7/186/1/31` | Control | 8,662 | 8,739 | 1.01× | 34,242 | 34,375 | 1.00× |
+| `digest/reuse/7/31/1/31` | Candidate | 14,347 | 16,497 | 1.15× | 39,927 | 42,133 | 1.06× |
+| `digest/reuse/7/31/1/31` | Control | 14,347 | 16,497 | 1.15× | 39,927 | 42,133 | 1.06× |
+| `digest/reuse/7/32/32/31` | Candidate | 14,347 | 16,497 | 1.15× | 39,927 | 42,133 | 1.06× |
+| `digest/reuse/7/32/32/31` | Control | 14,347 | 16,497 | 1.15× | 39,927 | 42,133 | 1.06× |
+| `digest/reuse/7/33/34/31` | Candidate | 14,353 | 16,503 | 1.15× | 39,933 | 42,139 | 1.06× |
+| `digest/reuse/7/33/34/31` | Control | 14,353 | 16,503 | 1.15× | 39,933 | 42,139 | 1.06× |
+| `digest/split/7/0/0/31` | Candidate | 22,006 | 21,187 | 0.96× | 48,090 | 47,035 | 0.98× |
+| `digest/split/7/0/0/31` | Control | 22,006 | 21,187 | 0.96× | 48,090 | 47,035 | 0.98× |
+| `digest/split/7/135/7/31` | Candidate | 22,036 | 21,217 | 0.96× | 48,120 | 47,065 | 0.98× |
+| `digest/split/7/135/7/31` | Control | 22,036 | 21,217 | 0.96× | 48,120 | 47,065 | 0.98× |
+| `digest/split/7/136/68/31` | Candidate | 22,036 | 21,217 | 0.96× | 48,120 | 47,065 | 0.98× |
+| `digest/split/7/136/68/31` | Control | 22,036 | 21,217 | 0.96× | 48,120 | 47,065 | 0.98× |
+| `digest/split/7/137/136/31` | Candidate | 22,036 | 21,217 | 0.96× | 48,120 | 47,065 | 0.98× |
+| `digest/split/7/137/136/31` | Control | 22,036 | 21,217 | 0.96× | 48,120 | 47,065 | 0.98× |
+| `digest/split/7/185/86/31` | Candidate | 22,042 | 21,223 | 0.96× | 48,126 | 47,071 | 0.98× |
+| `digest/split/7/185/86/31` | Control | 22,042 | 21,223 | 0.96× | 48,126 | 47,071 | 0.98× |
+| `digest/split/7/186/1/31` | Candidate | 8,662 | 8,662 | 1.00× | 34,746 | 34,510 | 0.99× |
+| `digest/split/7/186/1/31` | Control | 8,662 | 8,662 | 1.00× | 34,746 | 34,510 | 0.99× |
+| `digest/split/7/31/1/31` | Candidate | 22,012 | 21,193 | 0.96× | 48,096 | 47,041 | 0.98× |
+| `digest/split/7/31/1/31` | Control | 22,012 | 21,193 | 0.96× | 48,096 | 47,041 | 0.98× |
+| `digest/split/7/32/32/31` | Candidate | 22,012 | 21,193 | 0.96× | 48,096 | 47,041 | 0.98× |
+| `digest/split/7/32/32/31` | Control | 22,012 | 21,193 | 0.96× | 48,096 | 47,041 | 0.98× |
+| `digest/split/7/33/34/31` | Candidate | 17,987 | 17,987 | 1.00× | 44,071 | 43,835 | 0.99× |
+| `digest/split/7/33/34/31` | Control | 17,987 | 17,987 | 1.00× | 44,071 | 43,835 | 0.99× |
 
 ### Dispatch
 
@@ -2421,70 +2431,70 @@ Each workload has two rows. The first compares the candidate with handwritten V1
 
 | Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `scalar_bytes/checked/0/0/5036` | Candidate | 12,681 | 12,681 | 1.00× | 35,365 | 35,365 | 1.00× |
-| `scalar_bytes/checked/0/0/5036` | Control | 12,681 | 12,681 | 1.00× | 35,365 | 35,365 | 1.00× |
-| `scalar_bytes/checked/0/32/5036` | Candidate | 14,435 | 14,435 | 1.00× | 37,119 | 37,119 | 1.00× |
-| `scalar_bytes/checked/0/32/5036` | Control | 14,435 | 14,435 | 1.00× | 37,119 | 37,119 | 1.00× |
+| `scalar_bytes/checked/0/0/5036` | Candidate | 12,681 | 12,732 | 1.00× | 35,365 | 35,416 | 1.00× |
+| `scalar_bytes/checked/0/0/5036` | Control | 12,681 | 12,732 | 1.00× | 35,365 | 35,416 | 1.00× |
+| `scalar_bytes/checked/0/32/5036` | Candidate | 14,435 | 14,486 | 1.00× | 37,119 | 37,170 | 1.00× |
+| `scalar_bytes/checked/0/32/5036` | Control | 14,435 | 14,486 | 1.00× | 37,119 | 37,170 | 1.00× |
 | `scalar_bytes/checked/17/47/5036` | Candidate | 8,662 | 1,288 | 0.15× | 31,346 | 22,784 | 0.73× |
 | `scalar_bytes/checked/17/47/5036` | Control | 8,662 | 1,288 | 0.15× | 31,346 | 22,784 | 0.73× |
 | `scalar_bytes/checked/17/48/5036` | Candidate | 8,662 | 1,288 | 0.15× | 31,346 | 22,784 | 0.73× |
 | `scalar_bytes/checked/17/48/5036` | Control | 8,662 | 1,288 | 0.15× | 31,346 | 22,784 | 0.73× |
-| `scalar_bytes/checked/3/31/5036` | Candidate | 12,681 | 12,681 | 1.00× | 35,365 | 35,365 | 1.00× |
-| `scalar_bytes/checked/3/31/5036` | Control | 12,681 | 12,681 | 1.00× | 35,365 | 35,365 | 1.00× |
-| `scalar_bytes/checked/5/32/5036` | Candidate | 14,435 | 14,435 | 1.00× | 37,119 | 37,119 | 1.00× |
-| `scalar_bytes/checked/5/32/5036` | Control | 14,435 | 14,435 | 1.00× | 37,119 | 37,119 | 1.00× |
+| `scalar_bytes/checked/3/31/5036` | Candidate | 12,681 | 12,732 | 1.00× | 35,365 | 35,416 | 1.00× |
+| `scalar_bytes/checked/3/31/5036` | Control | 12,681 | 12,732 | 1.00× | 35,365 | 35,416 | 1.00× |
+| `scalar_bytes/checked/5/32/5036` | Candidate | 14,435 | 14,486 | 1.00× | 37,119 | 37,170 | 1.00× |
+| `scalar_bytes/checked/5/32/5036` | Control | 14,435 | 14,486 | 1.00× | 37,119 | 37,170 | 1.00× |
 | `scalar_bytes/checked/7/33/5036` | Candidate | 8,662 | 1,288 | 0.15× | 31,346 | 22,784 | 0.73× |
 | `scalar_bytes/checked/7/33/5036` | Control | 8,662 | 1,288 | 0.15× | 31,346 | 22,784 | 0.73× |
-| `scalar_bytes/flag/0/1/7` | Candidate | 22,160 | 21,533 | 0.97× | 45,444 | 44,757 | 0.98× |
-| `scalar_bytes/flag/0/1/7` | Control | 22,160 | 21,533 | 0.97× | 45,444 | 44,757 | 0.98× |
-| `scalar_bytes/flag/0/6/7` | Candidate | 22,160 | 21,533 | 0.97× | 45,444 | 44,757 | 0.98× |
-| `scalar_bytes/flag/0/6/7` | Control | 22,160 | 21,533 | 0.97× | 45,444 | 44,757 | 0.98× |
-| `scalar_bytes/flag/1/5/7` | Candidate | 22,160 | 21,533 | 0.97× | 45,444 | 44,757 | 0.98× |
-| `scalar_bytes/flag/1/5/7` | Control | 22,160 | 21,533 | 0.97× | 45,444 | 44,757 | 0.98× |
-| `scalar_bytes/flag/2/5/7` | Candidate | 8,662 | 8,662 | 1.00× | 31,946 | 31,886 | 1.00× |
-| `scalar_bytes/flag/2/5/7` | Control | 8,662 | 8,662 | 1.00× | 31,946 | 31,886 | 1.00× |
-| `scalar_bytes/long/0/0/5036` | Candidate | 19,928 | 17,081 | 0.86× | 43,704 | 40,645 | 0.93× |
-| `scalar_bytes/long/0/0/5036` | Control | 19,928 | 17,081 | 0.86× | 43,704 | 40,645 | 0.93× |
-| `scalar_bytes/long/0/32/5036` | Candidate | 19,989 | 17,142 | 0.86× | 43,765 | 40,706 | 0.93× |
-| `scalar_bytes/long/0/32/5036` | Control | 19,989 | 17,142 | 0.86× | 43,765 | 40,706 | 0.93× |
-| `scalar_bytes/long/17/47/5036` | Candidate | 20,035 | 17,145 | 0.86× | 43,811 | 40,709 | 0.93× |
-| `scalar_bytes/long/17/47/5036` | Control | 20,035 | 17,145 | 0.86× | 43,811 | 40,709 | 0.93× |
-| `scalar_bytes/long/17/48/5036` | Candidate | 20,035 | 17,145 | 0.86× | 43,811 | 40,709 | 0.93× |
-| `scalar_bytes/long/17/48/5036` | Control | 20,035 | 17,145 | 0.86× | 43,811 | 40,709 | 0.93× |
-| `scalar_bytes/long/3/31/5036` | Candidate | 19,989 | 17,099 | 0.86× | 43,765 | 40,663 | 0.93× |
-| `scalar_bytes/long/3/31/5036` | Control | 19,989 | 17,099 | 0.86× | 43,765 | 40,663 | 0.93× |
-| `scalar_bytes/long/5/32/5036` | Candidate | 19,989 | 17,142 | 0.86× | 43,765 | 40,706 | 0.93× |
-| `scalar_bytes/long/5/32/5036` | Control | 19,989 | 17,142 | 0.86× | 43,765 | 40,706 | 0.93× |
-| `scalar_bytes/long/7/33/5036` | Candidate | 19,992 | 17,145 | 0.86× | 43,768 | 40,709 | 0.93× |
-| `scalar_bytes/long/7/33/5036` | Control | 19,992 | 17,145 | 0.86× | 43,768 | 40,709 | 0.93× |
-| `scalar_bytes/runtime/0/0/5036` | Candidate | 22,288 | 19,829 | 0.89× | 45,512 | 42,841 | 0.94× |
-| `scalar_bytes/runtime/0/0/5036` | Control | 22,288 | 19,829 | 0.89× | 45,512 | 42,841 | 0.94× |
-| `scalar_bytes/runtime/0/32/5036` | Candidate | 22,349 | 19,890 | 0.89× | 45,573 | 42,902 | 0.94× |
-| `scalar_bytes/runtime/0/32/5036` | Control | 22,349 | 19,890 | 0.89× | 45,573 | 42,902 | 0.94× |
-| `scalar_bytes/runtime/17/47/5036` | Candidate | 22,352 | 19,893 | 0.89× | 45,576 | 42,905 | 0.94× |
-| `scalar_bytes/runtime/17/47/5036` | Control | 22,352 | 19,893 | 0.89× | 45,576 | 42,905 | 0.94× |
-| `scalar_bytes/runtime/17/48/5036` | Candidate | 8,662 | 8,662 | 1.00× | 31,886 | 31,674 | 0.99× |
-| `scalar_bytes/runtime/17/48/5036` | Control | 8,662 | 8,662 | 1.00× | 31,886 | 31,674 | 0.99× |
-| `scalar_bytes/runtime/3/31/5036` | Candidate | 22,349 | 19,890 | 0.89× | 45,573 | 42,902 | 0.94× |
-| `scalar_bytes/runtime/3/31/5036` | Control | 22,349 | 19,890 | 0.89× | 45,573 | 42,902 | 0.94× |
-| `scalar_bytes/runtime/5/32/5036` | Candidate | 22,349 | 19,890 | 0.89× | 45,573 | 42,902 | 0.94× |
-| `scalar_bytes/runtime/5/32/5036` | Control | 22,349 | 19,890 | 0.89× | 45,573 | 42,902 | 0.94× |
-| `scalar_bytes/runtime/7/33/5036` | Candidate | 22,352 | 19,893 | 0.89× | 45,576 | 42,905 | 0.94× |
-| `scalar_bytes/runtime/7/33/5036` | Control | 22,352 | 19,893 | 0.89× | 45,576 | 42,905 | 0.94× |
-| `scalar_bytes/short/0/0/5036` | Candidate | 19,882 | 17,032 | 0.86× | 42,990 | 39,916 | 0.93× |
-| `scalar_bytes/short/0/0/5036` | Control | 19,882 | 17,032 | 0.86× | 42,990 | 39,916 | 0.93× |
-| `scalar_bytes/short/0/32/5036` | Candidate | 19,943 | 17,093 | 0.86× | 43,051 | 39,977 | 0.93× |
-| `scalar_bytes/short/0/32/5036` | Control | 19,943 | 17,093 | 0.86× | 43,051 | 39,977 | 0.93× |
-| `scalar_bytes/short/17/47/5036` | Candidate | 8,662 | 8,662 | 1.00× | 31,770 | 31,546 | 0.99× |
-| `scalar_bytes/short/17/47/5036` | Control | 8,662 | 8,662 | 1.00× | 31,770 | 31,546 | 0.99× |
-| `scalar_bytes/short/17/48/5036` | Candidate | 8,662 | 8,662 | 1.00× | 31,770 | 31,546 | 0.99× |
-| `scalar_bytes/short/17/48/5036` | Control | 8,662 | 8,662 | 1.00× | 31,770 | 31,546 | 0.99× |
-| `scalar_bytes/short/3/31/5036` | Candidate | 19,943 | 17,093 | 0.86× | 43,051 | 39,977 | 0.93× |
-| `scalar_bytes/short/3/31/5036` | Control | 19,943 | 17,093 | 0.86× | 43,051 | 39,977 | 0.93× |
-| `scalar_bytes/short/5/32/5036` | Candidate | 19,943 | 17,093 | 0.86× | 43,051 | 39,977 | 0.93× |
-| `scalar_bytes/short/5/32/5036` | Control | 19,943 | 17,093 | 0.86× | 43,051 | 39,977 | 0.93× |
-| `scalar_bytes/short/7/33/5036` | Candidate | 8,662 | 8,662 | 1.00× | 31,770 | 31,546 | 0.99× |
-| `scalar_bytes/short/7/33/5036` | Control | 8,662 | 8,662 | 1.00× | 31,770 | 31,546 | 0.99× |
+| `scalar_bytes/flag/0/1/7` | Candidate | 22,160 | 21,584 | 0.97× | 45,444 | 44,796 | 0.99× |
+| `scalar_bytes/flag/0/1/7` | Control | 22,160 | 21,584 | 0.97× | 45,444 | 44,796 | 0.99× |
+| `scalar_bytes/flag/0/6/7` | Candidate | 22,160 | 21,584 | 0.97× | 45,444 | 44,796 | 0.99× |
+| `scalar_bytes/flag/0/6/7` | Control | 22,160 | 21,584 | 0.97× | 45,444 | 44,796 | 0.99× |
+| `scalar_bytes/flag/1/5/7` | Candidate | 22,160 | 16,052 | 0.72× | 45,444 | 38,924 | 0.86× |
+| `scalar_bytes/flag/1/5/7` | Control | 22,160 | 16,052 | 0.72× | 45,444 | 38,924 | 0.86× |
+| `scalar_bytes/flag/2/5/7` | Candidate | 8,662 | 8,739 | 1.01× | 31,946 | 31,599 | 0.99× |
+| `scalar_bytes/flag/2/5/7` | Control | 8,662 | 8,739 | 1.01× | 31,946 | 31,599 | 0.99× |
+| `scalar_bytes/long/0/0/5036` | Candidate | 19,928 | 17,132 | 0.86× | 43,704 | 40,684 | 0.93× |
+| `scalar_bytes/long/0/0/5036` | Control | 19,928 | 17,132 | 0.86× | 43,704 | 40,684 | 0.93× |
+| `scalar_bytes/long/0/32/5036` | Candidate | 19,989 | 17,193 | 0.86× | 43,765 | 40,745 | 0.93× |
+| `scalar_bytes/long/0/32/5036` | Control | 19,989 | 17,193 | 0.86× | 43,765 | 40,745 | 0.93× |
+| `scalar_bytes/long/17/47/5036` | Candidate | 20,035 | 17,196 | 0.86× | 43,811 | 40,748 | 0.93× |
+| `scalar_bytes/long/17/47/5036` | Control | 20,035 | 17,196 | 0.86× | 43,811 | 40,748 | 0.93× |
+| `scalar_bytes/long/17/48/5036` | Candidate | 20,035 | 17,196 | 0.86× | 43,811 | 40,748 | 0.93× |
+| `scalar_bytes/long/17/48/5036` | Control | 20,035 | 17,196 | 0.86× | 43,811 | 40,748 | 0.93× |
+| `scalar_bytes/long/3/31/5036` | Candidate | 19,989 | 17,150 | 0.86× | 43,765 | 40,702 | 0.93× |
+| `scalar_bytes/long/3/31/5036` | Control | 19,989 | 17,150 | 0.86× | 43,765 | 40,702 | 0.93× |
+| `scalar_bytes/long/5/32/5036` | Candidate | 19,989 | 17,193 | 0.86× | 43,765 | 40,745 | 0.93× |
+| `scalar_bytes/long/5/32/5036` | Control | 19,989 | 17,193 | 0.86× | 43,765 | 40,745 | 0.93× |
+| `scalar_bytes/long/7/33/5036` | Candidate | 19,992 | 17,196 | 0.86× | 43,768 | 40,748 | 0.93× |
+| `scalar_bytes/long/7/33/5036` | Control | 19,992 | 17,196 | 0.86× | 43,768 | 40,748 | 0.93× |
+| `scalar_bytes/runtime/0/0/5036` | Candidate | 22,288 | 19,880 | 0.89× | 45,512 | 42,892 | 0.94× |
+| `scalar_bytes/runtime/0/0/5036` | Control | 22,288 | 19,880 | 0.89× | 45,512 | 42,892 | 0.94× |
+| `scalar_bytes/runtime/0/32/5036` | Candidate | 22,349 | 19,941 | 0.89× | 45,573 | 42,953 | 0.94× |
+| `scalar_bytes/runtime/0/32/5036` | Control | 22,349 | 19,941 | 0.89× | 45,573 | 42,953 | 0.94× |
+| `scalar_bytes/runtime/17/47/5036` | Candidate | 22,352 | 19,944 | 0.89× | 45,576 | 42,956 | 0.94× |
+| `scalar_bytes/runtime/17/47/5036` | Control | 22,352 | 19,944 | 0.89× | 45,576 | 42,956 | 0.94× |
+| `scalar_bytes/runtime/17/48/5036` | Candidate | 8,662 | 8,739 | 1.01× | 31,886 | 31,751 | 1.00× |
+| `scalar_bytes/runtime/17/48/5036` | Control | 8,662 | 8,739 | 1.01× | 31,886 | 31,751 | 1.00× |
+| `scalar_bytes/runtime/3/31/5036` | Candidate | 22,349 | 19,941 | 0.89× | 45,573 | 42,953 | 0.94× |
+| `scalar_bytes/runtime/3/31/5036` | Control | 22,349 | 19,941 | 0.89× | 45,573 | 42,953 | 0.94× |
+| `scalar_bytes/runtime/5/32/5036` | Candidate | 22,349 | 19,941 | 0.89× | 45,573 | 42,953 | 0.94× |
+| `scalar_bytes/runtime/5/32/5036` | Control | 22,349 | 19,941 | 0.89× | 45,573 | 42,953 | 0.94× |
+| `scalar_bytes/runtime/7/33/5036` | Candidate | 22,352 | 19,944 | 0.89× | 45,576 | 42,956 | 0.94× |
+| `scalar_bytes/runtime/7/33/5036` | Control | 22,352 | 19,944 | 0.89× | 45,576 | 42,956 | 0.94× |
+| `scalar_bytes/short/0/0/5036` | Candidate | 19,882 | 17,083 | 0.86× | 42,990 | 39,967 | 0.93× |
+| `scalar_bytes/short/0/0/5036` | Control | 19,882 | 17,083 | 0.86× | 42,990 | 39,967 | 0.93× |
+| `scalar_bytes/short/0/32/5036` | Candidate | 19,943 | 17,144 | 0.86× | 43,051 | 40,028 | 0.93× |
+| `scalar_bytes/short/0/32/5036` | Control | 19,943 | 17,144 | 0.86× | 43,051 | 40,028 | 0.93× |
+| `scalar_bytes/short/17/47/5036` | Candidate | 8,662 | 8,739 | 1.01× | 31,770 | 31,623 | 1.00× |
+| `scalar_bytes/short/17/47/5036` | Control | 8,662 | 8,739 | 1.01× | 31,770 | 31,623 | 1.00× |
+| `scalar_bytes/short/17/48/5036` | Candidate | 8,662 | 8,739 | 1.01× | 31,770 | 31,623 | 1.00× |
+| `scalar_bytes/short/17/48/5036` | Control | 8,662 | 8,739 | 1.01× | 31,770 | 31,623 | 1.00× |
+| `scalar_bytes/short/3/31/5036` | Candidate | 19,943 | 17,144 | 0.86× | 43,051 | 40,028 | 0.93× |
+| `scalar_bytes/short/3/31/5036` | Control | 19,943 | 17,144 | 0.86× | 43,051 | 40,028 | 0.93× |
+| `scalar_bytes/short/5/32/5036` | Candidate | 19,943 | 17,144 | 0.86× | 43,051 | 40,028 | 0.93× |
+| `scalar_bytes/short/5/32/5036` | Control | 19,943 | 17,144 | 0.86× | 43,051 | 40,028 | 0.93× |
+| `scalar_bytes/short/7/33/5036` | Candidate | 8,662 | 8,739 | 1.01× | 31,770 | 31,623 | 1.00× |
+| `scalar_bytes/short/7/33/5036` | Control | 8,662 | 8,739 | 1.01× | 31,770 | 31,623 | 1.00× |
 
 ### Scratch
 
@@ -2503,6 +2513,12 @@ Each workload has two rows. The first compares the candidate with handwritten V1
 
 ### Snapshot
 
+Run `MUL_BENCH_FILTER=snapshot/ cargo bench --locked --bench generality` to reproduce all 22 development workloads. The [integration tests](tests/optimization_generality.rs) check behavior on Prague and enforce both 3× gas limits on Cancun for the candidate and control.
+
+The six-element cases cross four constant indices with two output orders and two ways of reading `callvalue()`. Index 5 returns the last valid update. Indices 6, 7 and 255 must revert with empty data. All 12 invalid cases match the immediate handwritten revert exactly. The `input_helper` suffix moves the value read into a function. The control performs the update inline.
+
+The two `ordered` rows reuse the same programs. Both must make one external call. At input 0 the earlier explicit revert returns the framed message `first`. At input 1 the bounds check returns empty revert data.
+
 | Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `snapshot/2/2/3/false/true` | Candidate | 8,739 | 8,739 | 1.00× | 34,447 | 34,047 | 0.99× |
@@ -2513,88 +2529,1696 @@ Each workload has two rows. The first compares the candidate with handwritten V1
 | `snapshot/3/1/5/false/true` | Control | 41,849 | 36,655 | 0.88× | 67,793 | 62,187 | 0.92× |
 | `snapshot/5/4/7/false/true` | Candidate | 42,747 | 36,734 | 0.86× | 69,455 | 63,018 | 0.91× |
 | `snapshot/5/4/7/false/true` | Control | 42,747 | 36,734 | 0.86× | 69,455 | 63,018 | 0.91× |
+| `snapshot/6/255/22/false/false` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/255/22/false/false` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/255/22/false/false/input_helper` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/255/22/false/false/input_helper` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/255/22/true/false` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/255/22/true/false` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/255/22/true/false/input_helper` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/255/22/true/false/input_helper` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/5/22/false/false` | Candidate | 17,525 | 12,174 | 0.69× | 42,341 | 36,590 | 0.86× |
+| `snapshot/6/5/22/false/false` | Control | 17,525 | 12,174 | 0.69× | 42,341 | 36,590 | 0.86× |
+| `snapshot/6/5/22/false/false/input_helper` | Candidate | 17,525 | 12,174 | 0.69× | 42,341 | 36,590 | 0.86× |
+| `snapshot/6/5/22/false/false/input_helper` | Control | 17,525 | 12,174 | 0.69× | 42,341 | 36,590 | 0.86× |
+| `snapshot/6/5/22/true/false` | Candidate | 17,605 | 12,254 | 0.70× | 42,421 | 36,670 | 0.86× |
+| `snapshot/6/5/22/true/false` | Control | 17,605 | 12,254 | 0.70× | 42,421 | 36,670 | 0.86× |
+| `snapshot/6/5/22/true/false/input_helper` | Candidate | 17,605 | 12,254 | 0.70× | 42,421 | 36,670 | 0.86× |
+| `snapshot/6/5/22/true/false/input_helper` | Control | 17,605 | 12,254 | 0.70× | 42,421 | 36,670 | 0.86× |
+| `snapshot/6/6/22/false/false` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/6/22/false/false` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/6/22/false/false/input_helper` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/6/22/false/false/input_helper` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/6/22/true/false` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/6/22/true/false` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/6/22/true/false/input_helper` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/6/22/true/false/input_helper` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/7/22/false/false` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/7/22/false/false` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/7/22/false/false/input_helper` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/7/22/false/false/input_helper` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/7/22/true/false` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/7/22/true/false` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/7/22/true/false/input_helper` | Candidate | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/6/7/22/true/false/input_helper` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× |
+| `snapshot/ordered/bounds` | Candidate | 8,974 | 16,742 | 1.87× | 31,462 | 40,674 | 1.29× |
+| `snapshot/ordered/bounds` | Control | 8,974 | 16,742 | 1.87× | 31,462 | 40,674 | 1.29× |
+| `snapshot/ordered/prior` | Candidate | 8,961 | 17,204 | 1.92× | 31,449 | 41,136 | 1.31× |
+| `snapshot/ordered/prior` | Control | 8,961 | 17,204 | 1.92× | 31,449 | 41,136 | 1.31× |
 
 ### Staged
 
 | Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `staged/EarlyExit/0/0/3/5/construct` | Candidate | 42,469 | 125,664 | 2.96× | 93,385 | 188,952 | 2.02× |
+| `staged/EarlyExit/0/0/3/5/construct` | Candidate | 42,469 | 7,324 | 0.17× | 93,385 | 71,712 | 0.77× |
 | `staged/EarlyExit/0/0/3/5/construct` | Control | 27,014 | 48,592 | 1.80× | 59,970 | 85,416 | 1.42× |
-| `staged/EarlyExit/0/0/3/5/finalize` | Candidate | 105,413 | 129,365 | 1.23× | 156,329 | 192,653 | 1.23× |
+| `staged/EarlyExit/0/0/3/5/finalize` | Candidate | 105,413 | 7,324 | 0.07× | 156,329 | 71,712 | 0.46× |
 | `staged/EarlyExit/0/0/3/5/finalize` | Control | 89,971 | 5,552 | 0.06× | 132,859 | 49,252 | 0.37× |
-| `staged/EarlyExit/0/0/3/5/literal` | Candidate | 11,245 | 14,499 | 1.29× | 62,161 | 77,787 | 1.25× |
+| `staged/EarlyExit/0/0/3/5/literal` | Candidate | 11,245 | 7,324 | 0.65× | 62,161 | 71,712 | 1.15× |
 | `staged/EarlyExit/0/0/3/5/literal` | Control | 2,103 | 2,103 | 1.00× | 23,903 | 23,903 | 1.00× |
-| `staged/EarlyExit/0/0/3/5/native` | Candidate | 66,889 | 157,997 | 2.36× | 117,805 | 221,285 | 1.88× |
+| `staged/EarlyExit/0/0/3/5/native` | Candidate | 66,889 | 89,410 | 1.34× | 117,805 | 153,798 | 1.31× |
 | `staged/EarlyExit/0/0/3/5/native` | Control | 55,453 | 82,552 | 1.49× | 94,253 | 135,932 | 1.44× |
-| `staged/EarlyExit/1/31/3/5/construct` | Candidate | 85,364 | 198,303 | 2.32× | 137,292 | 263,615 | 1.92× |
+| `staged/EarlyExit/1/31/3/5/construct` | Candidate | 85,364 | 50,359 | 0.59× | 137,292 | 116,179 | 0.85× |
 | `staged/EarlyExit/1/31/3/5/construct` | Control | 69,909 | 105,457 | 1.51× | 103,877 | 143,293 | 1.38× |
-| `staged/EarlyExit/1/31/3/5/finalize` | Candidate | 210,093 | 258,604 | 1.23× | 262,021 | 323,916 | 1.24× |
+| `staged/EarlyExit/1/31/3/5/finalize` | Candidate | 210,093 | 79,363 | 0.38× | 262,021 | 145,183 | 0.55× |
 | `staged/EarlyExit/1/31/3/5/finalize` | Control | 194,651 | 65,304 | 0.34× | 237,539 | 109,004 | 0.46× |
-| `staged/EarlyExit/1/31/3/5/literal` | Candidate | 11,352 | 14,607 | 1.29× | 63,280 | 79,919 | 1.26× |
+| `staged/EarlyExit/1/31/3/5/literal` | Candidate | 11,352 | 6,698 | 0.59× | 63,280 | 72,518 | 1.15× |
 | `staged/EarlyExit/1/31/3/5/literal` | Control | 2,210 | 2,210 | 1.00× | 25,022 | 25,022 | 1.00× |
-| `staged/EarlyExit/1/31/3/5/native` | Candidate | 157,103 | 314,639 | 2.00× | 209,031 | 379,951 | 1.82× |
+| `staged/EarlyExit/1/31/3/5/native` | Candidate | 157,103 | 161,404 | 1.03× | 209,031 | 227,224 | 1.09× |
 | `staged/EarlyExit/1/31/3/5/native` | Control | 145,667 | 310,524 | 2.13× | 184,467 | 363,904 | 1.97× |
-| `staged/EarlyExit/7/32/3/5/construct` | Candidate | 342,754 | 634,190 | 1.85× | 399,998 | 710,158 | 1.78× |
+| `staged/EarlyExit/7/32/3/5/construct` | Candidate | 342,754 | 365,480 | 1.07× | 399,998 | 436,628 | 1.09× |
 | `staged/EarlyExit/7/32/3/5/construct` | Control | 327,299 | 446,425 | 1.36× | 366,595 | 489,589 | 1.34× |
-| `staged/EarlyExit/7/32/3/5/finalize` | Candidate | 837,954 | 801,021 | 0.96× | 895,198 | 876,989 | 0.98× |
+| `staged/EarlyExit/7/32/3/5/finalize` | Candidate | 837,954 | 368,023 | 0.44× | 895,198 | 439,171 | 0.49× |
 | `staged/EarlyExit/7/32/3/5/finalize` | Control | 822,512 | 353,961 | 0.43× | 865,400 | 397,661 | 0.46× |
-| `staged/EarlyExit/7/32/3/5/literal` | Candidate | 12,010 | 15,274 | 1.27× | 69,254 | 91,242 | 1.32× |
+| `staged/EarlyExit/7/32/3/5/literal` | Candidate | 12,010 | 7,361 | 0.61× | 69,254 | 78,509 | 1.13× |
 | `staged/EarlyExit/7/32/3/5/literal` | Control | 2,867 | 2,867 | 1.00× | 31,019 | 31,019 | 1.00× |
-| `staged/EarlyExit/7/32/3/5/native` | Candidate | 698,350 | 1,254,382 | 1.80× | 755,594 | 1,330,350 | 1.76× |
+| `staged/EarlyExit/7/32/3/5/native` | Candidate | 698,350 | 578,547 | 0.83× | 755,594 | 649,695 | 0.86× |
 | `staged/EarlyExit/7/32/3/5/native` | Control | 686,914 | 1,548,713 | 2.25× | 725,714 | 1,602,093 | 2.21× |
-| `staged/EarlyExit/8/33/3/5/construct` | Candidate | 385,656 | 706,840 | 1.83× | 443,996 | 784,976 | 1.77× |
+| `staged/EarlyExit/8/33/3/5/construct` | Candidate | 385,656 | 408,354 | 1.06× | 443,996 | 480,586 | 1.08× |
 | `staged/EarlyExit/8/33/3/5/construct` | Control | 370,201 | 503,256 | 1.36× | 410,581 | 547,504 | 1.33× |
-| `staged/EarlyExit/8/33/3/5/finalize` | Candidate | 942,598 | 891,426 | 0.95× | 1,000,938 | 969,562 | 0.97× |
+| `staged/EarlyExit/8/33/3/5/finalize` | Candidate | 942,598 | 410,882 | 0.44× | 1,000,938 | 483,114 | 0.48× |
 | `staged/EarlyExit/8/33/3/5/finalize` | Control | 927,156 | 396,819 | 0.43× | 970,044 | 440,519 | 0.45× |
-| `staged/EarlyExit/8/33/3/5/literal` | Candidate | 12,123 | 15,388 | 1.27× | 70,463 | 93,524 | 1.33× |
+| `staged/EarlyExit/8/33/3/5/literal` | Candidate | 12,123 | 7,474 | 0.62× | 70,463 | 79,706 | 1.13× |
 | `staged/EarlyExit/8/33/3/5/literal` | Control | 2,980 | 2,980 | 1.00× | 32,216 | 32,216 | 1.00× |
-| `staged/EarlyExit/8/33/3/5/native` | Candidate | 788,605 | 1,411,024 | 1.79× | 846,945 | 1,489,160 | 1.76× |
+| `staged/EarlyExit/8/33/3/5/native` | Candidate | 788,605 | 648,091 | 0.82× | 846,945 | 720,323 | 0.85× |
 | `staged/EarlyExit/8/33/3/5/native` | Control | 777,169 | 1,755,143 | 2.26× | 815,969 | 1,808,523 | 2.22× |
-| `staged/EarlyExit/9/65/3/5/construct` | Candidate | 428,700 | 779,922 | 1.82× | 491,028 | 866,058 | 1.76× |
+| `staged/EarlyExit/9/65/3/5/construct` | Candidate | 428,700 | 451,633 | 1.05× | 491,028 | 527,865 | 1.08× |
 | `staged/EarlyExit/9/65/3/5/construct` | Control | 413,245 | 560,228 | 1.36× | 457,625 | 608,476 | 1.33× |
-| `staged/EarlyExit/9/65/3/5/finalize` | Candidate | 1,047,631 | 982,263 | 0.94× | 1,109,959 | 1,068,399 | 0.96× |
+| `staged/EarlyExit/9/65/3/5/finalize` | Candidate | 1,047,631 | 454,128 | 0.43× | 1,109,959 | 530,360 | 0.48× |
 | `staged/EarlyExit/9/65/3/5/finalize` | Control | 1,032,189 | 440,064 | 0.43× | 1,075,077 | 483,764 | 0.45× |
-| `staged/EarlyExit/9/65/3/5/literal` | Candidate | 12,374 | 15,643 | 1.26× | 74,702 | 101,779 | 1.36× |
+| `staged/EarlyExit/9/65/3/5/literal` | Candidate | 12,374 | 7,727 | 0.62× | 74,702 | 83,959 | 1.12× |
 | `staged/EarlyExit/9/65/3/5/literal` | Control | 3,231 | 3,231 | 1.00× | 36,467 | 36,467 | 1.00× |
-| `staged/EarlyExit/9/65/3/5/native` | Candidate | 879,074 | 1,568,328 | 1.78× | 941,402 | 1,654,464 | 1.76× |
+| `staged/EarlyExit/9/65/3/5/native` | Candidate | 879,074 | 718,007 | 0.82× | 941,402 | 794,239 | 0.84× |
 | `staged/EarlyExit/9/65/3/5/native` | Control | 867,638 | 1,961,954 | 2.26× | 906,438 | 2,015,334 | 2.22× |
-| `staged/Shifted/0/0/3/5/construct` | Candidate | 42,469 | 7,324 | 0.17× | 93,385 | 71,640 | 0.77× |
+| `staged/Shifted/0/0/3/5/construct` | Candidate | 42,469 | 7,324 | 0.17× | 93,385 | 71,712 | 0.77× |
 | `staged/Shifted/0/0/3/5/construct` | Control | 27,014 | 48,592 | 1.80× | 59,970 | 85,416 | 1.42× |
-| `staged/Shifted/0/0/3/5/finalize` | Candidate | 101,407 | 7,324 | 0.07× | 152,323 | 71,640 | 0.47× |
+| `staged/Shifted/0/0/3/5/finalize` | Candidate | 101,407 | 7,324 | 0.07× | 152,323 | 71,712 | 0.47× |
 | `staged/Shifted/0/0/3/5/finalize` | Control | 89,971 | 5,552 | 0.06× | 132,859 | 49,252 | 0.37× |
-| `staged/Shifted/0/0/3/5/literal` | Candidate | 11,245 | 7,324 | 0.65× | 62,161 | 71,640 | 1.15× |
+| `staged/Shifted/0/0/3/5/literal` | Candidate | 11,245 | 7,324 | 0.65× | 62,161 | 71,712 | 1.15× |
 | `staged/Shifted/0/0/3/5/literal` | Control | 2,103 | 2,103 | 1.00× | 23,903 | 23,903 | 1.00× |
-| `staged/Shifted/0/0/3/5/native` | Candidate | 70,895 | 90,971 | 1.28× | 121,811 | 155,287 | 1.27× |
+| `staged/Shifted/0/0/3/5/native` | Candidate | 70,895 | 89,410 | 1.26× | 121,811 | 153,798 | 1.26× |
 | `staged/Shifted/0/0/3/5/native` | Control | 55,453 | 82,552 | 1.49× | 94,253 | 135,932 | 1.44× |
-| `staged/Shifted/1/31/3/5/construct` | Candidate | 85,364 | 50,359 | 0.59× | 137,292 | 116,035 | 0.85× |
+| `staged/Shifted/1/31/3/5/construct` | Candidate | 85,364 | 50,359 | 0.59× | 137,292 | 116,179 | 0.85× |
 | `staged/Shifted/1/31/3/5/construct` | Control | 69,909 | 105,457 | 1.51× | 103,877 | 143,293 | 1.38× |
-| `staged/Shifted/1/31/3/5/finalize` | Candidate | 206,087 | 79,363 | 0.39× | 258,015 | 145,039 | 0.56× |
+| `staged/Shifted/1/31/3/5/finalize` | Candidate | 206,087 | 79,363 | 0.39× | 258,015 | 145,183 | 0.56× |
 | `staged/Shifted/1/31/3/5/finalize` | Control | 194,651 | 65,304 | 0.34× | 237,539 | 109,004 | 0.46× |
-| `staged/Shifted/1/31/3/5/literal` | Candidate | 11,352 | 6,698 | 0.59× | 63,280 | 72,374 | 1.14× |
+| `staged/Shifted/1/31/3/5/literal` | Candidate | 11,352 | 6,698 | 0.59× | 63,280 | 72,518 | 1.15× |
 | `staged/Shifted/1/31/3/5/literal` | Control | 2,210 | 2,210 | 1.00× | 25,022 | 25,022 | 1.00× |
-| `staged/Shifted/1/31/3/5/native` | Candidate | 161,109 | 163,318 | 1.01× | 213,037 | 228,994 | 1.07× |
+| `staged/Shifted/1/31/3/5/native` | Candidate | 161,109 | 161,404 | 1.00× | 213,037 | 227,224 | 1.07× |
 | `staged/Shifted/1/31/3/5/native` | Control | 145,667 | 310,524 | 2.13× | 184,467 | 363,904 | 1.97× |
-| `staged/Shifted/7/32/3/5/construct` | Candidate | 342,754 | 365,480 | 1.07× | 399,998 | 436,484 | 1.09× |
+| `staged/Shifted/7/32/3/5/construct` | Candidate | 342,754 | 365,480 | 1.07× | 399,998 | 436,628 | 1.09× |
 | `staged/Shifted/7/32/3/5/construct` | Control | 327,299 | 446,425 | 1.36× | 366,595 | 489,589 | 1.34× |
-| `staged/Shifted/7/32/3/5/finalize` | Candidate | 833,948 | 368,023 | 0.44× | 891,192 | 439,027 | 0.49× |
+| `staged/Shifted/7/32/3/5/finalize` | Candidate | 833,948 | 368,023 | 0.44× | 891,192 | 439,171 | 0.49× |
 | `staged/Shifted/7/32/3/5/finalize` | Control | 822,512 | 353,961 | 0.43× | 865,400 | 397,661 | 0.46× |
-| `staged/Shifted/7/32/3/5/literal` | Candidate | 12,010 | 7,361 | 0.61× | 69,254 | 78,365 | 1.13× |
+| `staged/Shifted/7/32/3/5/literal` | Candidate | 12,010 | 7,361 | 0.61× | 69,254 | 78,509 | 1.13× |
 | `staged/Shifted/7/32/3/5/literal` | Control | 2,867 | 2,867 | 1.00× | 31,019 | 31,019 | 1.00× |
-| `staged/Shifted/7/32/3/5/native` | Candidate | 702,356 | 582,579 | 0.83× | 759,600 | 653,583 | 0.86× |
+| `staged/Shifted/7/32/3/5/native` | Candidate | 702,356 | 578,547 | 0.82× | 759,600 | 649,695 | 0.86× |
 | `staged/Shifted/7/32/3/5/native` | Control | 686,914 | 1,548,713 | 2.25× | 725,714 | 1,602,093 | 2.21× |
-| `staged/Shifted/8/33/3/5/construct` | Candidate | 385,656 | 408,354 | 1.06× | 443,996 | 480,442 | 1.08× |
+| `staged/Shifted/8/33/3/5/construct` | Candidate | 385,656 | 408,354 | 1.06× | 443,996 | 480,586 | 1.08× |
 | `staged/Shifted/8/33/3/5/construct` | Control | 370,201 | 503,256 | 1.36× | 410,581 | 547,504 | 1.33× |
-| `staged/Shifted/8/33/3/5/finalize` | Candidate | 938,592 | 410,882 | 0.44× | 996,932 | 482,970 | 0.48× |
+| `staged/Shifted/8/33/3/5/finalize` | Candidate | 938,592 | 410,882 | 0.44× | 996,932 | 483,114 | 0.48× |
 | `staged/Shifted/8/33/3/5/finalize` | Control | 927,156 | 396,819 | 0.43× | 970,044 | 440,519 | 0.45× |
-| `staged/Shifted/8/33/3/5/literal` | Candidate | 12,123 | 7,474 | 0.62× | 70,463 | 79,562 | 1.13× |
+| `staged/Shifted/8/33/3/5/literal` | Candidate | 12,123 | 7,474 | 0.62× | 70,463 | 79,706 | 1.13× |
 | `staged/Shifted/8/33/3/5/literal` | Control | 2,980 | 2,980 | 1.00× | 32,216 | 32,216 | 1.00× |
-| `staged/Shifted/8/33/3/5/native` | Candidate | 792,611 | 652,476 | 0.82× | 850,951 | 724,564 | 0.85× |
+| `staged/Shifted/8/33/3/5/native` | Candidate | 792,611 | 648,091 | 0.82× | 850,951 | 720,323 | 0.85× |
 | `staged/Shifted/8/33/3/5/native` | Control | 777,169 | 1,755,143 | 2.26× | 815,969 | 1,808,523 | 2.22× |
-| `staged/Shifted/9/65/3/5/construct` | Candidate | 428,700 | 451,633 | 1.05× | 491,028 | 527,721 | 1.07× |
+| `staged/Shifted/9/65/3/5/construct` | Candidate | 428,700 | 451,633 | 1.05× | 491,028 | 527,865 | 1.08× |
 | `staged/Shifted/9/65/3/5/construct` | Control | 413,245 | 560,228 | 1.36× | 457,625 | 608,476 | 1.33× |
-| `staged/Shifted/9/65/3/5/finalize` | Candidate | 1,043,625 | 454,128 | 0.44× | 1,105,953 | 530,216 | 0.48× |
+| `staged/Shifted/9/65/3/5/finalize` | Candidate | 1,043,625 | 454,128 | 0.44× | 1,105,953 | 530,360 | 0.48× |
 | `staged/Shifted/9/65/3/5/finalize` | Control | 1,032,189 | 440,064 | 0.43× | 1,075,077 | 483,764 | 0.45× |
-| `staged/Shifted/9/65/3/5/literal` | Candidate | 12,374 | 7,727 | 0.62× | 74,702 | 83,815 | 1.12× |
+| `staged/Shifted/9/65/3/5/literal` | Candidate | 12,374 | 7,727 | 0.62× | 74,702 | 83,959 | 1.12× |
 | `staged/Shifted/9/65/3/5/literal` | Control | 3,231 | 3,231 | 1.00× | 36,467 | 36,467 | 1.00× |
-| `staged/Shifted/9/65/3/5/native` | Candidate | 883,080 | 722,745 | 0.82× | 945,408 | 798,833 | 0.84× |
+| `staged/Shifted/9/65/3/5/native` | Candidate | 883,080 | 718,007 | 0.81× | 945,408 | 794,239 | 0.84× |
 | `staged/Shifted/9/65/3/5/native` | Control | 867,638 | 1,961,954 | 2.26× | 906,438 | 2,015,334 | 2.22× |
+
+## Held-out replay
+
+The first run exceeded 3× in **43 of 257 workloads**. Counting each program and metric separately gives 134 overages. Those results informed compiler changes, so this set now measures regression coverage. Rerun it with `MUL_GENERALITY_SET=held_out cargo bench --locked --bench generality`. It includes 24 staged cases.
+
+| Family | Cases | Above 3× first run | Above 3× replay | First exec peak | Replay exec peak | First tx peak | Replay tx peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Array reduction | 3 | 3 | 0 | 23.066× | 0.640× | 17.589× | 0.885× |
+| Projection | 84 | 32 | 0 | 20.796× | 2.744× | 16.020× | 1.929× |
+| Recursion | 8 | 8 | 0 | 9.186× | 2.266× | 7.049× | 1.684× |
+
+The other 16 families met the limit on both runs. Each peak includes both Mul programs in that family.
+
+| Family | Workloads | Above 3× | Peak exec across both programs | Peak tx across both programs |
+| --- | ---: | ---: | ---: | ---: |
+| [Replay Addition](#replay-addition) | 6 | 0 | 1.000× | 1.000× |
+| [Replay Array reduction](#replay-array-reduction) | 3 | 0 | 0.640× | 0.885× |
+| [Replay Consecutive](#replay-consecutive) | 4 | 0 | 1.043× | 1.047× |
+| [Replay Cyclic](#replay-cyclic) | 3 | 0 | 1.471× | 1.440× |
+| [Replay Deferred](#replay-deferred) | 18 | 0 | 1.776× | 1.709× |
+| [Replay Digest](#replay-digest) | 18 | 0 | 1.873× | 1.374× |
+| [Replay Dispatch](#replay-dispatch) | 22 | 0 | 1.650× | 1.194× |
+| [Replay Growth](#replay-growth) | 3 | 0 | 1.328× | 1.323× |
+| [Replay Input bits](#replay-input-bits) | 8 | 0 | 1.600× | 1.402× |
+| [Replay Opaque](#replay-opaque) | 18 | 0 | 2.684× | 1.914× |
+| [Replay Packing](#replay-packing) | 6 | 0 | 1.652× | 1.646× |
+| [Replay Projection](#replay-projection) | 84 | 0 | 2.744× | 1.929× |
+| [Replay Ragged](#replay-ragged) | 4 | 0 | 1.279× | 1.281× |
+| [Replay Recursion](#replay-recursion) | 8 | 0 | 2.266× | 1.684× |
+| [Replay Reduction](#replay-reduction) | 8 | 0 | 2.723× | 2.116× |
+| [Replay Scalar bytes](#replay-scalar-bytes) | 14 | 0 | 1.009× | 1.002× |
+| [Replay Scratch](#replay-scratch) | 3 | 0 | 1.473× | 1.308× |
+| [Replay Snapshot](#replay-snapshot) | 3 | 0 | 1.000× | 0.988× |
+| [Replay Staged](#replay-staged) | 24 | 0 | 2.265× | 2.234× |
+
+### Replay Addition
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `addition/helper/11/1/53` | Candidate | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× |
+| `addition/helper/11/1/53` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× |
+| `addition/helper/24/1/53` | Candidate | 8,094 | 6,296 | 0.78× | 30,234 | 28,144 | 0.93× |
+| `addition/helper/24/1/53` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× |
+| `addition/helper/3/1/53` | Candidate | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× |
+| `addition/helper/3/1/53` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× |
+| `addition/mixed/11/1/53` | Candidate | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× |
+| `addition/mixed/11/1/53` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× |
+| `addition/mixed/24/1/53` | Candidate | 8,094 | 6,296 | 0.78× | 30,234 | 28,144 | 0.93× |
+| `addition/mixed/24/1/53` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× |
+| `addition/mixed/3/1/53` | Candidate | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× |
+| `addition/mixed/3/1/53` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× |
+
+### Replay Array reduction
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `array_reduction/7/7/Both/true/true` | Candidate | 109,735 | 70,231 | 0.64× | 146,759 | 129,927 | 0.89× |
+| `array_reduction/7/7/Both/true/true` | Control | 109,735 | 70,231 | 0.64× | 146,759 | 129,927 | 0.89× |
+| `array_reduction/7/8/Both/true/true` | Candidate | 103,915 | 36,837 | 0.35× | 140,939 | 96,533 | 0.68× |
+| `array_reduction/7/8/Both/true/true` | Control | 103,915 | 36,837 | 0.35× | 140,939 | 96,533 | 0.68× |
+| `array_reduction/9/4/Both/false/false` | Candidate | 49,029 | 29,743 | 0.61× | 78,305 | 59,703 | 0.76× |
+| `array_reduction/9/4/Both/false/false` | Control | 49,029 | 29,743 | 0.61× | 78,305 | 59,703 | 0.76× |
+
+### Replay Consecutive
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `consecutive/step3/extrafalse/rotatetrue/11/31/5` | Candidate | 1,031,922 | 1,076,273 | 1.04× | 1,074,838 | 1,125,457 | 1.05× |
+| `consecutive/step3/extrafalse/rotatetrue/11/31/5` | Control | 1,031,922 | 1,008,749 | 0.98× | 1,074,838 | 1,062,661 | 0.99× |
+| `consecutive/step3/extratrue/rotatetrue/13/63/1` | Candidate | 1,232,665 | 1,282,757 | 1.04× | 1,276,037 | 1,332,573 | 1.04× |
+| `consecutive/step3/extratrue/rotatetrue/13/63/1` | Control | 1,232,665 | 1,200,775 | 0.97× | 1,276,037 | 1,255,343 | 0.98× |
+| `consecutive/step7/extrafalse/rotatetrue/11/31/5` | Candidate | 1,031,922 | 1,076,273 | 1.04× | 1,074,838 | 1,125,457 | 1.05× |
+| `consecutive/step7/extrafalse/rotatetrue/11/31/5` | Control | 1,031,922 | 1,008,749 | 0.98× | 1,074,838 | 1,062,661 | 0.99× |
+| `consecutive/step7/extratrue/rotatetrue/13/63/1` | Candidate | 1,232,665 | 1,282,757 | 1.04× | 1,276,037 | 1,332,573 | 1.04× |
+| `consecutive/step7/extratrue/rotatetrue/13/63/1` | Control | 1,232,665 | 1,200,775 | 0.97× | 1,276,037 | 1,255,343 | 0.98× |
+
+### Replay Cyclic
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cyclic/17/17/16/false/true` | Candidate | 404,629 | 586,833 | 1.45× | 468,649 | 673,769 | 1.44× |
+| `cyclic/17/17/16/false/true` | Control | 404,629 | 586,833 | 1.45× | 468,649 | 673,769 | 1.44× |
+| `cyclic/17/17/18/true/false` | Candidate | 116,666 | 127,681 | 1.09× | 152,894 | 173,813 | 1.14× |
+| `cyclic/17/17/18/true/false` | Control | 116,666 | 127,681 | 1.09× | 152,894 | 173,813 | 1.14× |
+| `cyclic/7/5/13/true/true` | Candidate | 230,191 | 338,510 | 1.47× | 275,163 | 396,142 | 1.44× |
+| `cyclic/7/5/13/true/true` | Control | 230,191 | 338,510 | 1.47× | 275,163 | 396,142 | 1.44× |
+
+### Replay Deferred
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `deferred/3/true/None/` | Candidate | 121,103 | 198,324 | 1.64× | 148,311 | 236,196 | 1.59× |
+| `deferred/3/true/None/` | Control | 121,103 | 118,947 | 0.98× | 148,311 | 146,115 | 0.99× |
+| `deferred/3/true/None/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 121,155 | 198,376 | 1.64× | 148,375 | 236,248 | 1.59× |
+| `deferred/3/true/None/00000000000000000000000000000000000000000000000000000000000000` | Control | 121,155 | 118,999 | 0.98× | 148,375 | 146,167 | 0.99× |
+| `deferred/3/true/None/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 128,568 | 228,401 | 1.78× | 155,788 | 266,273 | 1.71× |
+| `deferred/3/true/None/0000000000000000000000000000000000000000000000000000000000000000` | Control | 128,568 | 127,655 | 0.99× | 155,788 | 154,823 | 0.99× |
+| `deferred/3/true/None/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 121,164 | 198,385 | 1.64× | 148,384 | 236,257 | 1.59× |
+| `deferred/3/true/None/000000000000000000000000000000000000000000000000000000000000000000` | Control | 121,164 | 119,008 | 0.98× | 148,384 | 146,176 | 0.99× |
+| `deferred/3/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 128,568 | 228,401 | 1.78× | 155,788 | 266,273 | 1.71× |
+| `deferred/3/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Control | 128,568 | 127,655 | 0.99× | 155,788 | 154,823 | 0.99× |
+| `deferred/3/true/None/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 125,244 | 214,848 | 1.72× | 152,464 | 252,720 | 1.66× |
+| `deferred/3/true/None/0000000000000000000000000000000000000000000000000000000000000002` | Control | 125,244 | 123,088 | 0.98× | 152,464 | 150,256 | 0.99× |
+| `deferred/3/true/Some(0)/` | Candidate | 111,383 | 174,205 | 1.56× | 138,591 | 212,077 | 1.53× |
+| `deferred/3/true/Some(0)/` | Control | 111,383 | 111,850 | 1.00× | 138,591 | 139,018 | 1.00× |
+| `deferred/3/true/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 111,435 | 174,257 | 1.56× | 138,655 | 212,129 | 1.53× |
+| `deferred/3/true/Some(0)/00000000000000000000000000000000000000000000000000000000000000` | Control | 111,435 | 111,902 | 1.00× | 138,655 | 139,070 | 1.00× |
+| `deferred/3/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 111,435 | 174,257 | 1.56× | 138,655 | 212,129 | 1.53× |
+| `deferred/3/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 111,435 | 111,902 | 1.00× | 138,655 | 139,070 | 1.00× |
+| `deferred/3/true/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 111,444 | 174,266 | 1.56× | 138,664 | 212,138 | 1.53× |
+| `deferred/3/true/Some(0)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 111,444 | 111,911 | 1.00× | 138,664 | 139,079 | 1.00× |
+| `deferred/3/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 111,435 | 174,257 | 1.56× | 138,655 | 212,129 | 1.53× |
+| `deferred/3/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 111,435 | 111,902 | 1.00× | 138,655 | 139,070 | 1.00× |
+| `deferred/3/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 111,435 | 174,257 | 1.56× | 138,655 | 212,129 | 1.53× |
+| `deferred/3/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 111,435 | 111,902 | 1.00× | 138,655 | 139,070 | 1.00× |
+| `deferred/3/true/Some(3)/` | Candidate | 117,110 | 185,050 | 1.58× | 144,318 | 222,922 | 1.54× |
+| `deferred/3/true/Some(3)/` | Control | 117,110 | 109,224 | 0.93× | 144,318 | 136,392 | 0.95× |
+| `deferred/3/true/Some(3)/00000000000000000000000000000000000000000000000000000000000000` | Candidate | 117,162 | 185,102 | 1.58× | 144,382 | 222,974 | 1.54× |
+| `deferred/3/true/Some(3)/00000000000000000000000000000000000000000000000000000000000000` | Control | 117,162 | 109,276 | 0.93× | 144,382 | 136,444 | 0.95× |
+| `deferred/3/true/Some(3)/0000000000000000000000000000000000000000000000000000000000000000` | Candidate | 117,162 | 185,102 | 1.58× | 144,382 | 222,974 | 1.54× |
+| `deferred/3/true/Some(3)/0000000000000000000000000000000000000000000000000000000000000000` | Control | 117,162 | 109,276 | 0.93× | 144,382 | 136,444 | 0.95× |
+| `deferred/3/true/Some(3)/000000000000000000000000000000000000000000000000000000000000000000` | Candidate | 117,171 | 185,111 | 1.58× | 144,391 | 222,983 | 1.54× |
+| `deferred/3/true/Some(3)/000000000000000000000000000000000000000000000000000000000000000000` | Control | 117,171 | 109,285 | 0.93× | 144,391 | 136,453 | 0.95× |
+| `deferred/3/true/Some(3)/0000000000000000000000000000000000000000000000000000000000000001` | Candidate | 117,162 | 185,102 | 1.58× | 144,382 | 222,974 | 1.54× |
+| `deferred/3/true/Some(3)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 117,162 | 109,276 | 0.93× | 144,382 | 136,444 | 0.95× |
+| `deferred/3/true/Some(3)/0000000000000000000000000000000000000000000000000000000000000002` | Candidate | 117,162 | 185,102 | 1.58× | 144,382 | 222,974 | 1.54× |
+| `deferred/3/true/Some(3)/0000000000000000000000000000000000000000000000000000000000000002` | Control | 117,162 | 109,276 | 0.93× | 144,382 | 136,444 | 0.95× |
+
+### Replay Digest
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `digest/framed/7/0/0/153` | Candidate | 13,090 | 11,931 | 0.91× | 38,646 | 37,227 | 0.96× |
+| `digest/framed/7/0/0/153` | Control | 13,090 | 11,931 | 0.91× | 38,646 | 37,227 | 0.96× |
+| `digest/framed/7/135/7/153` | Candidate | 13,120 | 11,961 | 0.91× | 38,676 | 37,257 | 0.96× |
+| `digest/framed/7/135/7/153` | Control | 13,120 | 11,961 | 0.91× | 38,676 | 37,257 | 0.96× |
+| `digest/framed/7/136/68/153` | Candidate | 13,120 | 11,961 | 0.91× | 38,676 | 37,257 | 0.96× |
+| `digest/framed/7/136/68/153` | Control | 13,120 | 11,961 | 0.91× | 38,676 | 37,257 | 0.96× |
+| `digest/framed/7/137/136/153` | Candidate | 13,120 | 11,961 | 0.91× | 38,676 | 37,257 | 0.96× |
+| `digest/framed/7/137/136/153` | Control | 13,120 | 11,961 | 0.91× | 38,676 | 37,257 | 0.96× |
+| `digest/framed/7/185/86/153` | Candidate | 13,126 | 11,967 | 0.91× | 38,682 | 37,263 | 0.96× |
+| `digest/framed/7/185/86/153` | Control | 13,126 | 11,967 | 0.91× | 38,682 | 37,263 | 0.96× |
+| `digest/framed/7/186/1/153` | Candidate | 8,662 | 8,739 | 1.01× | 34,218 | 34,035 | 0.99× |
+| `digest/framed/7/186/1/153` | Control | 8,662 | 8,739 | 1.01× | 34,218 | 34,035 | 0.99× |
+| `digest/framed/7/31/1/153` | Candidate | 13,096 | 11,937 | 0.91× | 38,652 | 37,233 | 0.96× |
+| `digest/framed/7/31/1/153` | Control | 13,096 | 11,937 | 0.91× | 38,652 | 37,233 | 0.96× |
+| `digest/framed/7/32/32/153` | Candidate | 13,096 | 11,937 | 0.91× | 38,652 | 37,233 | 0.96× |
+| `digest/framed/7/32/32/153` | Control | 13,096 | 11,937 | 0.91× | 38,652 | 37,233 | 0.96× |
+| `digest/framed/7/33/34/153` | Candidate | 13,102 | 11,943 | 0.91× | 38,658 | 37,239 | 0.96× |
+| `digest/framed/7/33/34/153` | Control | 13,102 | 11,943 | 0.91× | 38,658 | 37,239 | 0.96× |
+| `digest/three_parts/7/0/0/153` | Candidate | 22,006 | 36,896 | 1.68× | 48,102 | 63,788 | 1.33× |
+| `digest/three_parts/7/0/0/153` | Control | 22,006 | 21,187 | 0.96× | 48,102 | 47,047 | 0.98× |
+| `digest/three_parts/7/135/7/153` | Candidate | 22,036 | 36,926 | 1.68× | 48,132 | 63,818 | 1.33× |
+| `digest/three_parts/7/135/7/153` | Control | 22,036 | 21,217 | 0.96× | 48,132 | 47,077 | 0.98× |
+| `digest/three_parts/7/136/68/153` | Candidate | 22,036 | 36,926 | 1.68× | 48,132 | 63,818 | 1.33× |
+| `digest/three_parts/7/136/68/153` | Control | 22,036 | 21,217 | 0.96× | 48,132 | 47,077 | 0.98× |
+| `digest/three_parts/7/137/136/153` | Candidate | 22,036 | 36,926 | 1.68× | 48,132 | 63,818 | 1.33× |
+| `digest/three_parts/7/137/136/153` | Control | 22,036 | 21,217 | 0.96× | 48,132 | 47,077 | 0.98× |
+| `digest/three_parts/7/185/86/153` | Candidate | 22,042 | 36,932 | 1.68× | 48,138 | 63,824 | 1.33× |
+| `digest/three_parts/7/185/86/153` | Control | 22,042 | 21,223 | 0.96× | 48,138 | 47,083 | 0.98× |
+| `digest/three_parts/7/186/1/153` | Candidate | 8,662 | 8,662 | 1.00× | 34,758 | 35,554 | 1.02× |
+| `digest/three_parts/7/186/1/153` | Control | 8,662 | 8,662 | 1.00× | 34,758 | 34,522 | 0.99× |
+| `digest/three_parts/7/31/1/153` | Candidate | 22,012 | 36,902 | 1.68× | 48,108 | 63,794 | 1.33× |
+| `digest/three_parts/7/31/1/153` | Control | 22,012 | 21,193 | 0.96× | 48,108 | 47,053 | 0.98× |
+| `digest/three_parts/7/32/32/153` | Candidate | 22,012 | 36,902 | 1.68× | 48,108 | 63,794 | 1.33× |
+| `digest/three_parts/7/32/32/153` | Control | 22,012 | 21,193 | 0.96× | 48,108 | 47,053 | 0.98× |
+| `digest/three_parts/7/33/34/153` | Candidate | 17,987 | 33,696 | 1.87× | 44,083 | 60,588 | 1.37× |
+| `digest/three_parts/7/33/34/153` | Control | 17,987 | 17,987 | 1.00× | 44,083 | 43,847 | 0.99× |
+
+### Replay Dispatch
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dispatch/04030201/1/7/0` | Candidate | 47,342 | 56,923 | 1.20× | 81,270 | 87,887 | 1.08× |
+| `dispatch/04030201/1/7/0` | Control | 47,342 | 48,194 | 1.02× | 81,270 | 78,718 | 0.97× |
+| `dispatch/04030201/1/7/1` | Candidate | 21,932 | 31,473 | 1.44× | 55,860 | 62,437 | 1.12× |
+| `dispatch/04030201/1/7/1` | Control | 21,932 | 36,193 | 1.65× | 55,860 | 66,717 | 1.19× |
+| `dispatch/04030201/1/7/127` | Candidate | 47,342 | 56,923 | 1.20× | 81,270 | 87,887 | 1.08× |
+| `dispatch/04030201/1/7/127` | Control | 47,342 | 48,194 | 1.02× | 81,270 | 78,718 | 0.97× |
+| `dispatch/04030201/1/7/15` | Candidate | 47,342 | 56,923 | 1.20× | 81,270 | 87,887 | 1.08× |
+| `dispatch/04030201/1/7/15` | Control | 47,342 | 48,194 | 1.02× | 81,270 | 78,718 | 0.97× |
+| `dispatch/04030201/1/7/2` | Candidate | 30,409 | 39,953 | 1.31× | 64,337 | 70,917 | 1.10× |
+| `dispatch/04030201/1/7/2` | Control | 30,409 | 40,190 | 1.32× | 64,337 | 70,714 | 1.10× |
+| `dispatch/04030201/1/7/255` | Candidate | 47,342 | 56,923 | 1.20× | 81,270 | 87,887 | 1.08× |
+| `dispatch/04030201/1/7/255` | Control | 47,342 | 48,194 | 1.02× | 81,270 | 78,718 | 0.97× |
+| `dispatch/04030201/1/7/3` | Candidate | 38,898 | 48,479 | 1.25× | 72,826 | 79,443 | 1.09× |
+| `dispatch/04030201/1/7/3` | Control | 38,898 | 44,233 | 1.14× | 72,826 | 74,757 | 1.03× |
+| `dispatch/04030201/1/7/4` | Candidate | 47,329 | 56,581 | 1.20× | 81,257 | 87,545 | 1.08× |
+| `dispatch/04030201/1/7/4` | Control | 47,329 | 47,852 | 1.01× | 81,257 | 78,376 | 0.96× |
+| `dispatch/04030201/1/7/5` | Candidate | 47,342 | 56,923 | 1.20× | 81,270 | 87,887 | 1.08× |
+| `dispatch/04030201/1/7/5` | Control | 47,342 | 48,194 | 1.02× | 81,270 | 78,718 | 0.97× |
+| `dispatch/04030201/1/7/7` | Candidate | 47,342 | 56,923 | 1.20× | 81,270 | 87,887 | 1.08× |
+| `dispatch/04030201/1/7/7` | Control | 47,342 | 48,194 | 1.02× | 81,270 | 78,718 | 0.97× |
+| `dispatch/04030201/1/7/9` | Candidate | 21,932 | 31,473 | 1.44× | 55,860 | 62,437 | 1.12× |
+| `dispatch/04030201/1/7/9` | Control | 21,932 | 36,193 | 1.65× | 55,860 | 66,717 | 1.19× |
+| `dispatch/7f0f00070f/11/127/0` | Candidate | 38,898 | 48,442 | 1.25× | 76,086 | 81,678 | 1.07× |
+| `dispatch/7f0f00070f/11/127/0` | Control | 38,898 | 44,196 | 1.14× | 76,086 | 76,828 | 1.01× |
+| `dispatch/7f0f00070f/11/127/1` | Candidate | 55,831 | 65,412 | 1.17× | 93,019 | 98,648 | 1.06× |
+| `dispatch/7f0f00070f/11/127/1` | Control | 55,831 | 52,200 | 0.93× | 93,019 | 84,832 | 0.91× |
+| `dispatch/7f0f00070f/11/127/127` | Candidate | 55,818 | 65,070 | 1.17× | 93,006 | 98,306 | 1.06× |
+| `dispatch/7f0f00070f/11/127/127` | Control | 55,818 | 51,858 | 0.93× | 93,006 | 84,490 | 0.91× |
+| `dispatch/7f0f00070f/11/127/15` | Candidate | 22,002 | 31,504 | 1.43× | 59,190 | 64,740 | 1.09× |
+| `dispatch/7f0f00070f/11/127/15` | Control | 22,002 | 36,224 | 1.65× | 59,190 | 68,856 | 1.16× |
+| `dispatch/7f0f00070f/11/127/2` | Candidate | 55,831 | 65,412 | 1.17× | 93,019 | 98,648 | 1.06× |
+| `dispatch/7f0f00070f/11/127/2` | Control | 55,831 | 52,200 | 0.93× | 93,019 | 84,832 | 0.91× |
+| `dispatch/7f0f00070f/11/127/255` | Candidate | 55,818 | 65,070 | 1.17× | 93,006 | 98,306 | 1.06× |
+| `dispatch/7f0f00070f/11/127/255` | Control | 55,818 | 51,858 | 0.93× | 93,006 | 84,490 | 0.91× |
+| `dispatch/7f0f00070f/11/127/3` | Candidate | 55,831 | 65,412 | 1.17× | 93,019 | 98,648 | 1.06× |
+| `dispatch/7f0f00070f/11/127/3` | Control | 55,831 | 52,200 | 0.93× | 93,019 | 84,832 | 0.91× |
+| `dispatch/7f0f00070f/11/127/4` | Candidate | 55,831 | 65,412 | 1.17× | 93,019 | 98,648 | 1.06× |
+| `dispatch/7f0f00070f/11/127/4` | Control | 55,831 | 52,200 | 0.93× | 93,019 | 84,832 | 0.91× |
+| `dispatch/7f0f00070f/11/127/5` | Candidate | 55,831 | 65,412 | 1.17× | 93,019 | 98,648 | 1.06× |
+| `dispatch/7f0f00070f/11/127/5` | Control | 55,831 | 52,200 | 0.93× | 93,019 | 84,832 | 0.91× |
+| `dispatch/7f0f00070f/11/127/7` | Candidate | 30,421 | 39,962 | 1.31× | 67,609 | 73,198 | 1.08× |
+| `dispatch/7f0f00070f/11/127/7` | Control | 30,421 | 40,199 | 1.32× | 67,609 | 72,831 | 1.08× |
+| `dispatch/7f0f00070f/11/127/9` | Candidate | 55,831 | 65,412 | 1.17× | 93,019 | 98,648 | 1.06× |
+| `dispatch/7f0f00070f/11/127/9` | Control | 55,831 | 52,200 | 0.93× | 93,019 | 84,832 | 0.91× |
+
+### Replay Growth
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `growth/Rows/13/3/2/65/local` | Candidate | 16,988 | 15,384 | 0.91× | 43,968 | 42,316 | 0.96× |
+| `growth/Rows/13/3/2/65/local` | Control | 16,988 | 15,384 | 0.91× | 43,968 | 42,316 | 0.96× |
+| `growth/TwoSnapshots/13/2/1/33/reply-17-true` | Candidate | 1,055,924 | 1,402,697 | 1.33× | 1,103,220 | 1,459,725 | 1.32× |
+| `growth/TwoSnapshots/13/2/1/33/reply-17-true` | Control | 1,055,924 | 1,402,697 | 1.33× | 1,103,220 | 1,459,725 | 1.32× |
+| `growth/TwoSnapshots/17/4/3/64/local` | Candidate | 602,534 | 647,865 | 1.08× | 647,978 | 697,497 | 1.08× |
+| `growth/TwoSnapshots/17/4/3/64/local` | Control | 602,534 | 647,865 | 1.08× | 647,978 | 697,497 | 1.08× |
+
+### Replay Input bits
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `input_bits/helper/12/3/18364758544493064720` | Candidate | 37,541 | 56,227 | 1.50× | 61,629 | 82,803 | 1.34× |
+| `input_bits/helper/12/3/18364758544493064720` | Control | 37,541 | 35,888 | 0.96× | 61,629 | 59,764 | 0.97× |
+| `input_bits/helper/16/0/18364758544493064720` | Candidate | 35,132 | 56,227 | 1.60× | 59,056 | 82,791 | 1.40× |
+| `input_bits/helper/16/0/18364758544493064720` | Control | 35,132 | 35,888 | 1.02× | 59,056 | 59,752 | 1.01× |
+| `input_bits/helper/3/1/18364758544493064720` | Candidate | 37,541 | 56,227 | 1.50× | 61,581 | 82,755 | 1.34× |
+| `input_bits/helper/3/1/18364758544493064720` | Control | 37,541 | 35,888 | 0.96× | 61,581 | 59,716 | 0.97× |
+| `input_bits/helper/8/0/18364758544493064720` | Candidate | 35,132 | 32,417 | 0.92× | 59,008 | 57,653 | 0.98× |
+| `input_bits/helper/8/0/18364758544493064720` | Control | 35,132 | 35,888 | 1.02× | 59,008 | 59,704 | 1.01× |
+| `input_bits/high_word/12/3/18364758544493064720` | Candidate | 42,167 | 62,397 | 1.48× | 66,631 | 89,641 | 1.35× |
+| `input_bits/high_word/12/3/18364758544493064720` | Control | 42,167 | 43,072 | 1.02× | 66,631 | 67,756 | 1.02× |
+| `input_bits/high_word/16/0/18364758544493064720` | Candidate | 39,758 | 62,397 | 1.57× | 64,058 | 89,629 | 1.40× |
+| `input_bits/high_word/16/0/18364758544493064720` | Control | 39,758 | 43,072 | 1.08× | 64,058 | 67,744 | 1.06× |
+| `input_bits/high_word/3/1/18364758544493064720` | Candidate | 42,167 | 62,397 | 1.48× | 66,583 | 89,593 | 1.35× |
+| `input_bits/high_word/3/1/18364758544493064720` | Control | 42,167 | 43,072 | 1.02× | 66,583 | 67,708 | 1.02× |
+| `input_bits/high_word/8/0/18364758544493064720` | Candidate | 39,758 | 62,397 | 1.57× | 64,010 | 89,581 | 1.40× |
+| `input_bits/high_word/8/0/18364758544493064720` | Control | 39,758 | 43,072 | 1.08× | 64,010 | 67,696 | 1.06× |
+
+### Replay Opaque
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `opaque/contract/List/7/edit` | Candidate | 761,741 | 649,393 | 0.85× | 807,605 | 695,981 | 0.86× |
+| `opaque/contract/List/7/edit` | Control | 761,741 | 649,393 | 0.85× | 807,605 | 695,981 | 0.86× |
+| `opaque/contract/List/7/encode` | Candidate | 711,908 | 605,089 | 0.85× | 753,728 | 647,569 | 0.86× |
+| `opaque/contract/List/7/encode` | Control | 711,908 | 605,089 | 0.85× | 753,728 | 647,569 | 0.86× |
+| `opaque/contract/List/7/forward` | Candidate | 22,241 | 59,695 | 2.68× | 46,201 | 88,435 | 1.91× |
+| `opaque/contract/List/7/forward` | Control | 22,241 | 54,975 | 2.47× | 46,201 | 83,115 | 1.80× |
+| `opaque/contract/List/7/iterate` | Candidate | 777,063 | 680,183 | 0.88× | 819,403 | 721,467 | 0.88× |
+| `opaque/contract/List/7/iterate` | Control | 777,063 | 680,183 | 0.88× | 819,403 | 721,467 | 0.88× |
+| `opaque/contract/List/7/memo` | Candidate | 763,192 | 643,811 | 0.84× | 809,260 | 690,107 | 0.85× |
+| `opaque/contract/List/7/memo` | Control | 763,192 | 643,811 | 0.84× | 809,260 | 690,107 | 0.85× |
+| `opaque/contract/List/7/project` | Candidate | 738,592 | 621,470 | 0.84× | 782,372 | 665,446 | 0.85× |
+| `opaque/contract/List/7/project` | Control | 738,592 | 621,470 | 0.84× | 782,372 | 665,446 | 0.85× |
+| `opaque/contract/List/7/two_reads` | Candidate | 755,974 | 638,200 | 0.84× | 801,334 | 683,204 | 0.85× |
+| `opaque/contract/List/7/two_reads` | Control | 755,974 | 638,200 | 0.84× | 801,334 | 683,204 | 0.85× |
+| `opaque/contract/List/7/validate` | Candidate | 711,908 | 605,089 | 0.85× | 753,728 | 647,569 | 0.86× |
+| `opaque/contract/List/7/validate` | Control | 711,908 | 605,089 | 0.85× | 753,728 | 647,569 | 0.86× |
+| `opaque/failed/List/7/encode` | Candidate | 8,169 | 19,524 | 2.39× | 49,989 | 62,004 | 1.24× |
+| `opaque/failed/List/7/encode` | Control | 8,169 | 19,524 | 2.39× | 49,989 | 62,004 | 1.24× |
+| `opaque/failed/List/7/project` | Candidate | 7,615 | 18,985 | 2.49× | 51,395 | 62,961 | 1.23× |
+| `opaque/failed/List/7/project` | Control | 7,615 | 18,985 | 2.49× | 51,395 | 62,961 | 1.23× |
+| `opaque/identity/List/7/edit` | Candidate | 204,113 | 44,928 | 0.22× | 263,909 | 80,476 | 0.30× |
+| `opaque/identity/List/7/edit` | Control | 204,113 | 44,928 | 0.22× | 263,909 | 80,476 | 0.30× |
+| `opaque/identity/List/7/encode` | Candidate | 180,619 | 5,425 | 0.03× | 231,415 | 37,281 | 0.16× |
+| `opaque/identity/List/7/encode` | Control | 180,619 | 5,425 | 0.03× | 231,415 | 37,281 | 0.16× |
+| `opaque/identity/List/7/forward` | Candidate | 12,116 | 4,970 | 0.41× | 44,388 | 36,278 | 0.82× |
+| `opaque/identity/List/7/forward` | Control | 12,116 | 4,970 | 0.41× | 44,388 | 36,278 | 0.82× |
+| `opaque/identity/List/7/iterate` | Candidate | 216,228 | 5,136 | 0.02× | 269,080 | 37,156 | 0.14× |
+| `opaque/identity/List/7/iterate` | Control | 216,228 | 5,136 | 0.02× | 269,080 | 37,156 | 0.14× |
+| `opaque/identity/List/7/memo` | Candidate | 196,746 | 54,411 | 0.28× | 251,418 | 90,539 | 0.36× |
+| `opaque/identity/List/7/memo` | Control | 196,746 | 54,411 | 0.28× | 251,418 | 90,539 | 0.36× |
+| `opaque/identity/List/7/project` | Candidate | 195,148 | 28,005 | 0.14× | 248,792 | 61,977 | 0.25× |
+| `opaque/identity/List/7/project` | Control | 195,148 | 28,005 | 0.14× | 248,792 | 61,977 | 0.25× |
+| `opaque/identity/List/7/two_reads` | Candidate | 198,904 | 51,434 | 0.26× | 254,240 | 87,150 | 0.34× |
+| `opaque/identity/List/7/two_reads` | Control | 198,904 | 51,434 | 0.26× | 254,240 | 87,150 | 0.34× |
+| `opaque/identity/List/7/validate` | Candidate | 180,619 | 5,425 | 0.03× | 231,415 | 37,281 | 0.16× |
+| `opaque/identity/List/7/validate` | Control | 180,619 | 5,425 | 0.03× | 231,415 | 37,281 | 0.16× |
+
+### Replay Packing
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Hash/11/65/9` | Candidate | 2,996,161 | 4,950,582 | 1.65× | 3,058,225 | 5,033,294 | 1.65× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Hash/11/65/9` | Control | 2,996,161 | 4,766,842 | 1.59× | 3,058,225 | 4,848,306 | 1.59× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Hash/5/65/9` | Candidate | 1,410,578 | 2,322,491 | 1.65× | 1,472,642 | 2,405,203 | 1.63× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Hash/5/65/9` | Control | 1,410,578 | 2,238,970 | 1.59× | 1,472,642 | 2,320,434 | 1.58× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Return/11/65/9` | Candidate | 3,006,997 | 4,939,612 | 1.64× | 3,069,969 | 5,021,640 | 1.64× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Return/11/65/9` | Control | 3,006,997 | 4,755,871 | 1.58× | 3,069,969 | 4,836,523 | 1.58× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Return/5/65/9` | Candidate | 1,419,906 | 2,309,762 | 1.63× | 1,482,878 | 2,391,790 | 1.61× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Return/5/65/9` | Control | 1,419,906 | 2,226,239 | 1.57× | 1,482,878 | 2,306,891 | 1.56× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Snapshot/11/65/9` | Candidate | 6,123,900 | 5,227,787 | 0.85× | 6,189,580 | 5,338,551 | 0.86× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Snapshot/11/65/9` | Control | 6,123,900 | 5,042,304 | 0.82× | 6,189,580 | 5,151,668 | 0.83× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Snapshot/5/65/9` | Candidate | 2,871,283 | 2,589,573 | 0.90× | 2,936,963 | 2,700,337 | 0.92× |
+| `packing/tails4/id0/nestedtrue/separatetrue/remotefalse/Snapshot/5/65/9` | Control | 2,871,283 | 2,504,808 | 0.87× | 2,936,963 | 2,614,172 | 0.89× |
+
+### Replay Projection
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `projection/contract/FixedGroups/3/edit` | Candidate | 538,510 | 530,134 | 0.98× | 589,122 | 593,618 | 1.01× |
+| `projection/contract/FixedGroups/3/edit` | Control | 538,510 | 530,134 | 0.98× | 589,122 | 593,618 | 1.01× |
+| `projection/contract/FixedGroups/3/encode` | Candidate | 482,205 | 454,774 | 0.94× | 528,565 | 510,938 | 0.97× |
+| `projection/contract/FixedGroups/3/encode` | Control | 482,205 | 454,774 | 0.94× | 528,565 | 510,938 | 0.97× |
+| `projection/contract/FixedGroups/3/forward` | Candidate | 21,559 | 59,011 | 2.74× | 45,519 | 87,751 | 1.93× |
+| `projection/contract/FixedGroups/3/forward` | Control | 21,559 | 54,291 | 2.52× | 45,519 | 82,431 | 1.81× |
+| `projection/contract/FixedGroups/3/iterate` | Candidate | 540,774 | 495,634 | 0.92× | 589,166 | 553,750 | 0.94× |
+| `projection/contract/FixedGroups/3/iterate` | Control | 540,774 | 495,634 | 0.92× | 589,166 | 553,750 | 0.94× |
+| `projection/contract/FixedGroups/3/memo` | Candidate | 546,829 | 524,943 | 0.96× | 598,129 | 588,147 | 0.98× |
+| `projection/contract/FixedGroups/3/memo` | Control | 546,829 | 524,943 | 0.96× | 598,129 | 588,147 | 0.98× |
+| `projection/contract/FixedGroups/3/project` | Candidate | 515,751 | 496,120 | 0.96× | 564,279 | 556,252 | 0.99× |
+| `projection/contract/FixedGroups/3/project` | Control | 515,751 | 496,120 | 0.96× | 564,279 | 556,252 | 0.99× |
+| `projection/contract/FixedGroups/3/two_reads` | Candidate | 533,133 | 519,333 | 0.97× | 583,113 | 581,245 | 1.00× |
+| `projection/contract/FixedGroups/3/two_reads` | Control | 533,133 | 519,333 | 0.97× | 583,113 | 581,245 | 1.00× |
+| `projection/contract/FixedGroups/3/validate` | Candidate | 482,205 | 454,774 | 0.94× | 528,565 | 510,938 | 0.97× |
+| `projection/contract/FixedGroups/3/validate` | Control | 482,205 | 454,774 | 0.94× | 528,565 | 510,938 | 0.97× |
+| `projection/contract/FixedRows/2/edit` | Candidate | 404,154 | 389,433 | 0.96× | 455,378 | 442,565 | 0.97× |
+| `projection/contract/FixedRows/2/edit` | Control | 404,154 | 389,433 | 0.96× | 455,378 | 442,565 | 0.97× |
+| `projection/contract/FixedRows/2/encode` | Candidate | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× |
+| `projection/contract/FixedRows/2/encode` | Control | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× |
+| `projection/contract/FixedRows/2/forward` | Candidate | 21,476 | 58,927 | 2.74× | 45,436 | 87,667 | 1.93× |
+| `projection/contract/FixedRows/2/forward` | Control | 21,476 | 54,207 | 2.52× | 45,436 | 82,347 | 1.81× |
+| `projection/contract/FixedRows/2/iterate` | Candidate | 383,666 | 355,692 | 0.93× | 432,058 | 403,932 | 0.93× |
+| `projection/contract/FixedRows/2/iterate` | Control | 383,666 | 355,692 | 0.93× | 432,058 | 403,932 | 0.93× |
+| `projection/contract/FixedRows/2/memo` | Candidate | 406,059 | 384,305 | 0.95× | 457,359 | 437,249 | 0.96× |
+| `projection/contract/FixedRows/2/memo` | Control | 406,059 | 384,305 | 0.95× | 457,359 | 437,249 | 0.96× |
+| `projection/contract/FixedRows/2/project` | Candidate | 381,443 | 361,949 | 0.95× | 430,583 | 412,445 | 0.96× |
+| `projection/contract/FixedRows/2/project` | Control | 381,443 | 361,949 | 0.95× | 430,583 | 412,445 | 0.96× |
+| `projection/contract/FixedRows/2/two_reads` | Candidate | 398,825 | 378,679 | 0.95× | 449,417 | 430,331 | 0.96× |
+| `projection/contract/FixedRows/2/two_reads` | Control | 398,825 | 378,679 | 0.95× | 449,417 | 430,331 | 0.96× |
+| `projection/contract/FixedRows/2/validate` | Candidate | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× |
+| `projection/contract/FixedRows/2/validate` | Control | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× |
+| `projection/failed/FixedGroups/3/encode` | Candidate | 7,873 | 19,253 | 2.45× | 54,233 | 75,417 | 1.39× |
+| `projection/failed/FixedGroups/3/encode` | Control | 7,873 | 19,253 | 2.45× | 54,233 | 75,417 | 1.39× |
+| `projection/failed/FixedGroups/3/project` | Candidate | 7,615 | 19,027 | 2.50× | 56,143 | 79,159 | 1.41× |
+| `projection/failed/FixedGroups/3/project` | Control | 7,615 | 19,027 | 2.50× | 56,143 | 79,159 | 1.41× |
+| `projection/failed/FixedRows/2/encode` | Candidate | 7,837 | 19,210 | 2.45× | 54,197 | 66,586 | 1.23× |
+| `projection/failed/FixedRows/2/encode` | Control | 7,837 | 19,210 | 2.45× | 54,197 | 66,586 | 1.23× |
+| `projection/failed/FixedRows/2/project` | Candidate | 7,615 | 19,015 | 2.50× | 56,755 | 69,511 | 1.22× |
+| `projection/failed/FixedRows/2/project` | Control | 7,615 | 19,015 | 2.50× | 56,755 | 69,511 | 1.22× |
+| `projection/identity/FixedGroups/3/edit` | Candidate | 108,800 | 44,247 | 0.41× | 147,828 | 73,735 | 0.50× |
+| `projection/identity/FixedGroups/3/edit` | Control | 108,800 | 44,247 | 0.41× | 147,828 | 73,735 | 0.50× |
+| `projection/identity/FixedGroups/3/encode` | Candidate | 92,916 | 4,745 | 0.05× | 128,144 | 30,529 | 0.24× |
+| `projection/identity/FixedGroups/3/encode` | Control | 92,916 | 4,745 | 0.05× | 128,144 | 30,529 | 0.24× |
+| `projection/identity/FixedGroups/3/forward` | Candidate | 11,438 | 4,292 | 0.38× | 37,638 | 29,528 | 0.78× |
+| `projection/identity/FixedGroups/3/forward` | Control | 11,438 | 4,292 | 0.38× | 37,638 | 29,528 | 0.78× |
+| `projection/identity/FixedGroups/3/iterate` | Candidate | 108,399 | 4,843 | 0.04× | 144,595 | 30,779 | 0.21× |
+| `projection/identity/FixedGroups/3/iterate` | Control | 108,399 | 4,843 | 0.04× | 144,595 | 30,779 | 0.21× |
+| `projection/identity/FixedGroups/3/memo` | Candidate | 101,819 | 54,118 | 0.53× | 138,683 | 84,210 | 0.61× |
+| `projection/identity/FixedGroups/3/memo` | Control | 101,819 | 54,118 | 0.53× | 138,683 | 84,210 | 0.61× |
+| `projection/identity/FixedGroups/3/project` | Candidate | 100,221 | 27,712 | 0.28× | 136,649 | 55,624 | 0.41× |
+| `projection/identity/FixedGroups/3/project` | Control | 100,221 | 27,712 | 0.28× | 136,649 | 55,624 | 0.41× |
+| `projection/identity/FixedGroups/3/two_reads` | Candidate | 103,977 | 51,140 | 0.49× | 141,185 | 80,808 | 0.57× |
+| `projection/identity/FixedGroups/3/two_reads` | Control | 103,977 | 51,140 | 0.49× | 141,185 | 80,808 | 0.57× |
+| `projection/identity/FixedGroups/3/validate` | Candidate | 92,916 | 4,745 | 0.05× | 128,144 | 30,529 | 0.24× |
+| `projection/identity/FixedGroups/3/validate` | Control | 92,916 | 4,745 | 0.05× | 128,144 | 30,529 | 0.24× |
+| `projection/identity/FixedRows/2/edit` | Candidate | 88,720 | 44,164 | 0.50× | 124,760 | 74,312 | 0.60× |
+| `projection/identity/FixedRows/2/edit` | Control | 88,720 | 44,164 | 0.50× | 124,760 | 74,312 | 0.60× |
+| `projection/identity/FixedRows/2/encode` | Candidate | 72,836 | 4,662 | 0.06× | 106,348 | 31,118 | 0.29× |
+| `projection/identity/FixedRows/2/encode` | Control | 72,836 | 4,662 | 0.06× | 106,348 | 31,118 | 0.29× |
+| `projection/identity/FixedRows/2/forward` | Candidate | 11,355 | 4,209 | 0.37× | 38,203 | 30,117 | 0.79× |
+| `projection/identity/FixedRows/2/forward` | Control | 11,355 | 4,209 | 0.37× | 38,203 | 30,117 | 0.79× |
+| `projection/identity/FixedRows/2/iterate` | Candidate | 83,237 | 4,807 | 0.06× | 117,421 | 31,415 | 0.27× |
+| `projection/identity/FixedRows/2/iterate` | Control | 83,237 | 4,807 | 0.06× | 117,421 | 31,415 | 0.27× |
+| `projection/identity/FixedRows/2/memo` | Candidate | 81,807 | 54,096 | 0.66× | 116,531 | 84,824 | 0.73× |
+| `projection/identity/FixedRows/2/memo` | Control | 81,807 | 54,096 | 0.66× | 116,531 | 84,824 | 0.73× |
+| `projection/identity/FixedRows/2/project` | Candidate | 80,187 | 27,675 | 0.35× | 114,475 | 56,247 | 0.49× |
+| `projection/identity/FixedRows/2/project` | Control | 80,187 | 27,675 | 0.35× | 114,475 | 56,247 | 0.49× |
+| `projection/identity/FixedRows/2/two_reads` | Candidate | 83,943 | 51,104 | 0.61× | 118,739 | 81,420 | 0.69× |
+| `projection/identity/FixedRows/2/two_reads` | Control | 83,943 | 51,104 | 0.61× | 118,739 | 81,420 | 0.69× |
+| `projection/identity/FixedRows/2/validate` | Candidate | 72,836 | 4,662 | 0.06× | 106,348 | 31,118 | 0.29× |
+| `projection/identity/FixedRows/2/validate` | Control | 72,836 | 4,662 | 0.06× | 106,348 | 31,118 | 0.29× |
+| `projection/invalid/FixedGroups/3/0/encode` | Candidate | 391,893 | 355,805 | 0.91× | 438,253 | 411,969 | 0.94× |
+| `projection/invalid/FixedGroups/3/0/encode` | Control | 391,893 | 355,805 | 0.91× | 438,253 | 411,969 | 0.94× |
+| `projection/invalid/FixedGroups/3/0/project` | Candidate | 414,270 | 355,836 | 0.86× | 462,798 | 415,968 | 0.90× |
+| `projection/invalid/FixedGroups/3/0/project` | Control | 414,270 | 355,836 | 0.86× | 462,798 | 415,968 | 0.90× |
+| `projection/invalid/FixedGroups/3/1/encode` | Candidate | 387,804 | 359,798 | 0.93× | 434,164 | 415,962 | 0.96× |
+| `projection/invalid/FixedGroups/3/1/encode` | Control | 387,804 | 359,798 | 0.93× | 434,164 | 415,962 | 0.96× |
+| `projection/invalid/FixedGroups/3/1/project` | Candidate | 410,181 | 359,829 | 0.88× | 458,709 | 419,961 | 0.92× |
+| `projection/invalid/FixedGroups/3/1/project` | Control | 410,181 | 359,829 | 0.88× | 458,709 | 419,961 | 0.92× |
+| `projection/invalid/FixedGroups/3/2/encode` | Candidate | 469,756 | 436,524 | 0.93× | 516,116 | 492,688 | 0.95× |
+| `projection/invalid/FixedGroups/3/2/encode` | Control | 469,756 | 436,524 | 0.93× | 516,116 | 492,688 | 0.95× |
+| `projection/invalid/FixedGroups/3/2/project` | Candidate | 492,133 | 436,555 | 0.89× | 540,661 | 496,687 | 0.92× |
+| `projection/invalid/FixedGroups/3/2/project` | Control | 492,133 | 436,555 | 0.89× | 540,661 | 496,687 | 0.92× |
+| `projection/invalid/FixedGroups/3/3/encode` | Candidate | 415,714 | 385,130 | 0.93× | 462,074 | 441,294 | 0.96× |
+| `projection/invalid/FixedGroups/3/3/encode` | Control | 415,714 | 385,130 | 0.93× | 462,074 | 441,294 | 0.96× |
+| `projection/invalid/FixedGroups/3/3/project` | Candidate | 438,091 | 385,161 | 0.88× | 486,619 | 445,293 | 0.92× |
+| `projection/invalid/FixedGroups/3/3/project` | Control | 438,091 | 385,161 | 0.88× | 486,619 | 445,293 | 0.92× |
+| `projection/invalid/FixedGroups/3/4/encode` | Candidate | 369,465 | 380,317 | 1.03× | 415,825 | 436,481 | 1.05× |
+| `projection/invalid/FixedGroups/3/4/encode` | Control | 369,465 | 380,317 | 1.03× | 415,825 | 436,481 | 1.05× |
+| `projection/invalid/FixedGroups/3/4/project` | Candidate | 391,842 | 380,348 | 0.97× | 440,370 | 440,480 | 1.00× |
+| `projection/invalid/FixedGroups/3/4/project` | Control | 391,842 | 380,348 | 0.97× | 440,370 | 440,480 | 1.00× |
+| `projection/invalid/FixedGroups/3/5/encode` | Candidate | 440,974 | 401,184 | 0.91× | 487,334 | 457,348 | 0.94× |
+| `projection/invalid/FixedGroups/3/5/encode` | Control | 440,974 | 401,184 | 0.91× | 487,334 | 457,348 | 0.94× |
+| `projection/invalid/FixedGroups/3/5/project` | Candidate | 463,351 | 401,215 | 0.87× | 511,879 | 461,347 | 0.90× |
+| `projection/invalid/FixedGroups/3/5/project` | Control | 463,351 | 401,215 | 0.87× | 511,879 | 461,347 | 0.90× |
+| `projection/invalid/FixedGroups/3/6/encode` | Candidate | 23,694 | 50,834 | 2.15× | 70,054 | 106,998 | 1.53× |
+| `projection/invalid/FixedGroups/3/6/encode` | Control | 23,694 | 50,834 | 2.15× | 70,054 | 106,998 | 1.53× |
+| `projection/invalid/FixedGroups/3/6/project` | Candidate | 23,694 | 50,865 | 2.15× | 72,222 | 110,997 | 1.54× |
+| `projection/invalid/FixedGroups/3/6/project` | Control | 23,694 | 50,865 | 2.15× | 72,222 | 110,997 | 1.54× |
+| `projection/invalid/FixedGroups/3/7/encode` | Candidate | 19,391 | 40,503 | 2.09× | 65,751 | 96,667 | 1.47× |
+| `projection/invalid/FixedGroups/3/7/encode` | Control | 19,391 | 40,503 | 2.09× | 65,751 | 96,667 | 1.47× |
+| `projection/invalid/FixedGroups/3/7/project` | Candidate | 19,391 | 40,533 | 2.09× | 67,919 | 100,665 | 1.48× |
+| `projection/invalid/FixedGroups/3/7/project` | Control | 19,391 | 40,533 | 2.09× | 67,919 | 100,665 | 1.48× |
+| `projection/invalid/FixedRows/2/0/encode` | Candidate | 257,575 | 234,492 | 0.91× | 303,935 | 281,868 | 0.93× |
+| `projection/invalid/FixedRows/2/0/encode` | Control | 257,575 | 234,492 | 0.91× | 303,935 | 281,868 | 0.93× |
+| `projection/invalid/FixedRows/2/0/project` | Candidate | 273,484 | 234,517 | 0.86× | 322,624 | 285,013 | 0.88× |
+| `projection/invalid/FixedRows/2/0/project` | Control | 273,484 | 234,517 | 0.86× | 322,624 | 285,013 | 0.88× |
+| `projection/invalid/FixedRows/2/1/encode` | Candidate | 253,486 | 230,403 | 0.91× | 299,846 | 277,779 | 0.93× |
+| `projection/invalid/FixedRows/2/1/encode` | Control | 253,486 | 230,403 | 0.91× | 299,846 | 277,779 | 0.93× |
+| `projection/invalid/FixedRows/2/1/project` | Candidate | 269,395 | 230,428 | 0.86× | 318,535 | 280,924 | 0.88× |
+| `projection/invalid/FixedRows/2/1/project` | Control | 269,395 | 230,428 | 0.86× | 318,535 | 280,924 | 0.88× |
+| `projection/invalid/FixedRows/2/2/encode` | Candidate | 335,439 | 311,218 | 0.93× | 381,799 | 358,594 | 0.94× |
+| `projection/invalid/FixedRows/2/2/encode` | Control | 335,439 | 311,218 | 0.93× | 381,799 | 358,594 | 0.94× |
+| `projection/invalid/FixedRows/2/2/project` | Candidate | 351,348 | 311,243 | 0.89× | 400,488 | 361,739 | 0.90× |
+| `projection/invalid/FixedRows/2/2/project` | Control | 351,348 | 311,243 | 0.89× | 400,488 | 361,739 | 0.90× |
+| `projection/invalid/FixedRows/2/3/encode` | Candidate | 281,396 | 259,824 | 0.92× | 327,756 | 307,200 | 0.94× |
+| `projection/invalid/FixedRows/2/3/encode` | Control | 281,396 | 259,824 | 0.92× | 327,756 | 307,200 | 0.94× |
+| `projection/invalid/FixedRows/2/3/project` | Candidate | 297,305 | 259,849 | 0.87× | 346,445 | 310,345 | 0.90× |
+| `projection/invalid/FixedRows/2/3/project` | Control | 297,305 | 259,849 | 0.87× | 346,445 | 310,345 | 0.90× |
+| `projection/invalid/FixedRows/2/4/encode` | Candidate | 235,147 | 255,011 | 1.08× | 281,507 | 302,387 | 1.07× |
+| `projection/invalid/FixedRows/2/4/encode` | Control | 235,147 | 255,011 | 1.08× | 281,507 | 302,387 | 1.07× |
+| `projection/invalid/FixedRows/2/4/project` | Candidate | 251,056 | 255,036 | 1.02× | 300,196 | 305,532 | 1.02× |
+| `projection/invalid/FixedRows/2/4/project` | Control | 251,056 | 255,036 | 1.02× | 300,196 | 305,532 | 1.02× |
+| `projection/invalid/FixedRows/2/5/encode` | Candidate | 306,656 | 275,878 | 0.90× | 353,016 | 323,254 | 0.92× |
+| `projection/invalid/FixedRows/2/5/encode` | Control | 306,656 | 275,878 | 0.90× | 353,016 | 323,254 | 0.92× |
+| `projection/invalid/FixedRows/2/5/project` | Candidate | 322,565 | 275,903 | 0.86× | 371,705 | 326,399 | 0.88× |
+| `projection/invalid/FixedRows/2/5/project` | Control | 322,565 | 275,903 | 0.86× | 371,705 | 326,399 | 0.88× |
+| `projection/invalid/FixedRows/2/6/encode` | Candidate | 23,658 | 50,850 | 2.15× | 70,018 | 98,226 | 1.40× |
+| `projection/invalid/FixedRows/2/6/encode` | Control | 23,658 | 50,850 | 2.15× | 70,018 | 98,226 | 1.40× |
+| `projection/invalid/FixedRows/2/6/project` | Candidate | 23,658 | 50,875 | 2.15× | 72,798 | 101,371 | 1.39× |
+| `projection/invalid/FixedRows/2/6/project` | Control | 23,658 | 50,875 | 2.15× | 72,798 | 101,371 | 1.39× |
+| `projection/invalid/FixedRows/2/7/encode` | Candidate | 19,391 | 40,497 | 2.09× | 65,751 | 87,873 | 1.34× |
+| `projection/invalid/FixedRows/2/7/encode` | Control | 19,391 | 40,497 | 2.09× | 65,751 | 87,873 | 1.34× |
+| `projection/invalid/FixedRows/2/7/project` | Candidate | 19,391 | 40,521 | 2.09× | 68,531 | 91,017 | 1.33× |
+| `projection/invalid/FixedRows/2/7/project` | Control | 19,391 | 40,521 | 2.09× | 68,531 | 91,017 | 1.33× |
+| `projection/invalid/List/7/0/encode` | Candidate | 633,193 | 126,977 | 0.20× | 675,013 | 169,457 | 0.25× |
+| `projection/invalid/List/7/0/encode` | Control | 633,193 | 126,977 | 0.20× | 675,013 | 169,457 | 0.25× |
+| `projection/invalid/List/7/0/project` | Candidate | 642,621 | 126,990 | 0.20× | 686,401 | 170,966 | 0.25× |
+| `projection/invalid/List/7/0/project` | Control | 642,621 | 126,990 | 0.20× | 686,401 | 170,966 | 0.25× |
+| `projection/invalid/List/7/1/encode` | Candidate | 629,104 | 122,888 | 0.20× | 670,924 | 165,368 | 0.25× |
+| `projection/invalid/List/7/1/encode` | Control | 629,104 | 122,888 | 0.20× | 670,924 | 165,368 | 0.25× |
+| `projection/invalid/List/7/1/project` | Candidate | 638,532 | 122,901 | 0.19× | 682,312 | 166,877 | 0.24× |
+| `projection/invalid/List/7/1/project` | Control | 638,532 | 122,901 | 0.19× | 682,312 | 166,877 | 0.24× |
+| `projection/invalid/List/7/2/encode` | Candidate | 699,068 | 161,579 | 0.23× | 740,888 | 204,059 | 0.28× |
+| `projection/invalid/List/7/2/encode` | Control | 699,068 | 161,579 | 0.23× | 740,888 | 204,059 | 0.28× |
+| `projection/invalid/List/7/2/project` | Candidate | 708,496 | 161,591 | 0.23× | 752,276 | 205,567 | 0.27× |
+| `projection/invalid/List/7/2/project` | Control | 708,496 | 161,591 | 0.23× | 752,276 | 205,567 | 0.27× |
+| `projection/invalid/List/7/3/encode` | Candidate | 657,014 | 61,111 | 0.09× | 698,834 | 103,591 | 0.15× |
+| `projection/invalid/List/7/3/encode` | Control | 657,014 | 61,111 | 0.09× | 698,834 | 103,591 | 0.15× |
+| `projection/invalid/List/7/3/project` | Candidate | 666,442 | 61,123 | 0.09× | 710,222 | 105,099 | 0.15× |
+| `projection/invalid/List/7/3/project` | Control | 666,442 | 61,123 | 0.09× | 710,222 | 105,099 | 0.15× |
+| `projection/invalid/List/7/4/encode` | Candidate | 610,765 | 122,888 | 0.20× | 652,585 | 165,368 | 0.25× |
+| `projection/invalid/List/7/4/encode` | Control | 610,765 | 122,888 | 0.20× | 652,585 | 165,368 | 0.25× |
+| `projection/invalid/List/7/4/project` | Candidate | 620,193 | 122,901 | 0.20× | 663,973 | 166,877 | 0.25× |
+| `projection/invalid/List/7/4/project` | Control | 620,193 | 122,901 | 0.20× | 663,973 | 166,877 | 0.25× |
+| `projection/invalid/List/7/5/encode` | Candidate | 682,274 | 147,094 | 0.22× | 724,094 | 189,574 | 0.26× |
+| `projection/invalid/List/7/5/encode` | Control | 682,274 | 147,094 | 0.22× | 724,094 | 189,574 | 0.26× |
+| `projection/invalid/List/7/5/project` | Candidate | 691,702 | 147,107 | 0.21× | 735,482 | 191,083 | 0.26× |
+| `projection/invalid/List/7/5/project` | Control | 691,702 | 147,107 | 0.21× | 735,482 | 191,083 | 0.26× |
+| `projection/invalid/List/7/6/encode` | Candidate | 23,991 | 51,165 | 2.13× | 65,811 | 93,645 | 1.42× |
+| `projection/invalid/List/7/6/encode` | Control | 23,991 | 51,165 | 2.13× | 65,811 | 93,645 | 1.42× |
+| `projection/invalid/List/7/6/project` | Candidate | 23,991 | 51,177 | 2.13× | 67,771 | 95,153 | 1.40× |
+| `projection/invalid/List/7/6/project` | Control | 23,991 | 51,177 | 2.13× | 67,771 | 95,153 | 1.40× |
+| `projection/invalid/List/7/7/encode` | Candidate | 19,391 | 40,478 | 2.09× | 61,211 | 82,958 | 1.36× |
+| `projection/invalid/List/7/7/encode` | Control | 19,391 | 40,478 | 2.09× | 61,211 | 82,958 | 1.36× |
+| `projection/invalid/List/7/7/project` | Candidate | 19,391 | 40,491 | 2.09× | 63,171 | 84,467 | 1.34× |
+| `projection/invalid/List/7/7/project` | Control | 19,391 | 40,491 | 2.09× | 63,171 | 84,467 | 1.34× |
+
+### Replay Ragged
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ragged/table11/step7/reorderedtrue/remotefalse/shortfalse/Hash/9/17` | Candidate | 1,000,321 | 706,991 | 0.71× | 1,044,849 | 768,267 | 0.74× |
+| `ragged/table11/step7/reorderedtrue/remotefalse/shortfalse/Hash/9/17` | Control | 1,000,321 | 701,760 | 0.70× | 1,044,849 | 763,196 | 0.73× |
+| `ragged/table11/step7/reorderedtrue/remotefalse/shortfalse/Return/9/17` | Candidate | 1,009,137 | 693,480 | 0.69× | 1,054,573 | 754,072 | 0.72× |
+| `ragged/table11/step7/reorderedtrue/remotefalse/shortfalse/Return/9/17` | Control | 1,009,137 | 690,346 | 0.68× | 1,054,573 | 750,526 | 0.71× |
+| `ragged/table13/step3/reorderedtrue/remotetrue/shortfalse/Hash/7/1` | Candidate | 812,409 | 1,039,317 | 1.28× | 856,001 | 1,096,253 | 1.28× |
+| `ragged/table13/step3/reorderedtrue/remotetrue/shortfalse/Hash/7/1` | Control | 812,409 | 1,039,317 | 1.28× | 856,001 | 1,096,253 | 1.28× |
+| `ragged/table13/step3/reorderedtrue/remotetrue/shortfalse/Return/7/1` | Candidate | 821,109 | 1,025,675 | 1.25× | 865,609 | 1,081,915 | 1.25× |
+| `ragged/table13/step3/reorderedtrue/remotetrue/shortfalse/Return/7/1` | Control | 821,109 | 1,025,675 | 1.25× | 865,609 | 1,081,915 | 1.25× |
+
+### Replay Recursion
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `recursion/mutual/0/7` | Candidate | 7,174 | 12,874 | 1.79× | 29,798 | 37,914 | 1.27× |
+| `recursion/mutual/0/7` | Control | 7,174 | 16,164 | 2.25× | 29,798 | 41,208 | 1.38× |
+| `recursion/mutual/1/7` | Candidate | 19,310 | 23,202 | 1.20× | 41,934 | 48,242 | 1.15× |
+| `recursion/mutual/1/7` | Control | 19,310 | 37,071 | 1.92× | 41,934 | 62,115 | 1.48× |
+| `recursion/mutual/19/7` | Candidate | 237,758 | 209,106 | 0.88× | 260,382 | 234,146 | 0.90× |
+| `recursion/mutual/19/7` | Control | 237,758 | 413,397 | 1.74× | 260,382 | 438,441 | 1.68× |
+| `recursion/mutual/7/7` | Candidate | 92,126 | 85,170 | 0.92× | 114,750 | 110,210 | 0.96× |
+| `recursion/mutual/7/7` | Control | 92,126 | 162,513 | 1.76× | 114,750 | 187,557 | 1.63× |
+| `recursion/unwind/0/7` | Candidate | 7,174 | 16,259 | 2.27× | 29,962 | 41,007 | 1.37× |
+| `recursion/unwind/0/7` | Control | 7,174 | 16,164 | 2.25× | 29,962 | 41,208 | 1.38× |
+| `recursion/unwind/1/7` | Candidate | 21,139 | 34,416 | 1.63× | 43,927 | 59,164 | 1.35× |
+| `recursion/unwind/1/7` | Control | 21,139 | 37,071 | 1.75× | 43,927 | 62,115 | 1.41× |
+| `recursion/unwind/19/7` | Candidate | 272,509 | 361,242 | 1.33× | 295,297 | 385,990 | 1.31× |
+| `recursion/unwind/19/7` | Control | 272,509 | 413,397 | 1.52× | 295,297 | 438,441 | 1.48× |
+| `recursion/unwind/7/7` | Candidate | 104,929 | 143,358 | 1.37× | 127,717 | 168,106 | 1.32× |
+| `recursion/unwind/7/7` | Control | 104,929 | 162,513 | 1.55× | 127,717 | 187,557 | 1.47× |
+
+### Replay Reduction
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `reduction/helper/1/0/29` | Candidate | 19,096 | 46,986 | 2.46× | 42,012 | 73,714 | 1.75× |
+| `reduction/helper/1/0/29` | Control | 19,096 | 51,706 | 2.71× | 42,012 | 79,022 | 1.88× |
+| `reduction/helper/1/1/29` | Candidate | 19,096 | 46,986 | 2.46× | 42,012 | 73,714 | 1.75× |
+| `reduction/helper/1/1/29` | Control | 19,096 | 51,706 | 2.71× | 42,012 | 79,022 | 1.88× |
+| `reduction/helper/1/17/29` | Candidate | 19,096 | 46,986 | 2.46× | 42,012 | 73,714 | 1.75× |
+| `reduction/helper/1/17/29` | Control | 19,096 | 51,706 | 2.71× | 42,012 | 79,022 | 1.88× |
+| `reduction/helper/1/64/29` | Candidate | 19,096 | 46,986 | 2.46× | 42,012 | 73,714 | 1.75× |
+| `reduction/helper/1/64/29` | Control | 19,096 | 51,706 | 2.71× | 42,012 | 79,022 | 1.88× |
+| `reduction/helper/3/0/29` | Candidate | 34,182 | 88,330 | 2.58× | 58,294 | 118,150 | 2.03× |
+| `reduction/helper/3/0/29` | Control | 34,182 | 93,090 | 2.72× | 58,294 | 123,370 | 2.12× |
+| `reduction/helper/3/1/29` | Candidate | 34,182 | 88,330 | 2.58× | 58,294 | 118,150 | 2.03× |
+| `reduction/helper/3/1/29` | Control | 34,182 | 93,090 | 2.72× | 58,294 | 123,370 | 2.12× |
+| `reduction/helper/3/17/29` | Candidate | 34,182 | 88,330 | 2.58× | 58,294 | 118,150 | 2.03× |
+| `reduction/helper/3/17/29` | Control | 34,182 | 93,090 | 2.72× | 58,294 | 123,370 | 2.12× |
+| `reduction/helper/3/64/29` | Candidate | 34,182 | 88,330 | 2.58× | 58,294 | 118,150 | 2.03× |
+| `reduction/helper/3/64/29` | Control | 34,182 | 93,090 | 2.72× | 58,294 | 123,370 | 2.12× |
+
+### Replay Scalar bytes
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `scalar_bytes/checked_runtime/0/0/8474` | Candidate | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× |
+| `scalar_bytes/checked_runtime/0/0/8474` | Control | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× |
+| `scalar_bytes/checked_runtime/0/32/8474` | Candidate | 16,841 | 16,892 | 1.00× | 39,629 | 39,680 | 1.00× |
+| `scalar_bytes/checked_runtime/0/32/8474` | Control | 16,841 | 16,892 | 1.00× | 39,629 | 39,680 | 1.00× |
+| `scalar_bytes/checked_runtime/17/47/8474` | Candidate | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× |
+| `scalar_bytes/checked_runtime/17/47/8474` | Control | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× |
+| `scalar_bytes/checked_runtime/17/48/8474` | Candidate | 8,662 | 8,739 | 1.01× | 31,450 | 31,527 | 1.00× |
+| `scalar_bytes/checked_runtime/17/48/8474` | Control | 8,662 | 8,739 | 1.01× | 31,450 | 31,527 | 1.00× |
+| `scalar_bytes/checked_runtime/3/31/8474` | Candidate | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× |
+| `scalar_bytes/checked_runtime/3/31/8474` | Control | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× |
+| `scalar_bytes/checked_runtime/5/32/8474` | Candidate | 16,841 | 16,892 | 1.00× | 39,629 | 39,680 | 1.00× |
+| `scalar_bytes/checked_runtime/5/32/8474` | Control | 16,841 | 16,892 | 1.00× | 39,629 | 39,680 | 1.00× |
+| `scalar_bytes/checked_runtime/7/33/8474` | Candidate | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× |
+| `scalar_bytes/checked_runtime/7/33/8474` | Control | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× |
+| `scalar_bytes/segments/0/0/8474` | Candidate | 22,679 | 19,880 | 0.88× | 45,999 | 42,976 | 0.93× |
+| `scalar_bytes/segments/0/0/8474` | Control | 22,679 | 19,880 | 0.88× | 45,999 | 42,976 | 0.93× |
+| `scalar_bytes/segments/0/32/8474` | Candidate | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× |
+| `scalar_bytes/segments/0/32/8474` | Control | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× |
+| `scalar_bytes/segments/17/47/8474` | Candidate | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× |
+| `scalar_bytes/segments/17/47/8474` | Control | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× |
+| `scalar_bytes/segments/17/48/8474` | Candidate | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× |
+| `scalar_bytes/segments/17/48/8474` | Control | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× |
+| `scalar_bytes/segments/3/31/8474` | Candidate | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× |
+| `scalar_bytes/segments/3/31/8474` | Control | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× |
+| `scalar_bytes/segments/5/32/8474` | Candidate | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× |
+| `scalar_bytes/segments/5/32/8474` | Control | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× |
+| `scalar_bytes/segments/7/33/8474` | Candidate | 22,743 | 19,944 | 0.88× | 46,063 | 43,040 | 0.93× |
+| `scalar_bytes/segments/7/33/8474` | Control | 22,743 | 19,944 | 0.88× | 46,063 | 43,040 | 0.93× |
+
+### Replay Scratch
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `scratch/Digest/2/11/9/65/37` | Candidate | 51,671 | 76,131 | 1.47× | 86,007 | 112,539 | 1.31× |
+| `scratch/Digest/2/11/9/65/37` | Control | 51,671 | 76,131 | 1.47× | 86,007 | 112,539 | 1.31× |
+| `scratch/Reordered/17/19/18/0/50` | Candidate | 747,532 | 622,754 | 0.83× | 845,408 | 709,722 | 0.84× |
+| `scratch/Reordered/17/19/18/0/50` | Control | 747,532 | 622,754 | 0.83× | 845,408 | 709,722 | 0.84× |
+| `scratch/Reordered/7/9/9/1/114` | Candidate | 368,951 | 309,274 | 0.84× | 428,139 | 363,078 | 0.85× |
+| `scratch/Reordered/7/9/9/1/114` | Control | 368,951 | 309,274 | 0.84× | 428,139 | 363,078 | 0.85× |
+
+### Replay Snapshot
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `snapshot/5/2/19/true/true` | Candidate | 42,829 | 36,816 | 0.86× | 69,537 | 63,100 | 0.91× |
+| `snapshot/5/2/19/true/true` | Control | 42,829 | 36,816 | 0.86× | 69,537 | 63,100 | 0.91× |
+| `snapshot/5/7/4/true/true` | Candidate | 8,739 | 8,739 | 1.00× | 35,447 | 35,023 | 0.99× |
+| `snapshot/5/7/4/true/true` | Control | 8,739 | 8,739 | 1.00× | 35,447 | 35,023 | 0.99× |
+| `snapshot/7/6/17/true/false` | Candidate | 18,032 | 12,290 | 0.68× | 43,212 | 37,058 | 0.86× |
+| `snapshot/7/6/17/true/false` | Control | 18,032 | 12,290 | 0.68× | 43,212 | 37,058 | 0.86× |
+
+### Replay Staged
+
+| Benchmark | Mul program | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `staged/Helper/11/97/11/13/construct` | Candidate | 514,681 | 537,659 | 1.04× | 582,221 | 619,091 | 1.06× |
+| `staged/Helper/11/97/11/13/construct` | Control | 499,226 | 674,063 | 1.35× | 548,806 | 727,511 | 1.33× |
+| `staged/Helper/11/97/11/13/finalize` | Candidate | 1,253,373 | 540,104 | 0.43× | 1,320,913 | 621,536 | 0.47× |
+| `staged/Helper/11/97/11/13/finalize` | Control | 1,241,937 | 526,037 | 0.42× | 1,284,825 | 569,737 | 0.44× |
+| `staged/Helper/11/97/11/13/literal` | Candidate | 12,771 | 8,126 | 0.64× | 80,311 | 89,558 | 1.12× |
+| `staged/Helper/11/97/11/13/literal` | Control | 3,627 | 3,627 | 1.00× | 42,063 | 42,063 | 1.00× |
+| `staged/Helper/11/97/11/13/native` | Candidate | 1,064,052 | 857,474 | 0.81× | 1,131,592 | 938,906 | 0.83× |
+| `staged/Helper/11/97/11/13/native` | Control | 1,048,610 | 2,375,483 | 2.27× | 1,087,410 | 2,428,863 | 2.23× |
+| `staged/Helper/3/1/11/13/construct` | Candidate | 171,112 | 193,845 | 1.13× | 223,884 | 260,509 | 1.16× |
+| `staged/Helper/3/1/11/13/construct` | Control | 155,657 | 219,066 | 1.41× | 190,469 | 257,746 | 1.35× |
+| `staged/Helper/3/1/11/13/finalize` | Candidate | 415,239 | 196,454 | 0.47× | 468,011 | 263,118 | 0.56× |
+| `staged/Helper/3/1/11/13/finalize` | Control | 403,803 | 182,394 | 0.45× | 446,691 | 226,094 | 0.51× |
+| `staged/Helper/3/1/11/13/literal` | Candidate | 11,524 | 6,872 | 0.60× | 64,296 | 73,536 | 1.14× |
+| `staged/Helper/3/1/11/13/literal` | Control | 2,382 | 2,382 | 1.00× | 26,050 | 26,050 | 1.00× |
+| `staged/Helper/3/1/11/13/native` | Candidate | 341,477 | 300,352 | 0.88× | 394,249 | 367,016 | 0.93× |
+| `staged/Helper/3/1/11/13/native` | Control | 326,035 | 723,062 | 2.22× | 364,835 | 776,442 | 2.13× |
+| `staged/Helper/5/64/11/13/construct` | Candidate | 257,020 | 279,922 | 1.09× | 314,136 | 350,930 | 1.12× |
+| `staged/Helper/5/64/11/13/construct` | Control | 241,565 | 332,833 | 1.38× | 280,721 | 375,857 | 1.34× |
+| `staged/Helper/5/64/11/13/finalize` | Candidate | 624,841 | 282,487 | 0.45× | 681,957 | 353,495 | 0.52× |
+| `staged/Helper/5/64/11/13/finalize` | Control | 613,405 | 268,425 | 0.44× | 656,293 | 312,125 | 0.48× |
+| `staged/Helper/5/64/11/13/literal` | Candidate | 11,854 | 7,203 | 0.61× | 68,970 | 78,211 | 1.13× |
+| `staged/Helper/5/64/11/13/literal` | Control | 2,711 | 2,711 | 1.00× | 30,723 | 30,723 | 1.00× |
+| `staged/Helper/5/64/11/13/native` | Candidate | 522,132 | 439,704 | 0.84× | 579,248 | 510,712 | 0.88× |
+| `staged/Helper/5/64/11/13/native` | Control | 506,690 | 1,136,150 | 2.24× | 545,490 | 1,189,530 | 2.18× |
+| `staged/Sparse/11/97/11/13/construct` | Candidate | 516,411 | 547,488 | 1.06× | 584,115 | 629,796 | 1.08× |
+| `staged/Sparse/11/97/11/13/construct` | Control | 499,226 | 674,063 | 1.35× | 548,806 | 727,511 | 1.33× |
+| `staged/Sparse/11/97/11/13/finalize` | Candidate | 1,259,109 | 549,933 | 0.44× | 1,326,813 | 632,241 | 0.48× |
+| `staged/Sparse/11/97/11/13/finalize` | Control | 1,241,937 | 526,037 | 0.42× | 1,284,825 | 569,737 | 0.44× |
+| `staged/Sparse/11/97/11/13/literal` | Candidate | 14,501 | 12,169 | 0.84× | 82,205 | 94,477 | 1.15× |
+| `staged/Sparse/11/97/11/13/literal` | Control | 3,627 | 3,627 | 1.00× | 42,063 | 42,063 | 1.00× |
+| `staged/Sparse/11/97/11/13/native` | Candidate | 1,061,776 | 859,346 | 0.81× | 1,129,480 | 941,654 | 0.83× |
+| `staged/Sparse/11/97/11/13/native` | Control | 1,048,610 | 2,375,483 | 2.27× | 1,087,410 | 2,428,863 | 2.23× |
+| `staged/Sparse/3/1/11/13/construct` | Candidate | 172,842 | 203,674 | 1.18× | 225,778 | 271,214 | 1.20× |
+| `staged/Sparse/3/1/11/13/construct` | Control | 155,657 | 219,066 | 1.41× | 190,469 | 257,746 | 1.35× |
+| `staged/Sparse/3/1/11/13/finalize` | Candidate | 420,975 | 206,283 | 0.49× | 473,911 | 273,823 | 0.58× |
+| `staged/Sparse/3/1/11/13/finalize` | Control | 403,803 | 182,394 | 0.45× | 446,691 | 226,094 | 0.51× |
+| `staged/Sparse/3/1/11/13/literal` | Candidate | 13,254 | 10,915 | 0.82× | 66,190 | 78,455 | 1.19× |
+| `staged/Sparse/3/1/11/13/literal` | Control | 2,382 | 2,382 | 1.00× | 26,050 | 26,050 | 1.00× |
+| `staged/Sparse/3/1/11/13/native` | Candidate | 339,201 | 302,224 | 0.89× | 392,137 | 369,764 | 0.94× |
+| `staged/Sparse/3/1/11/13/native` | Control | 326,035 | 723,062 | 2.22× | 364,835 | 776,442 | 2.13× |
+| `staged/Sparse/5/64/11/13/construct` | Candidate | 258,750 | 289,751 | 1.12× | 316,030 | 361,635 | 1.14× |
+| `staged/Sparse/5/64/11/13/construct` | Control | 241,565 | 332,833 | 1.38× | 280,721 | 375,857 | 1.34× |
+| `staged/Sparse/5/64/11/13/finalize` | Candidate | 630,577 | 292,316 | 0.46× | 687,857 | 364,200 | 0.53× |
+| `staged/Sparse/5/64/11/13/finalize` | Control | 613,405 | 268,425 | 0.44× | 656,293 | 312,125 | 0.48× |
+| `staged/Sparse/5/64/11/13/literal` | Candidate | 13,584 | 11,246 | 0.83× | 70,864 | 83,130 | 1.17× |
+| `staged/Sparse/5/64/11/13/literal` | Control | 2,711 | 2,711 | 1.00× | 30,723 | 30,723 | 1.00× |
+| `staged/Sparse/5/64/11/13/native` | Candidate | 519,856 | 441,576 | 0.85× | 577,136 | 513,460 | 0.89× |
+| `staged/Sparse/5/64/11/13/native` | Control | 506,690 | 1,136,150 | 2.24× | 545,490 | 1,189,530 | 2.18× |
+
+## Contract replies
+
+| Set | Reply | Cases | Peak exec | Peak tx |
+| --- | --- | ---: | ---: | ---: |
+| Development | Known identity response | 32 | 0.733× | 0.808× |
+| Development | Opaque contract response | 32 | 2.753× | 1.932× |
+| Development | Malformed response | 64 | 2.149× | 1.497× |
+| Development | Upstream revert | 8 | 2.500× | 1.364× |
+| Held-out replay | Known identity response | 24 | 0.661× | 0.817× |
+| Held-out replay | Opaque contract response | 24 | 2.744× | 1.929× |
+| Held-out replay | Malformed response | 48 | 2.150× | 1.537× |
+| Held-out replay | Upstream revert | 6 | 2.499× | 1.410× |
+
+These rows are subsets of the two generality sets. Each peak uses the matching handwritten path. Contract and identity requests can differ in size, so subtracting their totals would mix validation, request and response costs.
+
+## Independent assessment
+
+**633 of 633 comparisons passed.** All 151 starting forms, 482 rewrites and their matched controls met both 3× limits. The highest ratios including controls were 2.723× for execution and 2.196× for transaction gas. Behavior matched the expected results and handwritten V1 on Prague and Cancun. No comparison was excluded.
+
+### Constant index outside the array
+
+In `snapshot/6/7/22/false/false`, the program writes to index 7 of a six-element array. The [handwritten generator](benches/performance/array_variants.rs) emits an immediate empty revert. Mul can now prove that this access must fail and omit the pure setup. The original, its input-helper rewrite and their shared control each emit the same 14 bytes as V1.
+
+| Mul form | Execution gas | Transaction gas | Code bytes | Peak frame bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 395,168 → 1,288 | 578,264 → 22,784 | 24,130 → 14 | 4,160 → 192 |
+| Input helper | 395,168 → 1,288 | 578,264 → 22,784 | 24,130 → 14 | 4,160 → 192 |
+| Shared control | 369,387 → 1,288 | 543,031 → 22,784 | 22,490 → 14 | 3,104 → 192 |
+
+Both gas ratios fell to **1.00×**. The original and helper count as two comparisons, each with the same control. The table uses the corrected V1 reference for both runs. All other 631 independent results stayed identical. Runtime indices still require a check unless their range is proven.
+
+### Results by source change
+
+The first assessment found 78 overages in 303 rewrites. Two follow-up transformations found 112 in 178. Together they affected 77 starting inputs across 13 families. Normalizing branches resolved 178 of the 190 overages. Following local bindings in ABI operations and recursive arithmetic resolved the other 12. The table tracks those same 190 rewrites.
+
+| Previously over budget | Rewrites | First peak exec | Current peak exec | First peak tx | Current peak tx |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inverted, named or rotated branches | 178 | 103.522× | 2.722× | 43.534× | 2.116× |
+| ABI field reads | 3 | 9.450× | 0.609× | 7.479× | 0.685× |
+| ABI edits | 6 | 18.105× | 0.979× | 14.046× | 0.987× |
+| Recursive arithmetic | 3 | 6.761× | 1.510× | 5.882× | 1.343× |
+
+Each rewrite starts from the original program. Calls, value, fixture contracts, expected result or revert, control and handwritten reference stay fixed. The 482 rewrites use 307 distinct source texts. Eight starting inputs reused source text when the assessment was designed. With the bounds regression in the development set, nine now share source text. The two promoted comparisons appear in both reports. These selected cases measure sensitivity to source changes. They do not estimate how often arbitrary programs exceed the limits.
+
+| Form | Cases | Above 3× | Peak exec | Peak tx | Same bytecode as original |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original form | 151 | 0 | 2.722× | 2.116× | — |
+| Matched control | 151 | 0 | 2.723× | 2.196× | — |
+| Input helper | 151 | 0 | 2.722× | 2.116× | 151 |
+| Inverted condition | 118 | 0 | 2.722× | 2.116× | 118 |
+| Regrouped data flow | 35 | 0 | 1.512× | 1.699× | 14 |
+| Named condition | 118 | 0 | 2.722× | 2.116× | 118 |
+| Rotated loop | 60 | 0 | 2.722× | 2.116× | 60 |
+
+**Input helper** moves each `callvalue()` read into a zero-argument function. **Inverted condition** negates a one-sided guard and moves its body into the other arm. **Regrouped data flow** changes recursive parameter order or arithmetic grouping, names an index and row contribution in a fold, or saves a projected row or field before use.
+
+**Named condition** saves a guard in a fresh boolean before the branch. **Rotated loop** turns a leading exit check and the remaining body into a work branch with an exit in the other arm.
+
+### Results by family
+
+| Family | Starting inputs | Rewrites | Above 3× | Inputs affected | Peak exec | Peak tx |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Addition | 6 | 6 | 0 | 0 | 0.782× | 0.932× |
+| Array reduction | 8 | 40 | 0 | 0 | 1.318× | 1.699× |
+| Consecutive | 4 | 16 | 0 | 0 | 1.102× | 1.101× |
+| Cyclic | 3 | 12 | 0 | 0 | 1.479× | 1.457× |
+| Deferred | 4 | 12 | 0 | 0 | 1.685× | 1.646× |
+| Digest | 10 | 10 | 0 | 0 | 1.674× | 1.324× |
+| Dispatch | 4 | 12 | 0 | 0 | 1.245× | 1.057× |
+| Growth | 3 | 12 | 0 | 0 | 1.339× | 1.330× |
+| Input bits | 6 | 6 | 0 | 0 | 1.498× | 1.346× |
+| Opaque | 10 | 32 | 0 | 0 | 0.881× | 0.890× |
+| Packing | 9 | 36 | 0 | 0 | 1.791× | 1.769× |
+| Projection | 42 | 153 | 0 | 0 | 1.016× | 1.019× |
+| Ragged | 4 | 16 | 0 | 0 | 1.250× | 1.251× |
+| Recursion | 6 | 24 | 0 | 0 | 1.512× | 1.385× |
+| Reduction | 6 | 24 | 0 | 0 | 2.722× | 2.116× |
+| Scalar bytes | 8 | 8 | 0 | 0 | 1.009× | 1.002× |
+| Scratch | 3 | 12 | 0 | 0 | 1.475× | 1.311× |
+| Snapshot | 3 | 3 | 0 | 0 | 1.000× | 1.000× |
+| Staged | 12 | 48 | 0 | 0 | 1.102× | 1.175× |
+
+Family peaks and overages cover rewrites only. Addition, digest, input bits, scalar bytes and snapshot only received the input-helper rewrite.
+
+### Independent comparison details
+
+The tables show 151 originals, 151 matched controls and 482 rewrites. Each comparison fails if either exact gas ratio exceeds 3× for either Mul role. The final columns show Mul code size, peak frame memory and the budget result for that row. For reply cases, `true` selects the identity precompile and `false` selects a contract.
+
+<details>
+<summary>Starting programs and matched controls (302 rows)</summary>
+
+| Input | Form | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 | Code bytes | Peak frame bytes | Above 3× |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `addition/mixed/12/13/77` | Original | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/mixed/12/13/77` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× | 129 | 416 | No |
+| `addition/mixed/2/13/77` | Original | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/mixed/2/13/77` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× | 129 | 416 | No |
+| `addition/mixed/23/13/77` | Original | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/mixed/23/13/77` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× | 129 | 416 | No |
+| `addition/reassigned/12/5/101` | Original | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/reassigned/12/5/101` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× | 129 | 416 | No |
+| `addition/reassigned/2/5/101` | Original | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/reassigned/2/5/101` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× | 129 | 416 | No |
+| `addition/reassigned/23/5/101` | Original | 8,094 | 6,296 | 0.78× | 30,234 | 28,144 | 0.93× | 91 | 416 | No |
+| `addition/reassigned/23/5/101` | Control | 8,094 | 8,094 | 1.00× | 30,234 | 30,234 | 1.00× | 129 | 416 | No |
+| `array_reduction/11/1/Both/false/false` | Original | 19,344 | 15,839 | 0.82× | 50,204 | 47,455 | 0.95× | 1,811 | 448 | No |
+| `array_reduction/11/1/Both/false/false` | Control | 19,344 | 15,839 | 0.82× | 50,204 | 47,455 | 0.95× | 1,811 | 448 | No |
+| `array_reduction/11/1/Both/true/true` | Original | 66,391 | 87,512 | 1.32× | 111,351 | 189,224 | 1.70× | 13,695 | 3,232 | No |
+| `array_reduction/11/1/Both/true/true` | Control | 66,391 | 87,512 | 1.32× | 111,351 | 189,224 | 1.70× | 13,695 | 3,232 | No |
+| `array_reduction/11/11/Both/false/false` | Original | 118,294 | 57,918 | 0.49× | 149,154 | 89,534 | 0.60× | 1,811 | 448 | No |
+| `array_reduction/11/11/Both/false/false` | Control | 118,294 | 57,918 | 0.49× | 149,154 | 89,534 | 0.60× | 1,811 | 448 | No |
+| `array_reduction/11/11/Both/true/true` | Original | 163,784 | 99,204 | 0.61× | 208,744 | 200,916 | 0.96× | 13,695 | 1,984 | No |
+| `array_reduction/11/11/Both/true/true` | Control | 163,784 | 99,204 | 0.61× | 208,744 | 200,916 | 0.96× | 13,695 | 1,984 | No |
+| `array_reduction/11/12/Both/false/false` | Original | 117,922 | 52,937 | 0.45× | 148,782 | 84,553 | 0.57× | 1,811 | 224 | No |
+| `array_reduction/11/12/Both/false/false` | Control | 117,922 | 52,937 | 0.45× | 148,782 | 84,553 | 0.57× | 1,811 | 224 | No |
+| `array_reduction/11/12/Both/true/true` | Original | 157,855 | 52,937 | 0.34× | 202,815 | 154,649 | 0.76× | 13,695 | 224 | No |
+| `array_reduction/11/12/Both/true/true` | Control | 157,855 | 52,937 | 0.34× | 202,815 | 154,649 | 0.76× | 13,695 | 224 | No |
+| `array_reduction/11/6/Both/false/false` | Original | 68,819 | 37,793 | 0.55× | 99,679 | 69,409 | 0.70× | 1,811 | 448 | No |
+| `array_reduction/11/6/Both/false/false` | Control | 68,819 | 37,793 | 0.55× | 99,679 | 69,409 | 0.70× | 1,811 | 448 | No |
+| `array_reduction/11/6/Both/true/true` | Original | 115,732 | 95,216 | 0.82× | 160,692 | 196,928 | 1.23× | 13,695 | 2,656 | No |
+| `array_reduction/11/6/Both/true/true` | Control | 115,732 | 95,216 | 0.82× | 160,692 | 196,928 | 1.23× | 13,695 | 2,656 | No |
+| `consecutive/step4/extrafalse/rotatefalse/6/62/17` | Original | 606,688 | 668,782 | 1.10× | 649,604 | 715,438 | 1.10× | 3,595 | 5,952 | No |
+| `consecutive/step4/extrafalse/rotatefalse/6/62/17` | Control | 606,688 | 603,729 | 1.00× | 649,604 | 657,641 | 1.01× | 4,674 | 5,024 | No |
+| `consecutive/step4/extratrue/rotatefalse/6/62/17` | Original | 620,367 | 682,498 | 1.10× | 663,739 | 729,306 | 1.10× | 3,638 | 6,688 | No |
+| `consecutive/step4/extratrue/rotatefalse/6/62/17` | Control | 620,367 | 617,408 | 1.00× | 663,739 | 671,976 | 1.01× | 4,824 | 5,600 | No |
+| `consecutive/step6/extrafalse/rotatetrue/14/43/13` | Original | 1,288,199 | 1,341,940 | 1.04× | 1,331,115 | 1,391,124 | 1.05× | 4,010 | 9,632 | No |
+| `consecutive/step6/extrafalse/rotatetrue/14/43/13` | Control | 1,288,199 | 1,252,729 | 0.97× | 1,331,115 | 1,306,641 | 0.98× | 4,674 | 9,632 | No |
+| `consecutive/step6/extratrue/rotatetrue/14/43/13` | Original | 1,320,143 | 1,373,885 | 1.04× | 1,363,515 | 1,423,701 | 1.04× | 4,160 | 10,976 | No |
+| `consecutive/step6/extratrue/rotatetrue/14/43/13` | Control | 1,320,143 | 1,284,674 | 0.97× | 1,363,515 | 1,339,242 | 0.98× | 4,824 | 10,976 | No |
+| `cyclic/6/6/15/false/false` | Original | 130,391 | 153,547 | 1.18× | 165,031 | 193,391 | 1.17× | 3,388 | 3,584 | No |
+| `cyclic/6/6/15/false/false` | Control | 130,391 | 153,547 | 1.18× | 165,031 | 193,391 | 1.17× | 3,388 | 3,584 | No |
+| `cyclic/8/6/19/true/true` | Original | 325,400 | 479,607 | 1.47× | 379,752 | 550,395 | 1.45× | 8,482 | 4,704 | No |
+| `cyclic/8/6/19/true/true` | Control | 325,400 | 479,607 | 1.47× | 379,752 | 550,395 | 1.45× | 8,482 | 4,704 | No |
+| `cyclic/8/7/17/false/true` | Original | 419,664 | 620,539 | 1.48× | 482,976 | 703,727 | 1.46× | 10,466 | 4,704 | No |
+| `cyclic/8/7/17/false/true` | Control | 419,664 | 620,539 | 1.48× | 482,976 | 703,727 | 1.46× | 10,466 | 4,704 | No |
+| `deferred/4/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Original | 164,694 | 277,496 | 1.68× | 192,990 | 317,724 | 1.65× | 2,883 | 992 | No |
+| `deferred/4/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Control | 164,694 | 163,854 | 0.99× | 192,990 | 192,050 | 1.00× | 941 | 608 | No |
+| `deferred/4/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Original | 145,652 | 219,737 | 1.51× | 173,948 | 259,965 | 1.49× | 2,883 | 800 | No |
+| `deferred/4/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 145,652 | 146,192 | 1.00× | 173,948 | 174,388 | 1.00× | 941 | 416 | No |
+| `deferred/4/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000001` | Original | 149,470 | 226,967 | 1.52× | 177,766 | 267,195 | 1.50× | 2,883 | 800 | No |
+| `deferred/4/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 149,470 | 150,010 | 1.00× | 177,766 | 178,206 | 1.00× | 941 | 416 | No |
+| `deferred/4/true/Some(4)/0000000000000000000000000000000000000000000000000000000000000001` | Original | 153,288 | 234,197 | 1.53× | 181,584 | 274,425 | 1.51× | 2,883 | 800 | No |
+| `deferred/4/true/Some(4)/0000000000000000000000000000000000000000000000000000000000000001` | Control | 153,288 | 143,566 | 0.94× | 181,584 | 171,762 | 0.95× | 941 | 416 | No |
+| `digest/nested/11/128/59/107` | Original | 12,708 | 11,897 | 0.94× | 38,100 | 37,121 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/128/59/107` | Control | 12,708 | 11,897 | 0.94× | 38,100 | 37,121 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/181/144/107` | Original | 12,720 | 11,909 | 0.94× | 38,112 | 37,133 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/181/144/107` | Control | 12,720 | 11,909 | 0.94× | 38,112 | 37,133 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/182/60/107` | Original | 8,662 | 8,739 | 1.01× | 34,054 | 33,963 | 1.00× | 329 | 224 | No |
+| `digest/nested/11/182/60/107` | Control | 8,662 | 8,739 | 1.01× | 34,054 | 33,963 | 1.00× | 329 | 224 | No |
+| `digest/nested/11/2/1/107` | Original | 12,690 | 11,879 | 0.94× | 38,082 | 37,103 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/2/1/107` | Control | 12,690 | 11,879 | 0.94× | 38,082 | 37,103 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/63/17/107` | Original | 12,696 | 11,885 | 0.94× | 38,088 | 37,109 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/63/17/107` | Control | 12,696 | 11,885 | 0.94× | 38,088 | 37,109 | 0.97× | 329 | 608 | No |
+| `digest/three_parts/11/128/59/107` | Original | 22,030 | 36,877 | 1.67× | 48,114 | 63,709 | 1.32× | 634 | 608 | No |
+| `digest/three_parts/11/128/59/107` | Control | 22,030 | 21,168 | 0.96× | 48,114 | 46,968 | 0.98× | 431 | 608 | No |
+| `digest/three_parts/11/181/144/107` | Original | 22,042 | 36,889 | 1.67× | 48,126 | 63,721 | 1.32× | 634 | 608 | No |
+| `digest/three_parts/11/181/144/107` | Control | 22,042 | 21,180 | 0.96× | 48,126 | 46,980 | 0.98× | 431 | 608 | No |
+| `digest/three_parts/11/182/60/107` | Original | 8,662 | 8,662 | 1.00× | 34,746 | 35,494 | 1.02× | 634 | 224 | No |
+| `digest/three_parts/11/182/60/107` | Control | 8,662 | 8,662 | 1.00× | 34,746 | 34,462 | 0.99× | 431 | 224 | No |
+| `digest/three_parts/11/2/1/107` | Original | 22,012 | 36,859 | 1.67× | 48,096 | 63,691 | 1.32× | 634 | 608 | No |
+| `digest/three_parts/11/2/1/107` | Control | 22,012 | 21,150 | 0.96× | 48,096 | 46,950 | 0.98× | 431 | 608 | No |
+| `digest/three_parts/11/63/17/107` | Original | 22,018 | 36,865 | 1.67× | 48,102 | 63,697 | 1.32× | 634 | 608 | No |
+| `digest/three_parts/11/63/17/107` | Control | 22,018 | 21,156 | 0.96× | 48,102 | 46,956 | 0.98× | 431 | 608 | No |
+| `dispatch/0d08020d0f0c/6/31/13` | Original | 38,910 | 48,451 | 1.25× | 78,486 | 82,959 | 1.06× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/13` | Control | 38,910 | 44,205 | 1.14× | 78,486 | 77,817 | 0.99× | 1,577 | 704 | No |
+| `dispatch/0d08020d0f0c/6/31/2` | Original | 47,387 | 56,931 | 1.20× | 86,963 | 91,439 | 1.05× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/2` | Control | 47,387 | 48,202 | 1.02× | 86,963 | 81,814 | 0.94× | 1,577 | 704 | No |
+| `dispatch/0d08020d0f0c/6/31/27` | Original | 64,320 | 73,901 | 1.15× | 103,896 | 108,409 | 1.04× | 1,808 | 576 | No |
+| `dispatch/0d08020d0f0c/6/31/27` | Control | 64,320 | 56,206 | 0.87× | 103,896 | 89,818 | 0.86× | 1,577 | 608 | No |
+| `dispatch/0d08020d0f0c/6/31/8` | Original | 55,876 | 65,457 | 1.17× | 95,452 | 99,965 | 1.05× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/8` | Control | 55,876 | 52,245 | 0.94× | 95,452 | 85,857 | 0.90× | 1,577 | 704 | No |
+| `growth/Rows/12/5/3/29/local` | Original | 9,372 | 8,590 | 0.92× | 32,560 | 31,626 | 0.97× | 185 | 768 | No |
+| `growth/Rows/12/5/3/29/local` | Control | 9,372 | 8,590 | 0.92× | 32,560 | 31,626 | 0.97× | 185 | 768 | No |
+| `growth/Stream/21/6/1/51/reply-37-true` | Original | 617,914 | 827,532 | 1.34× | 662,382 | 880,700 | 1.33× | 4,774 | 3,648 | No |
+| `growth/Stream/21/6/1/51/reply-37-true` | Control | 617,914 | 827,532 | 1.34× | 662,382 | 880,700 | 1.33× | 4,774 | 3,648 | No |
+| `growth/TwoSnapshots/19/7/4/47/local` | Original | 486,482 | 531,814 | 1.09× | 531,926 | 581,446 | 1.09× | 4,286 | 2,624 | No |
+| `growth/TwoSnapshots/19/7/4/47/local` | Control | 486,482 | 531,814 | 1.09× | 531,926 | 581,446 | 1.09× | 4,286 | 2,624 | No |
+| `input_bits/helper/15/7/8192797898338113886` | Original | 37,541 | 56,227 | 1.50× | 61,629 | 82,803 | 1.34× | 932 | 704 | No |
+| `input_bits/helper/15/7/8192797898338113886` | Control | 37,541 | 35,888 | 0.96× | 61,629 | 59,764 | 0.97× | 477 | 448 | No |
+| `input_bits/helper/5/6/8192797898338113886` | Original | 37,541 | 56,227 | 1.50× | 61,581 | 82,755 | 1.34× | 932 | 704 | No |
+| `input_bits/helper/5/6/8192797898338113886` | Control | 37,541 | 35,888 | 0.96× | 61,581 | 59,716 | 0.97× | 477 | 448 | No |
+| `input_bits/helper/9/2/8192797898338113886` | Original | 37,541 | 56,227 | 1.50× | 61,629 | 82,803 | 1.34× | 932 | 704 | No |
+| `input_bits/helper/9/2/8192797898338113886` | Control | 37,541 | 35,888 | 0.96× | 61,629 | 59,764 | 0.97× | 477 | 448 | No |
+| `input_bits/high_word/15/7/8192797898338113886` | Original | 42,167 | 62,397 | 1.48× | 66,631 | 89,641 | 1.35× | 1,059 | 704 | No |
+| `input_bits/high_word/15/7/8192797898338113886` | Control | 42,167 | 43,072 | 1.02× | 66,631 | 67,756 | 1.02× | 629 | 448 | No |
+| `input_bits/high_word/5/6/8192797898338113886` | Original | 42,167 | 62,397 | 1.48× | 66,583 | 89,593 | 1.35× | 1,059 | 704 | No |
+| `input_bits/high_word/5/6/8192797898338113886` | Control | 42,167 | 43,072 | 1.02× | 66,583 | 67,708 | 1.02× | 629 | 448 | No |
+| `input_bits/high_word/9/2/8192797898338113886` | Original | 42,167 | 62,397 | 1.48× | 66,631 | 89,641 | 1.35× | 1,059 | 704 | No |
+| `input_bits/high_word/9/2/8192797898338113886` | Control | 42,167 | 43,072 | 1.02× | 66,631 | 67,756 | 1.02× | 629 | 448 | No |
+| `opaque/List/false/edit` | Original | 503,987 | 442,834 | 0.88× | 549,851 | 489,422 | 0.89× | 4,033 | 4,032 | No |
+| `opaque/List/false/edit` | Control | 503,987 | 442,834 | 0.88× | 549,851 | 489,422 | 0.89× | 4,033 | 4,032 | No |
+| `opaque/List/false/encode` | Original | 454,154 | 398,530 | 0.88× | 495,974 | 441,010 | 0.89× | 3,407 | 3,936 | No |
+| `opaque/List/false/encode` | Control | 454,154 | 398,530 | 0.88× | 495,974 | 441,010 | 0.89× | 3,407 | 3,936 | No |
+| `opaque/List/false/iterate` | Original | 490,045 | 431,753 | 0.88× | 532,385 | 473,037 | 0.89× | 3,174 | 2,048 | No |
+| `opaque/List/false/iterate` | Control | 490,045 | 431,753 | 0.88× | 532,385 | 473,037 | 0.89× | 3,174 | 2,048 | No |
+| `opaque/List/false/memo` | Original | 505,701 | 437,515 | 0.87× | 551,769 | 483,811 | 0.88× | 3,993 | 2,432 | No |
+| `opaque/List/false/memo` | Control | 505,701 | 437,515 | 0.87× | 551,769 | 483,811 | 0.88× | 3,993 | 2,432 | No |
+| `opaque/List/false/two_reads` | Original | 498,482 | 431,904 | 0.87× | 543,842 | 476,908 | 0.88× | 3,762 | 2,240 | No |
+| `opaque/List/false/two_reads` | Control | 498,482 | 431,904 | 0.87× | 543,842 | 476,908 | 0.88× | 3,762 | 2,240 | No |
+| `opaque/List/true/edit` | Original | 128,166 | 44,472 | 0.35× | 173,702 | 77,108 | 0.44× | 1,706 | 3,360 | No |
+| `opaque/List/true/edit` | Control | 128,166 | 44,472 | 0.35× | 173,702 | 77,108 | 0.44× | 1,706 | 3,360 | No |
+| `opaque/List/true/encode` | Original | 112,282 | 4,970 | 0.04× | 152,690 | 33,914 | 0.22× | 1,113 | 3,168 | No |
+| `opaque/List/true/encode` | Control | 112,282 | 4,970 | 0.04× | 152,690 | 33,914 | 0.22× | 1,113 | 3,168 | No |
+| `opaque/List/true/iterate` | Original | 132,766 | 4,940 | 0.04× | 174,402 | 34,048 | 0.20× | 1,150 | 1,440 | No |
+| `opaque/List/true/iterate` | Control | 132,766 | 4,940 | 0.04× | 174,402 | 34,048 | 0.20× | 1,150 | 1,440 | No |
+| `opaque/List/true/memo` | Original | 121,061 | 54,215 | 0.45× | 163,801 | 87,431 | 0.53× | 1,768 | 1,728 | No |
+| `opaque/List/true/memo` | Control | 121,061 | 54,215 | 0.45× | 163,801 | 87,431 | 0.53× | 1,768 | 1,728 | No |
+| `opaque/List/true/two_reads` | Original | 123,216 | 51,238 | 0.42× | 166,136 | 84,042 | 0.51× | 1,726 | 1,696 | No |
+| `opaque/List/true/two_reads` | Control | 123,216 | 51,238 | 0.42× | 166,136 | 84,042 | 0.51× | 1,726 | 1,696 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Hash/6/47/22` | Original | 965,683 | 1,729,797 | 1.79× | 1,013,591 | 1,793,177 | 1.77× | 6,211 | 3,808 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Hash/6/47/22` | Control | 965,683 | 1,629,573 | 1.69× | 1,013,591 | 1,691,541 | 1.67× | 5,996 | 3,776 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Return/6/47/22` | Original | 974,710 | 1,716,762 | 1.76× | 1,023,526 | 1,779,330 | 1.74× | 6,103 | 8,160 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Return/6/47/22` | Control | 974,710 | 1,616,537 | 1.66× | 1,023,526 | 1,677,693 | 1.64× | 5,888 | 8,128 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Snapshot/6/47/22` | Original | 1,993,756 | 1,945,368 | 0.98× | 2,045,408 | 2,031,876 | 0.99× | 9,551 | 15,136 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Snapshot/6/47/22` | Control | 1,993,756 | 1,843,819 | 0.92× | 2,045,408 | 1,928,855 | 0.94× | 9,325 | 15,104 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Hash/6/47/22` | Original | 1,253,195 | 1,248,494 | 1.00× | 1,309,147 | 1,311,778 | 1.00× | 5,749 | 4,480 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Hash/6/47/22` | Control | 1,253,195 | 1,148,269 | 0.92× | 1,309,147 | 1,210,081 | 0.92× | 5,534 | 4,448 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Return/6/47/22` | Original | 1,262,366 | 1,235,364 | 0.98× | 1,319,098 | 1,297,964 | 0.98× | 5,641 | 9,600 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Return/6/47/22` | Control | 1,262,366 | 1,135,139 | 0.90× | 1,319,098 | 1,196,267 | 0.91× | 5,426 | 9,568 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Snapshot/6/47/22` | Original | 2,569,080 | 1,489,908 | 0.58× | 2,628,648 | 1,579,224 | 0.60× | 9,562 | 17,888 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Snapshot/6/47/22` | Control | 2,569,080 | 1,388,358 | 0.54× | 2,628,648 | 1,476,154 | 0.56× | 9,336 | 17,856 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Hash/6/47/22` | Original | 1,674,789 | 2,760,520 | 1.65× | 1,736,853 | 2,843,232 | 1.64× | 8,732 | 5,504 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Hash/6/47/22` | Control | 1,674,789 | 2,660,296 | 1.59× | 1,736,853 | 2,741,760 | 1.58× | 8,517 | 5,472 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Return/6/47/22` | Original | 1,684,331 | 2,748,006 | 1.63× | 1,747,303 | 2,830,034 | 1.62× | 8,624 | 12,544 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Return/6/47/22` | Control | 1,684,331 | 2,647,780 | 1.57× | 1,747,303 | 2,728,432 | 1.56× | 8,409 | 12,512 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Snapshot/6/47/22` | Original | 3,413,208 | 3,029,121 | 0.89× | 3,478,888 | 3,139,873 | 0.90× | 12,794 | 23,712 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Snapshot/6/47/22` | Control | 3,413,208 | 2,927,570 | 0.86× | 3,478,888 | 3,036,922 | 0.87× | 12,568 | 23,680 | No |
+| `projection/FixedGroups/false/edit` | Original | 675,322 | 603,293 | 0.89× | 726,546 | 666,789 | 0.92× | 6,535 | 4,320 | No |
+| `projection/FixedGroups/false/edit` | Control | 675,322 | 603,293 | 0.89× | 726,546 | 666,789 | 0.92× | 6,535 | 4,320 | No |
+| `projection/FixedGroups/false/encode` | Original | 612,540 | 527,933 | 0.86× | 658,900 | 584,097 | 0.89× | 5,391 | 4,096 | No |
+| `projection/FixedGroups/false/encode` | Control | 612,540 | 527,933 | 0.86× | 658,900 | 584,097 | 0.89× | 5,391 | 4,096 | No |
+| `projection/FixedGroups/false/iterate` | Original | 687,288 | 583,284 | 0.85× | 735,680 | 641,400 | 0.87× | 5,627 | 2,304 | No |
+| `projection/FixedGroups/false/iterate` | Control | 687,288 | 583,284 | 0.85× | 735,680 | 641,400 | 0.87× | 5,627 | 2,304 | No |
+| `projection/FixedGroups/false/memo` | Original | 677,019 | 597,957 | 0.88× | 728,319 | 661,161 | 0.91× | 6,495 | 2,656 | No |
+| `projection/FixedGroups/false/memo` | Control | 677,019 | 597,957 | 0.88× | 728,319 | 661,161 | 0.91× | 6,495 | 2,656 | No |
+| `projection/FixedGroups/false/two_reads` | Original | 669,801 | 592,346 | 0.88× | 720,393 | 654,258 | 0.91× | 6,264 | 2,464 | No |
+| `projection/FixedGroups/false/two_reads` | Control | 669,801 | 592,346 | 0.88× | 720,393 | 654,258 | 0.91× | 6,264 | 2,464 | No |
+| `projection/FixedGroups/true/edit` | Original | 146,543 | 44,500 | 0.30× | 193,823 | 76,916 | 0.40× | 1,738 | 3,456 | No |
+| `projection/FixedGroups/true/edit` | Control | 146,543 | 44,500 | 0.30× | 193,823 | 76,916 | 0.40× | 1,738 | 3,456 | No |
+| `projection/FixedGroups/true/encode` | Original | 130,659 | 4,998 | 0.04× | 172,903 | 33,698 | 0.19× | 1,145 | 3,264 | No |
+| `projection/FixedGroups/true/encode` | Control | 130,659 | 4,998 | 0.04× | 172,903 | 33,698 | 0.19× | 1,145 | 3,264 | No |
+| `projection/FixedGroups/true/iterate` | Original | 151,127 | 4,953 | 0.03× | 194,611 | 33,817 | 0.17× | 1,182 | 1,472 | No |
+| `projection/FixedGroups/true/iterate` | Control | 151,127 | 4,953 | 0.03× | 194,611 | 33,817 | 0.17× | 1,182 | 1,472 | No |
+| `projection/FixedGroups/true/memo` | Original | 139,422 | 54,227 | 0.39× | 183,870 | 87,223 | 0.47× | 1,800 | 1,760 | No |
+| `projection/FixedGroups/true/memo` | Control | 139,422 | 54,227 | 0.39× | 183,870 | 87,223 | 0.47× | 1,800 | 1,760 | No |
+| `projection/FixedGroups/true/two_reads` | Original | 141,577 | 51,250 | 0.36× | 186,345 | 83,834 | 0.45× | 1,758 | 1,728 | No |
+| `projection/FixedGroups/true/two_reads` | Control | 141,577 | 51,250 | 0.36× | 186,345 | 83,834 | 0.45× | 1,758 | 1,728 | No |
+| `projection/FixedRows/false/edit` | Original | 397,677 | 389,433 | 0.98× | 448,289 | 442,553 | 0.99× | 4,991 | 3,072 | No |
+| `projection/FixedRows/false/edit` | Control | 397,677 | 389,433 | 0.98× | 448,289 | 442,553 | 0.99× | 4,991 | 3,072 | No |
+| `projection/FixedRows/false/encode` | Original | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× | 4,083 | 2,912 | No |
+| `projection/FixedRows/false/encode` | Control | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× | 4,083 | 2,912 | No |
+| `projection/FixedRows/false/iterate` | Original | 383,666 | 355,692 | 0.93× | 432,058 | 403,932 | 0.93× | 4,187 | 1,888 | No |
+| `projection/FixedRows/false/iterate` | Control | 383,666 | 355,692 | 0.93× | 432,058 | 403,932 | 0.93× | 4,187 | 1,888 | No |
+| `projection/FixedRows/false/memo` | Original | 406,028 | 384,274 | 0.95× | 457,328 | 437,218 | 0.96× | 4,951 | 2,112 | No |
+| `projection/FixedRows/false/memo` | Control | 406,028 | 384,274 | 0.95× | 457,328 | 437,218 | 0.96× | 4,951 | 2,112 | No |
+| `projection/FixedRows/false/two_reads` | Original | 392,348 | 378,679 | 0.97× | 442,328 | 430,331 | 0.97× | 4,720 | 1,984 | No |
+| `projection/FixedRows/false/two_reads` | Control | 392,348 | 378,679 | 0.97× | 442,328 | 430,331 | 0.97× | 4,720 | 1,984 | No |
+| `projection/FixedRows/true/edit` | Original | 88,720 | 44,164 | 0.50× | 124,688 | 74,216 | 0.60× | 1,354 | 2,304 | No |
+| `projection/FixedRows/true/edit` | Control | 88,720 | 44,164 | 0.50× | 124,688 | 74,216 | 0.60× | 1,354 | 2,304 | No |
+| `projection/FixedRows/true/encode` | Original | 72,836 | 4,662 | 0.06× | 106,276 | 31,034 | 0.29× | 761 | 2,112 | No |
+| `projection/FixedRows/true/encode` | Control | 72,836 | 4,662 | 0.06× | 106,276 | 31,034 | 0.29× | 761 | 2,112 | No |
+| `projection/FixedRows/true/iterate` | Original | 83,237 | 4,807 | 0.06× | 117,349 | 31,331 | 0.27× | 798 | 1,088 | No |
+| `projection/FixedRows/true/iterate` | Control | 83,237 | 4,807 | 0.06× | 117,349 | 31,331 | 0.27× | 798 | 1,088 | No |
+| `projection/FixedRows/true/memo` | Original | 81,770 | 54,066 | 0.66× | 116,422 | 84,722 | 0.73× | 1,416 | 1,312 | No |
+| `projection/FixedRows/true/memo` | Control | 81,770 | 54,066 | 0.66× | 116,422 | 84,722 | 0.73× | 1,416 | 1,312 | No |
+| `projection/FixedRows/true/two_reads` | Original | 83,943 | 51,104 | 0.61× | 118,667 | 81,336 | 0.69× | 1,374 | 1,344 | No |
+| `projection/FixedRows/true/two_reads` | Control | 83,943 | 51,104 | 0.61× | 118,667 | 81,336 | 0.69× | 1,374 | 1,344 | No |
+| `projection/Groups/false/edit` | Original | 689,963 | 604,013 | 0.88× | 742,435 | 667,509 | 0.90× | 6,541 | 4,800 | No |
+| `projection/Groups/false/edit` | Control | 689,963 | 604,013 | 0.88× | 742,435 | 667,509 | 0.90× | 6,541 | 4,800 | No |
+| `projection/Groups/false/encode` | Original | 633,658 | 528,652 | 0.83× | 681,878 | 584,828 | 0.86× | 5,397 | 4,576 | No |
+| `projection/Groups/false/encode` | Control | 633,658 | 528,652 | 0.83× | 681,878 | 584,828 | 0.86× | 5,397 | 4,576 | No |
+| `projection/Groups/false/iterate` | Original | 708,325 | 583,922 | 0.82× | 758,577 | 642,178 | 0.85× | 5,633 | 2,464 | No |
+| `projection/Groups/false/iterate` | Control | 708,325 | 583,922 | 0.82× | 758,577 | 642,178 | 0.85× | 5,633 | 2,464 | No |
+| `projection/Groups/false/memo` | Original | 698,087 | 598,627 | 0.86× | 751,247 | 661,971 | 0.88× | 6,501 | 2,944 | No |
+| `projection/Groups/false/memo` | Control | 698,087 | 598,627 | 0.86× | 751,247 | 661,971 | 0.88× | 6,501 | 2,944 | No |
+| `projection/Groups/false/two_reads` | Original | 684,361 | 592,985 | 0.87× | 736,201 | 654,909 | 0.89× | 6,270 | 2,624 | No |
+| `projection/Groups/false/two_reads` | Control | 684,361 | 592,985 | 0.87× | 736,201 | 654,909 | 0.89× | 6,270 | 2,624 | No |
+| `projection/Groups/true/edit` | Original | 150,677 | 44,642 | 0.30× | 200,721 | 79,258 | 0.39× | 1,898 | 3,936 | No |
+| `projection/Groups/true/edit` | Control | 150,677 | 44,642 | 0.30× | 200,721 | 79,258 | 0.39× | 1,898 | 3,936 | No |
+| `projection/Groups/true/encode` | Original | 134,793 | 5,139 | 0.04× | 179,673 | 36,051 | 0.20× | 1,305 | 3,744 | No |
+| `projection/Groups/true/encode` | Control | 134,793 | 5,139 | 0.04× | 179,673 | 36,051 | 0.20× | 1,305 | 3,744 | No |
+| `projection/Groups/true/iterate` | Original | 155,181 | 5,014 | 0.03× | 201,301 | 36,090 | 0.18× | 1,342 | 1,632 | No |
+| `projection/Groups/true/iterate` | Control | 155,181 | 5,014 | 0.03× | 201,301 | 36,090 | 0.18× | 1,342 | 1,632 | No |
+| `projection/Groups/true/memo` | Original | 143,556 | 54,320 | 0.38× | 190,768 | 89,540 | 0.47× | 1,960 | 2,048 | No |
+| `projection/Groups/true/memo` | Control | 143,556 | 54,320 | 0.38× | 190,768 | 89,540 | 0.47× | 1,960 | 2,048 | No |
+| `projection/Groups/true/two_reads` | Original | 145,631 | 51,311 | 0.35× | 193,035 | 86,107 | 0.45× | 1,918 | 1,888 | No |
+| `projection/Groups/true/two_reads` | Control | 145,631 | 51,311 | 0.35× | 193,035 | 86,107 | 0.45× | 1,918 | 1,888 | No |
+| `projection/broken/FixedGroups/0/two_reads` | Original | 544,460 | 432,842 | 0.79× | 595,052 | 494,754 | 0.83× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/0/two_reads` | Control | 544,460 | 432,842 | 0.79× | 595,052 | 494,754 | 0.83× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/3/two_reads` | Original | 568,281 | 458,174 | 0.81× | 618,873 | 520,086 | 0.84× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/3/two_reads` | Control | 568,281 | 458,174 | 0.81× | 618,873 | 520,086 | 0.84× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/4/two_reads` | Original | 522,032 | 453,361 | 0.87× | 572,624 | 515,273 | 0.90× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/4/two_reads` | Control | 522,032 | 453,361 | 0.87× | 572,624 | 515,273 | 0.90× | 6,264 | 2,240 | No |
+| `projection/broken/FixedRows/0/two_reads` | Original | 273,484 | 230,517 | 0.84× | 323,464 | 282,169 | 0.87× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/0/two_reads` | Control | 273,484 | 230,517 | 0.84× | 323,464 | 282,169 | 0.87× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/3/two_reads` | Original | 297,305 | 259,842 | 0.87× | 347,285 | 311,494 | 0.90× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/3/two_reads` | Control | 297,305 | 259,842 | 0.87× | 347,285 | 311,494 | 0.90× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/4/two_reads` | Original | 251,056 | 255,029 | 1.02× | 301,036 | 306,681 | 1.02× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/4/two_reads` | Control | 251,056 | 255,029 | 1.02× | 301,036 | 306,681 | 1.02× | 4,720 | 1,760 | No |
+| `projection/broken/Groups/0/two_reads` | Original | 565,497 | 429,487 | 0.76× | 617,337 | 491,411 | 0.80× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/0/two_reads` | Control | 565,497 | 429,487 | 0.76× | 617,337 | 491,411 | 0.80× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/3/two_reads` | Original | 589,318 | 458,812 | 0.78× | 641,158 | 520,736 | 0.81× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/3/two_reads` | Control | 589,318 | 458,812 | 0.78× | 641,158 | 520,736 | 0.81× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/4/two_reads` | Original | 543,069 | 453,999 | 0.84× | 594,909 | 515,923 | 0.87× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/4/two_reads` | Control | 543,069 | 453,999 | 0.84× | 594,909 | 515,923 | 0.87× | 6,270 | 2,400 | No |
+| `projection/broken/List/0/two_reads` | Original | 404,122 | 126,785 | 0.31× | 449,482 | 171,789 | 0.38× | 3,762 | 2,016 | No |
+| `projection/broken/List/0/two_reads` | Control | 404,122 | 126,785 | 0.31× | 449,482 | 171,789 | 0.38× | 3,762 | 2,016 | No |
+| `projection/broken/List/3/two_reads` | Original | 427,943 | 60,919 | 0.14× | 473,303 | 105,923 | 0.22× | 3,762 | 1,952 | No |
+| `projection/broken/List/3/two_reads` | Control | 427,943 | 60,919 | 0.14× | 473,303 | 105,923 | 0.22× | 3,762 | 1,952 | No |
+| `projection/broken/List/4/two_reads` | Original | 381,694 | 122,696 | 0.32× | 427,054 | 167,700 | 0.39× | 3,762 | 2,016 | No |
+| `projection/broken/List/4/two_reads` | Control | 381,694 | 122,696 | 0.32× | 427,054 | 167,700 | 0.39× | 3,762 | 2,016 | No |
+| `ragged/table12/step7/reorderedfalse/remotetrue/shortfalse/Hash/16/8` | Original | 1,730,564 | 2,163,193 | 1.25× | 1,774,120 | 2,219,837 | 1.25× | 5,777 | 5,248 | No |
+| `ragged/table12/step7/reorderedfalse/remotetrue/shortfalse/Hash/16/8` | Control | 1,730,564 | 2,163,193 | 1.25× | 1,774,120 | 2,219,837 | 1.25× | 5,777 | 5,248 | No |
+| `ragged/table12/step7/reorderedtrue/remotefalse/shortfalse/Return/16/8` | Original | 1,723,731 | 1,135,441 | 0.66× | 1,769,715 | 1,197,769 | 0.68× | 6,372 | 11,648 | No |
+| `ragged/table12/step7/reorderedtrue/remotefalse/shortfalse/Return/16/8` | Control | 1,723,731 | 1,132,307 | 0.66× | 1,769,715 | 1,194,223 | 0.67× | 6,307 | 11,648 | No |
+| `ragged/table9/step5/reorderedfalse/remotetrue/shortfalse/Return/14/19` | Original | 1,535,571 | 1,900,106 | 1.24× | 1,579,835 | 1,955,214 | 1.24× | 5,477 | 9,440 | No |
+| `ragged/table9/step5/reorderedfalse/remotetrue/shortfalse/Return/14/19` | Control | 1,535,571 | 1,900,106 | 1.24× | 1,579,835 | 1,955,214 | 1.24× | 5,477 | 9,440 | No |
+| `ragged/table9/step5/reorderedtrue/remotefalse/shortfalse/Hash/14/19` | Original | 1,510,359 | 1,022,468 | 0.68× | 1,554,199 | 1,081,132 | 0.70× | 5,839 | 5,216 | No |
+| `ragged/table9/step5/reorderedtrue/remotefalse/shortfalse/Hash/14/19` | Control | 1,510,359 | 1,017,237 | 0.67× | 1,554,199 | 1,075,933 | 0.69× | 5,792 | 5,216 | No |
+| `recursion/mutual/12/41` | Original | 152,806 | 136,810 | 0.90× | 175,430 | 161,850 | 0.92× | 662 | 608 | No |
+| `recursion/mutual/12/41` | Control | 152,806 | 267,048 | 1.75× | 175,430 | 292,092 | 1.67× | 621 | 608 | No |
+| `recursion/mutual/2/41` | Original | 31,446 | 33,530 | 1.07× | 54,070 | 58,570 | 1.08× | 662 | 608 | No |
+| `recursion/mutual/2/41` | Control | 31,446 | 57,978 | 1.84× | 54,070 | 83,022 | 1.54× | 621 | 608 | No |
+| `recursion/mutual/23/41` | Original | 286,302 | 250,418 | 0.87× | 308,926 | 275,458 | 0.89× | 662 | 608 | No |
+| `recursion/mutual/23/41` | Control | 286,302 | 497,025 | 1.74× | 308,926 | 522,069 | 1.69× | 621 | 608 | No |
+| `recursion/unwind/12/43` | Original | 174,754 | 234,143 | 1.34× | 197,542 | 258,891 | 1.31× | 597 | 672 | No |
+| `recursion/unwind/12/43` | Control | 174,754 | 267,048 | 1.53× | 197,542 | 292,092 | 1.48× | 621 | 608 | No |
+| `recursion/unwind/2/43` | Original | 35,104 | 52,573 | 1.50× | 57,892 | 77,321 | 1.34× | 597 | 672 | No |
+| `recursion/unwind/2/43` | Control | 35,104 | 57,978 | 1.65× | 57,892 | 83,022 | 1.43× | 621 | 608 | No |
+| `recursion/unwind/23/43` | Original | 328,369 | 433,870 | 1.32× | 351,157 | 458,618 | 1.31× | 597 | 672 | No |
+| `recursion/unwind/23/43` | Control | 328,369 | 497,025 | 1.51× | 351,157 | 522,069 | 1.49× | 621 | 608 | No |
+| `reduction/helper/2/12/83` | Original | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/12/83` | Control | 31,618 | 85,812 | 2.71× | 55,554 | 115,596 | 2.08× | 1,399 | 832 | No |
+| `reduction/helper/2/2/83` | Original | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/2/83` | Control | 31,618 | 85,812 | 2.71× | 55,554 | 115,596 | 2.08× | 1,399 | 832 | No |
+| `reduction/helper/2/23/83` | Original | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/23/83` | Control | 31,618 | 85,812 | 2.71× | 55,554 | 115,596 | 2.08× | 1,399 | 832 | No |
+| `reduction/reverse/3/12/91` | Original | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/12/91` | Control | 34,182 | 93,090 | 2.72× | 58,294 | 123,370 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/2/91` | Original | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/2/91` | Control | 34,182 | 93,090 | 2.72× | 58,294 | 123,370 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/23/91` | Original | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/23/91` | Control | 34,182 | 93,090 | 2.72× | 58,294 | 123,370 | 2.12× | 1,466 | 832 | No |
+| `scalar_bytes/checked_runtime/12/21/19575` | Original | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/checked_runtime/12/21/19575` | Control | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/checked_runtime/12/32/19575` | Original | 16,841 | 16,892 | 1.00× | 39,629 | 39,680 | 1.00× | 245 | 480 | No |
+| `scalar_bytes/checked_runtime/12/32/19575` | Control | 16,841 | 16,892 | 1.00× | 39,629 | 39,680 | 1.00× | 245 | 480 | No |
+| `scalar_bytes/checked_runtime/12/44/19575` | Original | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/checked_runtime/12/44/19575` | Control | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/checked_runtime/12/53/19575` | Original | 8,662 | 8,739 | 1.01× | 31,450 | 31,527 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/checked_runtime/12/53/19575` | Control | 8,662 | 8,739 | 1.01× | 31,450 | 31,527 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/segments/12/21/19575` | Original | 22,682 | 19,926 | 0.88× | 46,002 | 43,022 | 0.94× | 269 | 544 | No |
+| `scalar_bytes/segments/12/21/19575` | Control | 22,682 | 19,926 | 0.88× | 46,002 | 43,022 | 0.94× | 269 | 544 | No |
+| `scalar_bytes/segments/12/32/19575` | Original | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× | 269 | 608 | No |
+| `scalar_bytes/segments/12/32/19575` | Control | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× | 269 | 608 | No |
+| `scalar_bytes/segments/12/44/19575` | Original | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× | 269 | 640 | No |
+| `scalar_bytes/segments/12/44/19575` | Control | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× | 269 | 640 | No |
+| `scalar_bytes/segments/12/53/19575` | Original | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× | 269 | 640 | No |
+| `scalar_bytes/segments/12/53/19575` | Control | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× | 269 | 640 | No |
+| `scratch/Digest/4/16/9/62/56` | Original | 51,546 | 76,034 | 1.48× | 85,430 | 111,990 | 1.31× | 1,468 | 640 | No |
+| `scratch/Digest/4/16/9/62/56` | Control | 51,546 | 76,034 | 1.48× | 85,430 | 111,990 | 1.31× | 1,468 | 640 | No |
+| `scratch/Reordered/6/14/13/48/55` | Original | 443,762 | 365,785 | 0.82× | 507,778 | 422,773 | 0.83× | 4,762 | 5,056 | No |
+| `scratch/Reordered/6/14/13/48/55` | Control | 443,762 | 365,785 | 0.82× | 507,778 | 422,773 | 0.83× | 4,762 | 5,056 | No |
+| `scratch/WithCopy/4/15/10/17/54` | Original | 334,506 | 275,121 | 0.82× | 388,234 | 323,489 | 0.83× | 3,640 | 2,944 | No |
+| `scratch/WithCopy/4/15/10/17/54` | Control | 334,506 | 275,121 | 0.82× | 388,234 | 323,489 | 0.83× | 3,640 | 2,944 | No |
+| `snapshot/6/4/29/true/true` | Original | 43,455 | 36,974 | 0.85× | 70,527 | 63,482 | 0.90× | 824 | 3,680 | No |
+| `snapshot/6/4/29/true/true` | Control | 43,455 | 36,974 | 0.85× | 70,527 | 63,482 | 0.90× | 824 | 3,680 | No |
+| `snapshot/6/7/22/false/false` | Original | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× | 14 | 192 | No |
+| `snapshot/6/7/22/false/false` | Control | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× | 14 | 192 | No |
+| `snapshot/8/5/37/false/true` | Original | 44,583 | 37,243 | 0.84× | 72,255 | 64,327 | 0.89× | 926 | 4,640 | No |
+| `snapshot/8/5/37/false/true` | Control | 44,583 | 37,243 | 0.84× | 72,255 | 64,327 | 0.89× | 926 | 4,640 | No |
+| `staged/EarlyExit/6/47/19/23/construct` | Original | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/EarlyExit/6/47/19/23/construct` | Control | 284,398 | 389,595 | 1.37× | 322,622 | 431,687 | 1.34× | 3,138 | 4,256 | No |
+| `staged/EarlyExit/6/47/19/23/finalize` | Original | 733,308 | 325,162 | 0.44× | 789,492 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/EarlyExit/6/47/19/23/finalize` | Control | 717,866 | 311,100 | 0.43× | 760,754 | 354,800 | 0.47× | 3,152 | 4,384 | No |
+| `staged/EarlyExit/6/47/19/23/literal` | Original | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/EarlyExit/6/47/19/23/literal` | Control | 2,755 | 2,755 | 1.00× | 29,835 | 29,835 | 1.00× | 1,047 | 3,456 | No |
+| `staged/EarlyExit/6/47/19/23/native` | Original | 608,175 | 509,003 | 0.84× | 664,359 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/EarlyExit/6/47/19/23/native` | Control | 596,739 | 1,342,298 | 2.25× | 635,539 | 1,395,678 | 2.20× | 4,538 | 4,128 | No |
+| `staged/Helper/6/47/19/23/construct` | Original | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/Helper/6/47/19/23/construct` | Control | 284,398 | 389,595 | 1.37× | 322,622 | 431,687 | 1.34× | 3,138 | 4,256 | No |
+| `staged/Helper/6/47/19/23/finalize` | Original | 729,302 | 325,162 | 0.45× | 785,486 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/Helper/6/47/19/23/finalize` | Control | 717,866 | 311,100 | 0.43× | 760,754 | 354,800 | 0.47× | 3,152 | 4,384 | No |
+| `staged/Helper/6/47/19/23/literal` | Original | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/Helper/6/47/19/23/literal` | Control | 2,755 | 2,755 | 1.00× | 29,835 | 29,835 | 1.00× | 1,047 | 3,456 | No |
+| `staged/Helper/6/47/19/23/native` | Original | 612,181 | 509,003 | 0.83× | 668,365 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Helper/6/47/19/23/native` | Control | 596,739 | 1,342,298 | 2.25× | 635,539 | 1,395,678 | 2.20× | 4,538 | 4,128 | No |
+| `staged/Sparse/6/47/19/23/construct` | Original | 301,583 | 332,433 | 1.10× | 357,931 | 403,361 | 1.13× | 7,176 | 4,704 | No |
+| `staged/Sparse/6/47/19/23/construct` | Control | 284,398 | 389,595 | 1.37× | 322,622 | 431,687 | 1.34× | 3,138 | 4,256 | No |
+| `staged/Sparse/6/47/19/23/finalize` | Original | 735,038 | 334,991 | 0.46× | 791,386 | 405,919 | 0.51× | 7,176 | 4,736 | No |
+| `staged/Sparse/6/47/19/23/finalize` | Control | 717,866 | 311,100 | 0.43× | 760,754 | 354,800 | 0.47× | 3,152 | 4,384 | No |
+| `staged/Sparse/6/47/19/23/literal` | Original | 13,628 | 11,291 | 0.83× | 69,976 | 82,219 | 1.17× | 7,176 | 3,936 | No |
+| `staged/Sparse/6/47/19/23/literal` | Control | 2,755 | 2,755 | 1.00× | 29,835 | 29,835 | 1.00× | 1,047 | 3,456 | No |
+| `staged/Sparse/6/47/19/23/native` | Original | 609,905 | 510,875 | 0.84× | 666,253 | 581,803 | 0.87× | 7,176 | 2,144 | No |
+| `staged/Sparse/6/47/19/23/native` | Control | 596,739 | 1,342,298 | 2.25× | 635,539 | 1,395,678 | 2.20× | 4,538 | 4,128 | No |
+
+</details>
+
+<details>
+<summary>Input helper (151 rows)</summary>
+
+| Input | Form | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 | Code bytes | Peak frame bytes | Above 3× |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `addition/mixed/12/13/77` | Input helper | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/mixed/2/13/77` | Input helper | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/mixed/23/13/77` | Input helper | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/reassigned/12/5/101` | Input helper | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/reassigned/2/5/101` | Input helper | 8,094 | 6,331 | 0.78× | 30,234 | 28,179 | 0.93× | 91 | 416 | No |
+| `addition/reassigned/23/5/101` | Input helper | 8,094 | 6,296 | 0.78× | 30,234 | 28,144 | 0.93× | 91 | 416 | No |
+| `array_reduction/11/1/Both/false/false` | Input helper | 19,344 | 15,839 | 0.82× | 50,204 | 47,455 | 0.95× | 1,811 | 448 | No |
+| `array_reduction/11/1/Both/true/true` | Input helper | 66,391 | 87,512 | 1.32× | 111,351 | 189,224 | 1.70× | 13,695 | 3,232 | No |
+| `array_reduction/11/11/Both/false/false` | Input helper | 118,294 | 57,918 | 0.49× | 149,154 | 89,534 | 0.60× | 1,811 | 448 | No |
+| `array_reduction/11/11/Both/true/true` | Input helper | 163,784 | 99,204 | 0.61× | 208,744 | 200,916 | 0.96× | 13,695 | 1,984 | No |
+| `array_reduction/11/12/Both/false/false` | Input helper | 117,922 | 52,937 | 0.45× | 148,782 | 84,553 | 0.57× | 1,811 | 224 | No |
+| `array_reduction/11/12/Both/true/true` | Input helper | 157,855 | 52,937 | 0.34× | 202,815 | 154,649 | 0.76× | 13,695 | 224 | No |
+| `array_reduction/11/6/Both/false/false` | Input helper | 68,819 | 37,793 | 0.55× | 99,679 | 69,409 | 0.70× | 1,811 | 448 | No |
+| `array_reduction/11/6/Both/true/true` | Input helper | 115,732 | 95,216 | 0.82× | 160,692 | 196,928 | 1.23× | 13,695 | 2,656 | No |
+| `consecutive/step4/extrafalse/rotatefalse/6/62/17` | Input helper | 606,688 | 668,782 | 1.10× | 649,604 | 715,438 | 1.10× | 3,595 | 5,952 | No |
+| `consecutive/step4/extratrue/rotatefalse/6/62/17` | Input helper | 620,367 | 682,498 | 1.10× | 663,739 | 729,306 | 1.10× | 3,638 | 6,688 | No |
+| `consecutive/step6/extrafalse/rotatetrue/14/43/13` | Input helper | 1,288,199 | 1,341,940 | 1.04× | 1,331,115 | 1,391,124 | 1.05× | 4,010 | 9,632 | No |
+| `consecutive/step6/extratrue/rotatetrue/14/43/13` | Input helper | 1,320,143 | 1,373,885 | 1.04× | 1,363,515 | 1,423,701 | 1.04× | 4,160 | 10,976 | No |
+| `cyclic/6/6/15/false/false` | Input helper | 130,391 | 153,547 | 1.18× | 165,031 | 193,391 | 1.17× | 3,388 | 3,584 | No |
+| `cyclic/8/6/19/true/true` | Input helper | 325,400 | 479,607 | 1.47× | 379,752 | 550,395 | 1.45× | 8,482 | 4,704 | No |
+| `cyclic/8/7/17/false/true` | Input helper | 419,664 | 620,539 | 1.48× | 482,976 | 703,727 | 1.46× | 10,466 | 4,704 | No |
+| `deferred/4/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Input helper | 164,694 | 277,496 | 1.68× | 192,990 | 317,724 | 1.65× | 2,883 | 992 | No |
+| `deferred/4/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Input helper | 145,652 | 219,737 | 1.51× | 173,948 | 259,965 | 1.49× | 2,883 | 800 | No |
+| `deferred/4/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000001` | Input helper | 149,470 | 226,967 | 1.52× | 177,766 | 267,195 | 1.50× | 2,883 | 800 | No |
+| `deferred/4/true/Some(4)/0000000000000000000000000000000000000000000000000000000000000001` | Input helper | 153,288 | 234,197 | 1.53× | 181,584 | 274,425 | 1.51× | 2,883 | 800 | No |
+| `digest/nested/11/128/59/107` | Input helper | 12,708 | 11,897 | 0.94× | 38,100 | 37,121 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/181/144/107` | Input helper | 12,720 | 11,909 | 0.94× | 38,112 | 37,133 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/182/60/107` | Input helper | 8,662 | 8,739 | 1.01× | 34,054 | 33,963 | 1.00× | 329 | 224 | No |
+| `digest/nested/11/2/1/107` | Input helper | 12,690 | 11,879 | 0.94× | 38,082 | 37,103 | 0.97× | 329 | 608 | No |
+| `digest/nested/11/63/17/107` | Input helper | 12,696 | 11,885 | 0.94× | 38,088 | 37,109 | 0.97× | 329 | 608 | No |
+| `digest/three_parts/11/128/59/107` | Input helper | 22,030 | 36,877 | 1.67× | 48,114 | 63,709 | 1.32× | 634 | 608 | No |
+| `digest/three_parts/11/181/144/107` | Input helper | 22,042 | 36,889 | 1.67× | 48,126 | 63,721 | 1.32× | 634 | 608 | No |
+| `digest/three_parts/11/182/60/107` | Input helper | 8,662 | 8,662 | 1.00× | 34,746 | 35,494 | 1.02× | 634 | 224 | No |
+| `digest/three_parts/11/2/1/107` | Input helper | 22,012 | 36,859 | 1.67× | 48,096 | 63,691 | 1.32× | 634 | 608 | No |
+| `digest/three_parts/11/63/17/107` | Input helper | 22,018 | 36,865 | 1.67× | 48,102 | 63,697 | 1.32× | 634 | 608 | No |
+| `dispatch/0d08020d0f0c/6/31/13` | Input helper | 38,910 | 48,451 | 1.25× | 78,486 | 82,959 | 1.06× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/2` | Input helper | 47,387 | 56,931 | 1.20× | 86,963 | 91,439 | 1.05× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/27` | Input helper | 64,320 | 73,901 | 1.15× | 103,896 | 108,409 | 1.04× | 1,808 | 576 | No |
+| `dispatch/0d08020d0f0c/6/31/8` | Input helper | 55,876 | 65,457 | 1.17× | 95,452 | 99,965 | 1.05× | 1,808 | 672 | No |
+| `growth/Rows/12/5/3/29/local` | Input helper | 9,372 | 8,590 | 0.92× | 32,560 | 31,626 | 0.97× | 185 | 768 | No |
+| `growth/Stream/21/6/1/51/reply-37-true` | Input helper | 617,914 | 827,532 | 1.34× | 662,382 | 880,700 | 1.33× | 4,774 | 3,648 | No |
+| `growth/TwoSnapshots/19/7/4/47/local` | Input helper | 486,482 | 531,814 | 1.09× | 531,926 | 581,446 | 1.09× | 4,286 | 2,624 | No |
+| `input_bits/helper/15/7/8192797898338113886` | Input helper | 37,541 | 56,227 | 1.50× | 61,629 | 82,803 | 1.34× | 932 | 704 | No |
+| `input_bits/helper/5/6/8192797898338113886` | Input helper | 37,541 | 56,227 | 1.50× | 61,581 | 82,755 | 1.34× | 932 | 704 | No |
+| `input_bits/helper/9/2/8192797898338113886` | Input helper | 37,541 | 56,227 | 1.50× | 61,629 | 82,803 | 1.34× | 932 | 704 | No |
+| `input_bits/high_word/15/7/8192797898338113886` | Input helper | 42,167 | 62,397 | 1.48× | 66,631 | 89,641 | 1.35× | 1,059 | 704 | No |
+| `input_bits/high_word/5/6/8192797898338113886` | Input helper | 42,167 | 62,397 | 1.48× | 66,583 | 89,593 | 1.35× | 1,059 | 704 | No |
+| `input_bits/high_word/9/2/8192797898338113886` | Input helper | 42,167 | 62,397 | 1.48× | 66,631 | 89,641 | 1.35× | 1,059 | 704 | No |
+| `opaque/List/false/edit` | Input helper | 503,987 | 442,834 | 0.88× | 549,851 | 489,422 | 0.89× | 4,033 | 4,032 | No |
+| `opaque/List/false/encode` | Input helper | 454,154 | 398,530 | 0.88× | 495,974 | 441,010 | 0.89× | 3,407 | 3,936 | No |
+| `opaque/List/false/iterate` | Input helper | 490,045 | 431,753 | 0.88× | 532,385 | 473,037 | 0.89× | 3,174 | 2,048 | No |
+| `opaque/List/false/memo` | Input helper | 505,701 | 437,515 | 0.87× | 551,769 | 483,811 | 0.88× | 3,993 | 2,432 | No |
+| `opaque/List/false/two_reads` | Input helper | 498,482 | 431,904 | 0.87× | 543,842 | 476,908 | 0.88× | 3,762 | 2,240 | No |
+| `opaque/List/true/edit` | Input helper | 128,166 | 44,472 | 0.35× | 173,702 | 77,108 | 0.44× | 1,706 | 3,360 | No |
+| `opaque/List/true/encode` | Input helper | 112,282 | 4,970 | 0.04× | 152,690 | 33,914 | 0.22× | 1,113 | 3,168 | No |
+| `opaque/List/true/iterate` | Input helper | 132,766 | 4,940 | 0.04× | 174,402 | 34,048 | 0.20× | 1,150 | 1,440 | No |
+| `opaque/List/true/memo` | Input helper | 121,061 | 54,215 | 0.45× | 163,801 | 87,431 | 0.53× | 1,768 | 1,728 | No |
+| `opaque/List/true/two_reads` | Input helper | 123,216 | 51,238 | 0.42× | 166,136 | 84,042 | 0.51× | 1,726 | 1,696 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Hash/6/47/22` | Input helper | 965,683 | 1,729,797 | 1.79× | 1,013,591 | 1,793,177 | 1.77× | 6,211 | 3,808 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Return/6/47/22` | Input helper | 974,710 | 1,716,762 | 1.76× | 1,023,526 | 1,779,330 | 1.74× | 6,103 | 8,160 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Snapshot/6/47/22` | Input helper | 1,993,756 | 1,945,368 | 0.98× | 2,045,408 | 2,031,876 | 0.99× | 9,551 | 15,136 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Hash/6/47/22` | Input helper | 1,253,195 | 1,248,494 | 1.00× | 1,309,147 | 1,311,778 | 1.00× | 5,749 | 4,480 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Return/6/47/22` | Input helper | 1,262,366 | 1,235,364 | 0.98× | 1,319,098 | 1,297,964 | 0.98× | 5,641 | 9,600 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Snapshot/6/47/22` | Input helper | 2,569,080 | 1,489,908 | 0.58× | 2,628,648 | 1,579,224 | 0.60× | 9,562 | 17,888 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Hash/6/47/22` | Input helper | 1,674,789 | 2,760,520 | 1.65× | 1,736,853 | 2,843,232 | 1.64× | 8,732 | 5,504 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Return/6/47/22` | Input helper | 1,684,331 | 2,748,006 | 1.63× | 1,747,303 | 2,830,034 | 1.62× | 8,624 | 12,544 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Snapshot/6/47/22` | Input helper | 3,413,208 | 3,029,121 | 0.89× | 3,478,888 | 3,139,873 | 0.90× | 12,794 | 23,712 | No |
+| `projection/FixedGroups/false/edit` | Input helper | 675,322 | 603,293 | 0.89× | 726,546 | 666,789 | 0.92× | 6,535 | 4,320 | No |
+| `projection/FixedGroups/false/encode` | Input helper | 612,540 | 527,933 | 0.86× | 658,900 | 584,097 | 0.89× | 5,391 | 4,096 | No |
+| `projection/FixedGroups/false/iterate` | Input helper | 687,288 | 583,284 | 0.85× | 735,680 | 641,400 | 0.87× | 5,627 | 2,304 | No |
+| `projection/FixedGroups/false/memo` | Input helper | 677,019 | 597,957 | 0.88× | 728,319 | 661,161 | 0.91× | 6,495 | 2,656 | No |
+| `projection/FixedGroups/false/two_reads` | Input helper | 669,801 | 592,346 | 0.88× | 720,393 | 654,258 | 0.91× | 6,264 | 2,464 | No |
+| `projection/FixedGroups/true/edit` | Input helper | 146,543 | 44,500 | 0.30× | 193,823 | 76,916 | 0.40× | 1,738 | 3,456 | No |
+| `projection/FixedGroups/true/encode` | Input helper | 130,659 | 4,998 | 0.04× | 172,903 | 33,698 | 0.19× | 1,145 | 3,264 | No |
+| `projection/FixedGroups/true/iterate` | Input helper | 151,127 | 4,953 | 0.03× | 194,611 | 33,817 | 0.17× | 1,182 | 1,472 | No |
+| `projection/FixedGroups/true/memo` | Input helper | 139,422 | 54,227 | 0.39× | 183,870 | 87,223 | 0.47× | 1,800 | 1,760 | No |
+| `projection/FixedGroups/true/two_reads` | Input helper | 141,577 | 51,250 | 0.36× | 186,345 | 83,834 | 0.45× | 1,758 | 1,728 | No |
+| `projection/FixedRows/false/edit` | Input helper | 397,677 | 389,433 | 0.98× | 448,289 | 442,553 | 0.99× | 4,991 | 3,072 | No |
+| `projection/FixedRows/false/encode` | Input helper | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× | 4,083 | 2,912 | No |
+| `projection/FixedRows/false/iterate` | Input helper | 383,666 | 355,692 | 0.93× | 432,058 | 403,932 | 0.93× | 4,187 | 1,888 | No |
+| `projection/FixedRows/false/memo` | Input helper | 406,028 | 384,274 | 0.95× | 457,328 | 437,218 | 0.96× | 4,951 | 2,112 | No |
+| `projection/FixedRows/false/two_reads` | Input helper | 392,348 | 378,679 | 0.97× | 442,328 | 430,331 | 0.97× | 4,720 | 1,984 | No |
+| `projection/FixedRows/true/edit` | Input helper | 88,720 | 44,164 | 0.50× | 124,688 | 74,216 | 0.60× | 1,354 | 2,304 | No |
+| `projection/FixedRows/true/encode` | Input helper | 72,836 | 4,662 | 0.06× | 106,276 | 31,034 | 0.29× | 761 | 2,112 | No |
+| `projection/FixedRows/true/iterate` | Input helper | 83,237 | 4,807 | 0.06× | 117,349 | 31,331 | 0.27× | 798 | 1,088 | No |
+| `projection/FixedRows/true/memo` | Input helper | 81,770 | 54,066 | 0.66× | 116,422 | 84,722 | 0.73× | 1,416 | 1,312 | No |
+| `projection/FixedRows/true/two_reads` | Input helper | 83,943 | 51,104 | 0.61× | 118,667 | 81,336 | 0.69× | 1,374 | 1,344 | No |
+| `projection/Groups/false/edit` | Input helper | 689,963 | 604,013 | 0.88× | 742,435 | 667,509 | 0.90× | 6,541 | 4,800 | No |
+| `projection/Groups/false/encode` | Input helper | 633,658 | 528,652 | 0.83× | 681,878 | 584,828 | 0.86× | 5,397 | 4,576 | No |
+| `projection/Groups/false/iterate` | Input helper | 708,325 | 583,922 | 0.82× | 758,577 | 642,178 | 0.85× | 5,633 | 2,464 | No |
+| `projection/Groups/false/memo` | Input helper | 698,087 | 598,627 | 0.86× | 751,247 | 661,971 | 0.88× | 6,501 | 2,944 | No |
+| `projection/Groups/false/two_reads` | Input helper | 684,361 | 592,985 | 0.87× | 736,201 | 654,909 | 0.89× | 6,270 | 2,624 | No |
+| `projection/Groups/true/edit` | Input helper | 150,677 | 44,642 | 0.30× | 200,721 | 79,258 | 0.39× | 1,898 | 3,936 | No |
+| `projection/Groups/true/encode` | Input helper | 134,793 | 5,139 | 0.04× | 179,673 | 36,051 | 0.20× | 1,305 | 3,744 | No |
+| `projection/Groups/true/iterate` | Input helper | 155,181 | 5,014 | 0.03× | 201,301 | 36,090 | 0.18× | 1,342 | 1,632 | No |
+| `projection/Groups/true/memo` | Input helper | 143,556 | 54,320 | 0.38× | 190,768 | 89,540 | 0.47× | 1,960 | 2,048 | No |
+| `projection/Groups/true/two_reads` | Input helper | 145,631 | 51,311 | 0.35× | 193,035 | 86,107 | 0.45× | 1,918 | 1,888 | No |
+| `projection/broken/FixedGroups/0/two_reads` | Input helper | 544,460 | 432,842 | 0.79× | 595,052 | 494,754 | 0.83× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/3/two_reads` | Input helper | 568,281 | 458,174 | 0.81× | 618,873 | 520,086 | 0.84× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/4/two_reads` | Input helper | 522,032 | 453,361 | 0.87× | 572,624 | 515,273 | 0.90× | 6,264 | 2,240 | No |
+| `projection/broken/FixedRows/0/two_reads` | Input helper | 273,484 | 230,517 | 0.84× | 323,464 | 282,169 | 0.87× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/3/two_reads` | Input helper | 297,305 | 259,842 | 0.87× | 347,285 | 311,494 | 0.90× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/4/two_reads` | Input helper | 251,056 | 255,029 | 1.02× | 301,036 | 306,681 | 1.02× | 4,720 | 1,760 | No |
+| `projection/broken/Groups/0/two_reads` | Input helper | 565,497 | 429,487 | 0.76× | 617,337 | 491,411 | 0.80× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/3/two_reads` | Input helper | 589,318 | 458,812 | 0.78× | 641,158 | 520,736 | 0.81× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/4/two_reads` | Input helper | 543,069 | 453,999 | 0.84× | 594,909 | 515,923 | 0.87× | 6,270 | 2,400 | No |
+| `projection/broken/List/0/two_reads` | Input helper | 404,122 | 126,785 | 0.31× | 449,482 | 171,789 | 0.38× | 3,762 | 2,016 | No |
+| `projection/broken/List/3/two_reads` | Input helper | 427,943 | 60,919 | 0.14× | 473,303 | 105,923 | 0.22× | 3,762 | 1,952 | No |
+| `projection/broken/List/4/two_reads` | Input helper | 381,694 | 122,696 | 0.32× | 427,054 | 167,700 | 0.39× | 3,762 | 2,016 | No |
+| `ragged/table12/step7/reorderedfalse/remotetrue/shortfalse/Hash/16/8` | Input helper | 1,730,564 | 2,163,193 | 1.25× | 1,774,120 | 2,219,837 | 1.25× | 5,777 | 5,248 | No |
+| `ragged/table12/step7/reorderedtrue/remotefalse/shortfalse/Return/16/8` | Input helper | 1,723,731 | 1,135,441 | 0.66× | 1,769,715 | 1,197,769 | 0.68× | 6,372 | 11,648 | No |
+| `ragged/table9/step5/reorderedfalse/remotetrue/shortfalse/Return/14/19` | Input helper | 1,535,571 | 1,900,106 | 1.24× | 1,579,835 | 1,955,214 | 1.24× | 5,477 | 9,440 | No |
+| `ragged/table9/step5/reorderedtrue/remotefalse/shortfalse/Hash/14/19` | Input helper | 1,510,359 | 1,022,468 | 0.68× | 1,554,199 | 1,081,132 | 0.70× | 5,839 | 5,216 | No |
+| `recursion/mutual/12/41` | Input helper | 152,806 | 136,810 | 0.90× | 175,430 | 161,850 | 0.92× | 662 | 608 | No |
+| `recursion/mutual/2/41` | Input helper | 31,446 | 33,530 | 1.07× | 54,070 | 58,570 | 1.08× | 662 | 608 | No |
+| `recursion/mutual/23/41` | Input helper | 286,302 | 250,418 | 0.87× | 308,926 | 275,458 | 0.89× | 662 | 608 | No |
+| `recursion/unwind/12/43` | Input helper | 174,754 | 234,143 | 1.34× | 197,542 | 258,891 | 1.31× | 597 | 672 | No |
+| `recursion/unwind/2/43` | Input helper | 35,104 | 52,573 | 1.50× | 57,892 | 77,321 | 1.34× | 597 | 672 | No |
+| `recursion/unwind/23/43` | Input helper | 328,369 | 433,870 | 1.32× | 351,157 | 458,618 | 1.31× | 597 | 672 | No |
+| `reduction/helper/2/12/83` | Input helper | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/2/83` | Input helper | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/23/83` | Input helper | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/reverse/3/12/91` | Input helper | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/2/91` | Input helper | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/23/91` | Input helper | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `scalar_bytes/checked_runtime/12/21/19575` | Input helper | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/checked_runtime/12/32/19575` | Input helper | 16,841 | 16,892 | 1.00× | 39,629 | 39,680 | 1.00× | 245 | 480 | No |
+| `scalar_bytes/checked_runtime/12/44/19575` | Input helper | 12,681 | 12,732 | 1.00× | 35,469 | 35,520 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/checked_runtime/12/53/19575` | Input helper | 8,662 | 8,739 | 1.01× | 31,450 | 31,527 | 1.00× | 245 | 224 | No |
+| `scalar_bytes/segments/12/21/19575` | Input helper | 22,682 | 19,926 | 0.88× | 46,002 | 43,022 | 0.94× | 269 | 544 | No |
+| `scalar_bytes/segments/12/32/19575` | Input helper | 22,740 | 19,941 | 0.88× | 46,060 | 43,037 | 0.93× | 269 | 608 | No |
+| `scalar_bytes/segments/12/44/19575` | Input helper | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× | 269 | 640 | No |
+| `scalar_bytes/segments/12/53/19575` | Input helper | 22,743 | 19,987 | 0.88× | 46,063 | 43,083 | 0.94× | 269 | 640 | No |
+| `scratch/Digest/4/16/9/62/56` | Input helper | 51,546 | 76,034 | 1.48× | 85,430 | 111,990 | 1.31× | 1,468 | 640 | No |
+| `scratch/Reordered/6/14/13/48/55` | Input helper | 443,762 | 365,785 | 0.82× | 507,778 | 422,773 | 0.83× | 4,762 | 5,056 | No |
+| `scratch/WithCopy/4/15/10/17/54` | Input helper | 334,506 | 275,121 | 0.82× | 388,234 | 323,489 | 0.83× | 3,640 | 2,944 | No |
+| `snapshot/6/4/29/true/true` | Input helper | 43,455 | 36,974 | 0.85× | 70,527 | 63,482 | 0.90× | 824 | 3,680 | No |
+| `snapshot/6/7/22/false/false` | Input helper | 1,288 | 1,288 | 1.00× | 22,784 | 22,784 | 1.00× | 14 | 192 | No |
+| `snapshot/8/5/37/false/true` | Input helper | 44,583 | 37,243 | 0.84× | 72,255 | 64,327 | 0.89× | 926 | 4,640 | No |
+| `staged/EarlyExit/6/47/19/23/construct` | Input helper | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/EarlyExit/6/47/19/23/finalize` | Input helper | 733,308 | 325,162 | 0.44× | 789,492 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/EarlyExit/6/47/19/23/literal` | Input helper | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/EarlyExit/6/47/19/23/native` | Input helper | 608,175 | 509,003 | 0.84× | 664,359 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Helper/6/47/19/23/construct` | Input helper | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/Helper/6/47/19/23/finalize` | Input helper | 729,302 | 325,162 | 0.45× | 785,486 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/Helper/6/47/19/23/literal` | Input helper | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/Helper/6/47/19/23/native` | Input helper | 612,181 | 509,003 | 0.83× | 668,365 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Sparse/6/47/19/23/construct` | Input helper | 301,583 | 332,433 | 1.10× | 357,931 | 403,361 | 1.13× | 7,176 | 4,704 | No |
+| `staged/Sparse/6/47/19/23/finalize` | Input helper | 735,038 | 334,991 | 0.46× | 791,386 | 405,919 | 0.51× | 7,176 | 4,736 | No |
+| `staged/Sparse/6/47/19/23/literal` | Input helper | 13,628 | 11,291 | 0.83× | 69,976 | 82,219 | 1.17× | 7,176 | 3,936 | No |
+| `staged/Sparse/6/47/19/23/native` | Input helper | 609,905 | 510,875 | 0.84× | 666,253 | 581,803 | 0.87× | 7,176 | 2,144 | No |
+
+</details>
+
+<details>
+<summary>Inverted condition (118 rows)</summary>
+
+| Input | Form | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 | Code bytes | Peak frame bytes | Above 3× |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `array_reduction/11/1/Both/false/false` | Inverted condition | 19,344 | 15,839 | 0.82× | 50,204 | 47,455 | 0.95× | 1,811 | 448 | No |
+| `array_reduction/11/1/Both/true/true` | Inverted condition | 66,391 | 87,512 | 1.32× | 111,351 | 189,224 | 1.70× | 13,695 | 3,232 | No |
+| `array_reduction/11/11/Both/false/false` | Inverted condition | 118,294 | 57,918 | 0.49× | 149,154 | 89,534 | 0.60× | 1,811 | 448 | No |
+| `array_reduction/11/11/Both/true/true` | Inverted condition | 163,784 | 99,204 | 0.61× | 208,744 | 200,916 | 0.96× | 13,695 | 1,984 | No |
+| `array_reduction/11/12/Both/false/false` | Inverted condition | 117,922 | 52,937 | 0.45× | 148,782 | 84,553 | 0.57× | 1,811 | 224 | No |
+| `array_reduction/11/12/Both/true/true` | Inverted condition | 157,855 | 52,937 | 0.34× | 202,815 | 154,649 | 0.76× | 13,695 | 224 | No |
+| `array_reduction/11/6/Both/false/false` | Inverted condition | 68,819 | 37,793 | 0.55× | 99,679 | 69,409 | 0.70× | 1,811 | 448 | No |
+| `array_reduction/11/6/Both/true/true` | Inverted condition | 115,732 | 95,216 | 0.82× | 160,692 | 196,928 | 1.23× | 13,695 | 2,656 | No |
+| `consecutive/step4/extrafalse/rotatefalse/6/62/17` | Inverted condition | 606,688 | 668,782 | 1.10× | 649,604 | 715,438 | 1.10× | 3,595 | 5,952 | No |
+| `consecutive/step4/extratrue/rotatefalse/6/62/17` | Inverted condition | 620,367 | 682,498 | 1.10× | 663,739 | 729,306 | 1.10× | 3,638 | 6,688 | No |
+| `consecutive/step6/extrafalse/rotatetrue/14/43/13` | Inverted condition | 1,288,199 | 1,341,940 | 1.04× | 1,331,115 | 1,391,124 | 1.05× | 4,010 | 9,632 | No |
+| `consecutive/step6/extratrue/rotatetrue/14/43/13` | Inverted condition | 1,320,143 | 1,373,885 | 1.04× | 1,363,515 | 1,423,701 | 1.04× | 4,160 | 10,976 | No |
+| `cyclic/6/6/15/false/false` | Inverted condition | 130,391 | 153,547 | 1.18× | 165,031 | 193,391 | 1.17× | 3,388 | 3,584 | No |
+| `cyclic/8/6/19/true/true` | Inverted condition | 325,400 | 479,607 | 1.47× | 379,752 | 550,395 | 1.45× | 8,482 | 4,704 | No |
+| `cyclic/8/7/17/false/true` | Inverted condition | 419,664 | 620,539 | 1.48× | 482,976 | 703,727 | 1.46× | 10,466 | 4,704 | No |
+| `deferred/4/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Inverted condition | 164,694 | 277,496 | 1.68× | 192,990 | 317,724 | 1.65× | 2,883 | 992 | No |
+| `deferred/4/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Inverted condition | 145,652 | 219,737 | 1.51× | 173,948 | 259,965 | 1.49× | 2,883 | 800 | No |
+| `deferred/4/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000001` | Inverted condition | 149,470 | 226,967 | 1.52× | 177,766 | 267,195 | 1.50× | 2,883 | 800 | No |
+| `deferred/4/true/Some(4)/0000000000000000000000000000000000000000000000000000000000000001` | Inverted condition | 153,288 | 234,197 | 1.53× | 181,584 | 274,425 | 1.51× | 2,883 | 800 | No |
+| `dispatch/0d08020d0f0c/6/31/13` | Inverted condition | 38,910 | 48,451 | 1.25× | 78,486 | 82,959 | 1.06× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/2` | Inverted condition | 47,387 | 56,931 | 1.20× | 86,963 | 91,439 | 1.05× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/27` | Inverted condition | 64,320 | 73,901 | 1.15× | 103,896 | 108,409 | 1.04× | 1,808 | 576 | No |
+| `dispatch/0d08020d0f0c/6/31/8` | Inverted condition | 55,876 | 65,457 | 1.17× | 95,452 | 99,965 | 1.05× | 1,808 | 672 | No |
+| `growth/Rows/12/5/3/29/local` | Inverted condition | 9,372 | 8,590 | 0.92× | 32,560 | 31,626 | 0.97× | 185 | 768 | No |
+| `growth/Stream/21/6/1/51/reply-37-true` | Inverted condition | 617,914 | 827,532 | 1.34× | 662,382 | 880,700 | 1.33× | 4,774 | 3,648 | No |
+| `growth/TwoSnapshots/19/7/4/47/local` | Inverted condition | 486,482 | 531,814 | 1.09× | 531,926 | 581,446 | 1.09× | 4,286 | 2,624 | No |
+| `opaque/List/false/edit` | Inverted condition | 503,987 | 442,834 | 0.88× | 549,851 | 489,422 | 0.89× | 4,033 | 4,032 | No |
+| `opaque/List/false/encode` | Inverted condition | 454,154 | 398,530 | 0.88× | 495,974 | 441,010 | 0.89× | 3,407 | 3,936 | No |
+| `opaque/List/false/iterate` | Inverted condition | 490,045 | 431,753 | 0.88× | 532,385 | 473,037 | 0.89× | 3,174 | 2,048 | No |
+| `opaque/List/false/memo` | Inverted condition | 505,701 | 437,515 | 0.87× | 551,769 | 483,811 | 0.88× | 3,993 | 2,432 | No |
+| `opaque/List/false/two_reads` | Inverted condition | 498,482 | 431,904 | 0.87× | 543,842 | 476,908 | 0.88× | 3,762 | 2,240 | No |
+| `opaque/List/true/edit` | Inverted condition | 128,166 | 44,472 | 0.35× | 173,702 | 77,108 | 0.44× | 1,706 | 3,360 | No |
+| `opaque/List/true/encode` | Inverted condition | 112,282 | 4,970 | 0.04× | 152,690 | 33,914 | 0.22× | 1,113 | 3,168 | No |
+| `opaque/List/true/iterate` | Inverted condition | 132,766 | 4,940 | 0.04× | 174,402 | 34,048 | 0.20× | 1,150 | 1,440 | No |
+| `opaque/List/true/memo` | Inverted condition | 121,061 | 54,215 | 0.45× | 163,801 | 87,431 | 0.53× | 1,768 | 1,728 | No |
+| `opaque/List/true/two_reads` | Inverted condition | 123,216 | 51,238 | 0.42× | 166,136 | 84,042 | 0.51× | 1,726 | 1,696 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Hash/6/47/22` | Inverted condition | 965,683 | 1,729,797 | 1.79× | 1,013,591 | 1,793,177 | 1.77× | 6,211 | 3,808 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Return/6/47/22` | Inverted condition | 974,710 | 1,716,762 | 1.76× | 1,023,526 | 1,779,330 | 1.74× | 6,103 | 8,160 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Snapshot/6/47/22` | Inverted condition | 1,993,756 | 1,945,368 | 0.98× | 2,045,408 | 2,031,876 | 0.99× | 9,551 | 15,136 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Hash/6/47/22` | Inverted condition | 1,253,195 | 1,248,494 | 1.00× | 1,309,147 | 1,311,778 | 1.00× | 5,749 | 4,480 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Return/6/47/22` | Inverted condition | 1,262,366 | 1,235,364 | 0.98× | 1,319,098 | 1,297,964 | 0.98× | 5,641 | 9,600 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Snapshot/6/47/22` | Inverted condition | 2,569,080 | 1,489,908 | 0.58× | 2,628,648 | 1,579,224 | 0.60× | 9,562 | 17,888 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Hash/6/47/22` | Inverted condition | 1,674,789 | 2,760,520 | 1.65× | 1,736,853 | 2,843,232 | 1.64× | 8,732 | 5,504 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Return/6/47/22` | Inverted condition | 1,684,331 | 2,748,006 | 1.63× | 1,747,303 | 2,830,034 | 1.62× | 8,624 | 12,544 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Snapshot/6/47/22` | Inverted condition | 3,413,208 | 3,029,121 | 0.89× | 3,478,888 | 3,139,873 | 0.90× | 12,794 | 23,712 | No |
+| `projection/FixedGroups/false/edit` | Inverted condition | 675,322 | 603,293 | 0.89× | 726,546 | 666,789 | 0.92× | 6,535 | 4,320 | No |
+| `projection/FixedGroups/false/encode` | Inverted condition | 612,540 | 527,933 | 0.86× | 658,900 | 584,097 | 0.89× | 5,391 | 4,096 | No |
+| `projection/FixedGroups/false/iterate` | Inverted condition | 687,288 | 583,284 | 0.85× | 735,680 | 641,400 | 0.87× | 5,627 | 2,304 | No |
+| `projection/FixedGroups/false/memo` | Inverted condition | 677,019 | 597,957 | 0.88× | 728,319 | 661,161 | 0.91× | 6,495 | 2,656 | No |
+| `projection/FixedGroups/false/two_reads` | Inverted condition | 669,801 | 592,346 | 0.88× | 720,393 | 654,258 | 0.91× | 6,264 | 2,464 | No |
+| `projection/FixedGroups/true/edit` | Inverted condition | 146,543 | 44,500 | 0.30× | 193,823 | 76,916 | 0.40× | 1,738 | 3,456 | No |
+| `projection/FixedGroups/true/encode` | Inverted condition | 130,659 | 4,998 | 0.04× | 172,903 | 33,698 | 0.19× | 1,145 | 3,264 | No |
+| `projection/FixedGroups/true/iterate` | Inverted condition | 151,127 | 4,953 | 0.03× | 194,611 | 33,817 | 0.17× | 1,182 | 1,472 | No |
+| `projection/FixedGroups/true/memo` | Inverted condition | 139,422 | 54,227 | 0.39× | 183,870 | 87,223 | 0.47× | 1,800 | 1,760 | No |
+| `projection/FixedGroups/true/two_reads` | Inverted condition | 141,577 | 51,250 | 0.36× | 186,345 | 83,834 | 0.45× | 1,758 | 1,728 | No |
+| `projection/FixedRows/false/edit` | Inverted condition | 397,677 | 389,433 | 0.98× | 448,289 | 442,553 | 0.99× | 4,991 | 3,072 | No |
+| `projection/FixedRows/false/encode` | Inverted condition | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× | 4,083 | 2,912 | No |
+| `projection/FixedRows/false/iterate` | Inverted condition | 383,666 | 355,692 | 0.93× | 432,058 | 403,932 | 0.93× | 4,187 | 1,888 | No |
+| `projection/FixedRows/false/memo` | Inverted condition | 406,028 | 384,274 | 0.95× | 457,328 | 437,218 | 0.96× | 4,951 | 2,112 | No |
+| `projection/FixedRows/false/two_reads` | Inverted condition | 392,348 | 378,679 | 0.97× | 442,328 | 430,331 | 0.97× | 4,720 | 1,984 | No |
+| `projection/FixedRows/true/edit` | Inverted condition | 88,720 | 44,164 | 0.50× | 124,688 | 74,216 | 0.60× | 1,354 | 2,304 | No |
+| `projection/FixedRows/true/encode` | Inverted condition | 72,836 | 4,662 | 0.06× | 106,276 | 31,034 | 0.29× | 761 | 2,112 | No |
+| `projection/FixedRows/true/iterate` | Inverted condition | 83,237 | 4,807 | 0.06× | 117,349 | 31,331 | 0.27× | 798 | 1,088 | No |
+| `projection/FixedRows/true/memo` | Inverted condition | 81,770 | 54,066 | 0.66× | 116,422 | 84,722 | 0.73× | 1,416 | 1,312 | No |
+| `projection/FixedRows/true/two_reads` | Inverted condition | 83,943 | 51,104 | 0.61× | 118,667 | 81,336 | 0.69× | 1,374 | 1,344 | No |
+| `projection/Groups/false/edit` | Inverted condition | 689,963 | 604,013 | 0.88× | 742,435 | 667,509 | 0.90× | 6,541 | 4,800 | No |
+| `projection/Groups/false/encode` | Inverted condition | 633,658 | 528,652 | 0.83× | 681,878 | 584,828 | 0.86× | 5,397 | 4,576 | No |
+| `projection/Groups/false/iterate` | Inverted condition | 708,325 | 583,922 | 0.82× | 758,577 | 642,178 | 0.85× | 5,633 | 2,464 | No |
+| `projection/Groups/false/memo` | Inverted condition | 698,087 | 598,627 | 0.86× | 751,247 | 661,971 | 0.88× | 6,501 | 2,944 | No |
+| `projection/Groups/false/two_reads` | Inverted condition | 684,361 | 592,985 | 0.87× | 736,201 | 654,909 | 0.89× | 6,270 | 2,624 | No |
+| `projection/Groups/true/edit` | Inverted condition | 150,677 | 44,642 | 0.30× | 200,721 | 79,258 | 0.39× | 1,898 | 3,936 | No |
+| `projection/Groups/true/encode` | Inverted condition | 134,793 | 5,139 | 0.04× | 179,673 | 36,051 | 0.20× | 1,305 | 3,744 | No |
+| `projection/Groups/true/iterate` | Inverted condition | 155,181 | 5,014 | 0.03× | 201,301 | 36,090 | 0.18× | 1,342 | 1,632 | No |
+| `projection/Groups/true/memo` | Inverted condition | 143,556 | 54,320 | 0.38× | 190,768 | 89,540 | 0.47× | 1,960 | 2,048 | No |
+| `projection/Groups/true/two_reads` | Inverted condition | 145,631 | 51,311 | 0.35× | 193,035 | 86,107 | 0.45× | 1,918 | 1,888 | No |
+| `projection/broken/FixedGroups/0/two_reads` | Inverted condition | 544,460 | 432,842 | 0.79× | 595,052 | 494,754 | 0.83× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/3/two_reads` | Inverted condition | 568,281 | 458,174 | 0.81× | 618,873 | 520,086 | 0.84× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/4/two_reads` | Inverted condition | 522,032 | 453,361 | 0.87× | 572,624 | 515,273 | 0.90× | 6,264 | 2,240 | No |
+| `projection/broken/FixedRows/0/two_reads` | Inverted condition | 273,484 | 230,517 | 0.84× | 323,464 | 282,169 | 0.87× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/3/two_reads` | Inverted condition | 297,305 | 259,842 | 0.87× | 347,285 | 311,494 | 0.90× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/4/two_reads` | Inverted condition | 251,056 | 255,029 | 1.02× | 301,036 | 306,681 | 1.02× | 4,720 | 1,760 | No |
+| `projection/broken/Groups/0/two_reads` | Inverted condition | 565,497 | 429,487 | 0.76× | 617,337 | 491,411 | 0.80× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/3/two_reads` | Inverted condition | 589,318 | 458,812 | 0.78× | 641,158 | 520,736 | 0.81× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/4/two_reads` | Inverted condition | 543,069 | 453,999 | 0.84× | 594,909 | 515,923 | 0.87× | 6,270 | 2,400 | No |
+| `projection/broken/List/0/two_reads` | Inverted condition | 404,122 | 126,785 | 0.31× | 449,482 | 171,789 | 0.38× | 3,762 | 2,016 | No |
+| `projection/broken/List/3/two_reads` | Inverted condition | 427,943 | 60,919 | 0.14× | 473,303 | 105,923 | 0.22× | 3,762 | 1,952 | No |
+| `projection/broken/List/4/two_reads` | Inverted condition | 381,694 | 122,696 | 0.32× | 427,054 | 167,700 | 0.39× | 3,762 | 2,016 | No |
+| `ragged/table12/step7/reorderedfalse/remotetrue/shortfalse/Hash/16/8` | Inverted condition | 1,730,564 | 2,163,193 | 1.25× | 1,774,120 | 2,219,837 | 1.25× | 5,777 | 5,248 | No |
+| `ragged/table12/step7/reorderedtrue/remotefalse/shortfalse/Return/16/8` | Inverted condition | 1,723,731 | 1,135,441 | 0.66× | 1,769,715 | 1,197,769 | 0.68× | 6,372 | 11,648 | No |
+| `ragged/table9/step5/reorderedfalse/remotetrue/shortfalse/Return/14/19` | Inverted condition | 1,535,571 | 1,900,106 | 1.24× | 1,579,835 | 1,955,214 | 1.24× | 5,477 | 9,440 | No |
+| `ragged/table9/step5/reorderedtrue/remotefalse/shortfalse/Hash/14/19` | Inverted condition | 1,510,359 | 1,022,468 | 0.68× | 1,554,199 | 1,081,132 | 0.70× | 5,839 | 5,216 | No |
+| `recursion/mutual/12/41` | Inverted condition | 152,806 | 136,810 | 0.90× | 175,430 | 161,850 | 0.92× | 662 | 608 | No |
+| `recursion/mutual/2/41` | Inverted condition | 31,446 | 33,530 | 1.07× | 54,070 | 58,570 | 1.08× | 662 | 608 | No |
+| `recursion/mutual/23/41` | Inverted condition | 286,302 | 250,418 | 0.87× | 308,926 | 275,458 | 0.89× | 662 | 608 | No |
+| `recursion/unwind/12/43` | Inverted condition | 174,754 | 234,143 | 1.34× | 197,542 | 258,891 | 1.31× | 597 | 672 | No |
+| `recursion/unwind/2/43` | Inverted condition | 35,104 | 52,573 | 1.50× | 57,892 | 77,321 | 1.34× | 597 | 672 | No |
+| `recursion/unwind/23/43` | Inverted condition | 328,369 | 433,870 | 1.32× | 351,157 | 458,618 | 1.31× | 597 | 672 | No |
+| `reduction/helper/2/12/83` | Inverted condition | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/2/83` | Inverted condition | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/23/83` | Inverted condition | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/reverse/3/12/91` | Inverted condition | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/2/91` | Inverted condition | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/23/91` | Inverted condition | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `scratch/Digest/4/16/9/62/56` | Inverted condition | 51,546 | 76,034 | 1.48× | 85,430 | 111,990 | 1.31× | 1,468 | 640 | No |
+| `scratch/Reordered/6/14/13/48/55` | Inverted condition | 443,762 | 365,785 | 0.82× | 507,778 | 422,773 | 0.83× | 4,762 | 5,056 | No |
+| `scratch/WithCopy/4/15/10/17/54` | Inverted condition | 334,506 | 275,121 | 0.82× | 388,234 | 323,489 | 0.83× | 3,640 | 2,944 | No |
+| `staged/EarlyExit/6/47/19/23/construct` | Inverted condition | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/EarlyExit/6/47/19/23/finalize` | Inverted condition | 733,308 | 325,162 | 0.44× | 789,492 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/EarlyExit/6/47/19/23/literal` | Inverted condition | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/EarlyExit/6/47/19/23/native` | Inverted condition | 608,175 | 509,003 | 0.84× | 664,359 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Helper/6/47/19/23/construct` | Inverted condition | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/Helper/6/47/19/23/finalize` | Inverted condition | 729,302 | 325,162 | 0.45× | 785,486 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/Helper/6/47/19/23/literal` | Inverted condition | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/Helper/6/47/19/23/native` | Inverted condition | 612,181 | 509,003 | 0.83× | 668,365 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Sparse/6/47/19/23/construct` | Inverted condition | 301,583 | 332,433 | 1.10× | 357,931 | 403,361 | 1.13× | 7,176 | 4,704 | No |
+| `staged/Sparse/6/47/19/23/finalize` | Inverted condition | 735,038 | 334,991 | 0.46× | 791,386 | 405,919 | 0.51× | 7,176 | 4,736 | No |
+| `staged/Sparse/6/47/19/23/literal` | Inverted condition | 13,628 | 11,291 | 0.83× | 69,976 | 82,219 | 1.17× | 7,176 | 3,936 | No |
+| `staged/Sparse/6/47/19/23/native` | Inverted condition | 609,905 | 510,875 | 0.84× | 666,253 | 581,803 | 0.87× | 7,176 | 2,144 | No |
+
+</details>
+
+<details>
+<summary>Regrouped data flow (35 rows)</summary>
+
+| Input | Form | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 | Code bytes | Peak frame bytes | Above 3× |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `array_reduction/11/1/Both/false/false` | Regrouped data flow | 19,344 | 15,839 | 0.82× | 50,204 | 47,455 | 0.95× | 1,811 | 448 | No |
+| `array_reduction/11/1/Both/true/true` | Regrouped data flow | 66,391 | 87,512 | 1.32× | 111,351 | 189,224 | 1.70× | 13,695 | 3,232 | No |
+| `array_reduction/11/11/Both/false/false` | Regrouped data flow | 118,294 | 57,918 | 0.49× | 149,154 | 89,534 | 0.60× | 1,811 | 448 | No |
+| `array_reduction/11/11/Both/true/true` | Regrouped data flow | 163,784 | 99,204 | 0.61× | 208,744 | 200,916 | 0.96× | 13,695 | 1,984 | No |
+| `array_reduction/11/12/Both/false/false` | Regrouped data flow | 117,922 | 52,937 | 0.45× | 148,782 | 84,553 | 0.57× | 1,811 | 224 | No |
+| `array_reduction/11/12/Both/true/true` | Regrouped data flow | 157,855 | 52,937 | 0.34× | 202,815 | 154,649 | 0.76× | 13,695 | 224 | No |
+| `array_reduction/11/6/Both/false/false` | Regrouped data flow | 68,819 | 37,793 | 0.55× | 99,679 | 69,409 | 0.70× | 1,811 | 448 | No |
+| `array_reduction/11/6/Both/true/true` | Regrouped data flow | 115,732 | 95,216 | 0.82× | 160,692 | 196,928 | 1.23× | 13,695 | 2,656 | No |
+| `projection/FixedGroups/false/edit` | Regrouped data flow | 675,322 | 603,293 | 0.89× | 726,546 | 666,789 | 0.92× | 6,535 | 4,320 | No |
+| `projection/FixedGroups/false/two_reads` | Regrouped data flow | 669,801 | 592,346 | 0.88× | 720,393 | 654,258 | 0.91× | 6,264 | 2,464 | No |
+| `projection/FixedGroups/true/edit` | Regrouped data flow | 146,543 | 44,500 | 0.30× | 193,823 | 76,916 | 0.40× | 1,738 | 3,456 | No |
+| `projection/FixedGroups/true/two_reads` | Regrouped data flow | 141,577 | 51,250 | 0.36× | 186,345 | 83,834 | 0.45× | 1,758 | 1,728 | No |
+| `projection/FixedRows/false/edit` | Regrouped data flow | 397,677 | 389,433 | 0.98× | 448,289 | 442,553 | 0.99× | 4,991 | 3,072 | No |
+| `projection/FixedRows/false/two_reads` | Regrouped data flow | 392,348 | 378,679 | 0.97× | 442,328 | 430,331 | 0.97× | 4,720 | 1,984 | No |
+| `projection/FixedRows/true/edit` | Regrouped data flow | 88,720 | 44,164 | 0.50× | 124,688 | 74,216 | 0.60× | 1,354 | 2,304 | No |
+| `projection/FixedRows/true/two_reads` | Regrouped data flow | 83,943 | 51,104 | 0.61× | 118,667 | 81,336 | 0.69× | 1,374 | 1,344 | No |
+| `projection/Groups/false/edit` | Regrouped data flow | 689,963 | 604,013 | 0.88× | 742,435 | 667,509 | 0.90× | 6,541 | 4,800 | No |
+| `projection/Groups/false/two_reads` | Regrouped data flow | 684,361 | 592,985 | 0.87× | 736,201 | 654,909 | 0.89× | 6,270 | 2,624 | No |
+| `projection/Groups/true/edit` | Regrouped data flow | 150,677 | 44,642 | 0.30× | 200,721 | 79,258 | 0.39× | 1,898 | 3,936 | No |
+| `projection/Groups/true/two_reads` | Regrouped data flow | 145,631 | 51,311 | 0.35× | 193,035 | 86,107 | 0.45× | 1,918 | 1,888 | No |
+| `projection/broken/FixedGroups/0/two_reads` | Regrouped data flow | 544,460 | 432,842 | 0.79× | 595,052 | 494,754 | 0.83× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/3/two_reads` | Regrouped data flow | 568,281 | 458,174 | 0.81× | 618,873 | 520,086 | 0.84× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/4/two_reads` | Regrouped data flow | 522,032 | 453,361 | 0.87× | 572,624 | 515,273 | 0.90× | 6,264 | 2,240 | No |
+| `projection/broken/FixedRows/0/two_reads` | Regrouped data flow | 273,484 | 230,517 | 0.84× | 323,464 | 282,169 | 0.87× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/3/two_reads` | Regrouped data flow | 297,305 | 259,842 | 0.87× | 347,285 | 311,494 | 0.90× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/4/two_reads` | Regrouped data flow | 251,056 | 255,029 | 1.02× | 301,036 | 306,681 | 1.02× | 4,720 | 1,760 | No |
+| `projection/broken/Groups/0/two_reads` | Regrouped data flow | 565,497 | 429,487 | 0.76× | 617,337 | 491,411 | 0.80× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/3/two_reads` | Regrouped data flow | 589,318 | 458,812 | 0.78× | 641,158 | 520,736 | 0.81× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/4/two_reads` | Regrouped data flow | 543,069 | 453,999 | 0.84× | 594,909 | 515,923 | 0.87× | 6,270 | 2,400 | No |
+| `recursion/mutual/12/41` | Regrouped data flow | 152,806 | 216,143 | 1.41× | 175,430 | 242,455 | 1.38× | 860 | 704 | No |
+| `recursion/mutual/2/41` | Regrouped data flow | 31,446 | 47,553 | 1.51× | 54,070 | 73,865 | 1.37× | 860 | 704 | No |
+| `recursion/mutual/23/41` | Regrouped data flow | 286,302 | 401,592 | 1.40× | 308,926 | 427,904 | 1.39× | 860 | 704 | No |
+| `recursion/unwind/12/43` | Regrouped data flow | 174,754 | 234,571 | 1.34× | 197,542 | 259,331 | 1.31× | 602 | 672 | No |
+| `recursion/unwind/2/43` | Regrouped data flow | 35,104 | 53,001 | 1.51× | 57,892 | 77,761 | 1.34× | 602 | 672 | No |
+| `recursion/unwind/23/43` | Regrouped data flow | 328,369 | 434,298 | 1.32× | 351,157 | 459,058 | 1.31× | 602 | 672 | No |
+
+</details>
+
+<details>
+<summary>Named condition (118 rows)</summary>
+
+| Input | Form | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 | Code bytes | Peak frame bytes | Above 3× |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `array_reduction/11/1/Both/false/false` | Named condition | 19,344 | 15,839 | 0.82× | 50,204 | 47,455 | 0.95× | 1,811 | 448 | No |
+| `array_reduction/11/1/Both/true/true` | Named condition | 66,391 | 87,512 | 1.32× | 111,351 | 189,224 | 1.70× | 13,695 | 3,232 | No |
+| `array_reduction/11/11/Both/false/false` | Named condition | 118,294 | 57,918 | 0.49× | 149,154 | 89,534 | 0.60× | 1,811 | 448 | No |
+| `array_reduction/11/11/Both/true/true` | Named condition | 163,784 | 99,204 | 0.61× | 208,744 | 200,916 | 0.96× | 13,695 | 1,984 | No |
+| `array_reduction/11/12/Both/false/false` | Named condition | 117,922 | 52,937 | 0.45× | 148,782 | 84,553 | 0.57× | 1,811 | 224 | No |
+| `array_reduction/11/12/Both/true/true` | Named condition | 157,855 | 52,937 | 0.34× | 202,815 | 154,649 | 0.76× | 13,695 | 224 | No |
+| `array_reduction/11/6/Both/false/false` | Named condition | 68,819 | 37,793 | 0.55× | 99,679 | 69,409 | 0.70× | 1,811 | 448 | No |
+| `array_reduction/11/6/Both/true/true` | Named condition | 115,732 | 95,216 | 0.82× | 160,692 | 196,928 | 1.23× | 13,695 | 2,656 | No |
+| `consecutive/step4/extrafalse/rotatefalse/6/62/17` | Named condition | 606,688 | 668,782 | 1.10× | 649,604 | 715,438 | 1.10× | 3,595 | 5,952 | No |
+| `consecutive/step4/extratrue/rotatefalse/6/62/17` | Named condition | 620,367 | 682,498 | 1.10× | 663,739 | 729,306 | 1.10× | 3,638 | 6,688 | No |
+| `consecutive/step6/extrafalse/rotatetrue/14/43/13` | Named condition | 1,288,199 | 1,341,940 | 1.04× | 1,331,115 | 1,391,124 | 1.05× | 4,010 | 9,632 | No |
+| `consecutive/step6/extratrue/rotatetrue/14/43/13` | Named condition | 1,320,143 | 1,373,885 | 1.04× | 1,363,515 | 1,423,701 | 1.04× | 4,160 | 10,976 | No |
+| `cyclic/6/6/15/false/false` | Named condition | 130,391 | 153,547 | 1.18× | 165,031 | 193,391 | 1.17× | 3,388 | 3,584 | No |
+| `cyclic/8/6/19/true/true` | Named condition | 325,400 | 479,607 | 1.47× | 379,752 | 550,395 | 1.45× | 8,482 | 4,704 | No |
+| `cyclic/8/7/17/false/true` | Named condition | 419,664 | 620,539 | 1.48× | 482,976 | 703,727 | 1.46× | 10,466 | 4,704 | No |
+| `deferred/4/true/None/0000000000000000000000000000000000000000000000000000000000000001` | Named condition | 164,694 | 277,496 | 1.68× | 192,990 | 317,724 | 1.65× | 2,883 | 992 | No |
+| `deferred/4/true/Some(0)/0000000000000000000000000000000000000000000000000000000000000001` | Named condition | 145,652 | 219,737 | 1.51× | 173,948 | 259,965 | 1.49× | 2,883 | 800 | No |
+| `deferred/4/true/Some(2)/0000000000000000000000000000000000000000000000000000000000000001` | Named condition | 149,470 | 226,967 | 1.52× | 177,766 | 267,195 | 1.50× | 2,883 | 800 | No |
+| `deferred/4/true/Some(4)/0000000000000000000000000000000000000000000000000000000000000001` | Named condition | 153,288 | 234,197 | 1.53× | 181,584 | 274,425 | 1.51× | 2,883 | 800 | No |
+| `dispatch/0d08020d0f0c/6/31/13` | Named condition | 38,910 | 48,451 | 1.25× | 78,486 | 82,959 | 1.06× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/2` | Named condition | 47,387 | 56,931 | 1.20× | 86,963 | 91,439 | 1.05× | 1,808 | 672 | No |
+| `dispatch/0d08020d0f0c/6/31/27` | Named condition | 64,320 | 73,901 | 1.15× | 103,896 | 108,409 | 1.04× | 1,808 | 576 | No |
+| `dispatch/0d08020d0f0c/6/31/8` | Named condition | 55,876 | 65,457 | 1.17× | 95,452 | 99,965 | 1.05× | 1,808 | 672 | No |
+| `growth/Rows/12/5/3/29/local` | Named condition | 9,372 | 8,590 | 0.92× | 32,560 | 31,626 | 0.97× | 185 | 768 | No |
+| `growth/Stream/21/6/1/51/reply-37-true` | Named condition | 617,914 | 827,532 | 1.34× | 662,382 | 880,700 | 1.33× | 4,774 | 3,648 | No |
+| `growth/TwoSnapshots/19/7/4/47/local` | Named condition | 486,482 | 531,814 | 1.09× | 531,926 | 581,446 | 1.09× | 4,286 | 2,624 | No |
+| `opaque/List/false/edit` | Named condition | 503,987 | 442,834 | 0.88× | 549,851 | 489,422 | 0.89× | 4,033 | 4,032 | No |
+| `opaque/List/false/encode` | Named condition | 454,154 | 398,530 | 0.88× | 495,974 | 441,010 | 0.89× | 3,407 | 3,936 | No |
+| `opaque/List/false/iterate` | Named condition | 490,045 | 431,753 | 0.88× | 532,385 | 473,037 | 0.89× | 3,174 | 2,048 | No |
+| `opaque/List/false/memo` | Named condition | 505,701 | 437,515 | 0.87× | 551,769 | 483,811 | 0.88× | 3,993 | 2,432 | No |
+| `opaque/List/false/two_reads` | Named condition | 498,482 | 431,904 | 0.87× | 543,842 | 476,908 | 0.88× | 3,762 | 2,240 | No |
+| `opaque/List/true/edit` | Named condition | 128,166 | 44,472 | 0.35× | 173,702 | 77,108 | 0.44× | 1,706 | 3,360 | No |
+| `opaque/List/true/encode` | Named condition | 112,282 | 4,970 | 0.04× | 152,690 | 33,914 | 0.22× | 1,113 | 3,168 | No |
+| `opaque/List/true/iterate` | Named condition | 132,766 | 4,940 | 0.04× | 174,402 | 34,048 | 0.20× | 1,150 | 1,440 | No |
+| `opaque/List/true/memo` | Named condition | 121,061 | 54,215 | 0.45× | 163,801 | 87,431 | 0.53× | 1,768 | 1,728 | No |
+| `opaque/List/true/two_reads` | Named condition | 123,216 | 51,238 | 0.42× | 166,136 | 84,042 | 0.51× | 1,726 | 1,696 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Hash/6/47/22` | Named condition | 965,683 | 1,729,797 | 1.79× | 1,013,591 | 1,793,177 | 1.77× | 6,211 | 3,808 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Return/6/47/22` | Named condition | 974,710 | 1,716,762 | 1.76× | 1,023,526 | 1,779,330 | 1.74× | 6,103 | 8,160 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Snapshot/6/47/22` | Named condition | 1,993,756 | 1,945,368 | 0.98× | 2,045,408 | 2,031,876 | 0.99× | 9,551 | 15,136 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Hash/6/47/22` | Named condition | 1,253,195 | 1,248,494 | 1.00× | 1,309,147 | 1,311,778 | 1.00× | 5,749 | 4,480 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Return/6/47/22` | Named condition | 1,262,366 | 1,235,364 | 0.98× | 1,319,098 | 1,297,964 | 0.98× | 5,641 | 9,600 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Snapshot/6/47/22` | Named condition | 2,569,080 | 1,489,908 | 0.58× | 2,628,648 | 1,579,224 | 0.60× | 9,562 | 17,888 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Hash/6/47/22` | Named condition | 1,674,789 | 2,760,520 | 1.65× | 1,736,853 | 2,843,232 | 1.64× | 8,732 | 5,504 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Return/6/47/22` | Named condition | 1,684,331 | 2,748,006 | 1.63× | 1,747,303 | 2,830,034 | 1.62× | 8,624 | 12,544 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Snapshot/6/47/22` | Named condition | 3,413,208 | 3,029,121 | 0.89× | 3,478,888 | 3,139,873 | 0.90× | 12,794 | 23,712 | No |
+| `projection/FixedGroups/false/edit` | Named condition | 675,322 | 603,293 | 0.89× | 726,546 | 666,789 | 0.92× | 6,535 | 4,320 | No |
+| `projection/FixedGroups/false/encode` | Named condition | 612,540 | 527,933 | 0.86× | 658,900 | 584,097 | 0.89× | 5,391 | 4,096 | No |
+| `projection/FixedGroups/false/iterate` | Named condition | 687,288 | 583,284 | 0.85× | 735,680 | 641,400 | 0.87× | 5,627 | 2,304 | No |
+| `projection/FixedGroups/false/memo` | Named condition | 677,019 | 597,957 | 0.88× | 728,319 | 661,161 | 0.91× | 6,495 | 2,656 | No |
+| `projection/FixedGroups/false/two_reads` | Named condition | 669,801 | 592,346 | 0.88× | 720,393 | 654,258 | 0.91× | 6,264 | 2,464 | No |
+| `projection/FixedGroups/true/edit` | Named condition | 146,543 | 44,500 | 0.30× | 193,823 | 76,916 | 0.40× | 1,738 | 3,456 | No |
+| `projection/FixedGroups/true/encode` | Named condition | 130,659 | 4,998 | 0.04× | 172,903 | 33,698 | 0.19× | 1,145 | 3,264 | No |
+| `projection/FixedGroups/true/iterate` | Named condition | 151,127 | 4,953 | 0.03× | 194,611 | 33,817 | 0.17× | 1,182 | 1,472 | No |
+| `projection/FixedGroups/true/memo` | Named condition | 139,422 | 54,227 | 0.39× | 183,870 | 87,223 | 0.47× | 1,800 | 1,760 | No |
+| `projection/FixedGroups/true/two_reads` | Named condition | 141,577 | 51,250 | 0.36× | 186,345 | 83,834 | 0.45× | 1,758 | 1,728 | No |
+| `projection/FixedRows/false/edit` | Named condition | 397,677 | 389,433 | 0.98× | 448,289 | 442,553 | 0.99× | 4,991 | 3,072 | No |
+| `projection/FixedRows/false/encode` | Named condition | 347,840 | 329,421 | 0.95× | 394,200 | 376,797 | 0.96× | 4,083 | 2,912 | No |
+| `projection/FixedRows/false/iterate` | Named condition | 383,666 | 355,692 | 0.93× | 432,058 | 403,932 | 0.93× | 4,187 | 1,888 | No |
+| `projection/FixedRows/false/memo` | Named condition | 406,028 | 384,274 | 0.95× | 457,328 | 437,218 | 0.96× | 4,951 | 2,112 | No |
+| `projection/FixedRows/false/two_reads` | Named condition | 392,348 | 378,679 | 0.97× | 442,328 | 430,331 | 0.97× | 4,720 | 1,984 | No |
+| `projection/FixedRows/true/edit` | Named condition | 88,720 | 44,164 | 0.50× | 124,688 | 74,216 | 0.60× | 1,354 | 2,304 | No |
+| `projection/FixedRows/true/encode` | Named condition | 72,836 | 4,662 | 0.06× | 106,276 | 31,034 | 0.29× | 761 | 2,112 | No |
+| `projection/FixedRows/true/iterate` | Named condition | 83,237 | 4,807 | 0.06× | 117,349 | 31,331 | 0.27× | 798 | 1,088 | No |
+| `projection/FixedRows/true/memo` | Named condition | 81,770 | 54,066 | 0.66× | 116,422 | 84,722 | 0.73× | 1,416 | 1,312 | No |
+| `projection/FixedRows/true/two_reads` | Named condition | 83,943 | 51,104 | 0.61× | 118,667 | 81,336 | 0.69× | 1,374 | 1,344 | No |
+| `projection/Groups/false/edit` | Named condition | 689,963 | 604,013 | 0.88× | 742,435 | 667,509 | 0.90× | 6,541 | 4,800 | No |
+| `projection/Groups/false/encode` | Named condition | 633,658 | 528,652 | 0.83× | 681,878 | 584,828 | 0.86× | 5,397 | 4,576 | No |
+| `projection/Groups/false/iterate` | Named condition | 708,325 | 583,922 | 0.82× | 758,577 | 642,178 | 0.85× | 5,633 | 2,464 | No |
+| `projection/Groups/false/memo` | Named condition | 698,087 | 598,627 | 0.86× | 751,247 | 661,971 | 0.88× | 6,501 | 2,944 | No |
+| `projection/Groups/false/two_reads` | Named condition | 684,361 | 592,985 | 0.87× | 736,201 | 654,909 | 0.89× | 6,270 | 2,624 | No |
+| `projection/Groups/true/edit` | Named condition | 150,677 | 44,642 | 0.30× | 200,721 | 79,258 | 0.39× | 1,898 | 3,936 | No |
+| `projection/Groups/true/encode` | Named condition | 134,793 | 5,139 | 0.04× | 179,673 | 36,051 | 0.20× | 1,305 | 3,744 | No |
+| `projection/Groups/true/iterate` | Named condition | 155,181 | 5,014 | 0.03× | 201,301 | 36,090 | 0.18× | 1,342 | 1,632 | No |
+| `projection/Groups/true/memo` | Named condition | 143,556 | 54,320 | 0.38× | 190,768 | 89,540 | 0.47× | 1,960 | 2,048 | No |
+| `projection/Groups/true/two_reads` | Named condition | 145,631 | 51,311 | 0.35× | 193,035 | 86,107 | 0.45× | 1,918 | 1,888 | No |
+| `projection/broken/FixedGroups/0/two_reads` | Named condition | 544,460 | 432,842 | 0.79× | 595,052 | 494,754 | 0.83× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/3/two_reads` | Named condition | 568,281 | 458,174 | 0.81× | 618,873 | 520,086 | 0.84× | 6,264 | 2,240 | No |
+| `projection/broken/FixedGroups/4/two_reads` | Named condition | 522,032 | 453,361 | 0.87× | 572,624 | 515,273 | 0.90× | 6,264 | 2,240 | No |
+| `projection/broken/FixedRows/0/two_reads` | Named condition | 273,484 | 230,517 | 0.84× | 323,464 | 282,169 | 0.87× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/3/two_reads` | Named condition | 297,305 | 259,842 | 0.87× | 347,285 | 311,494 | 0.90× | 4,720 | 1,760 | No |
+| `projection/broken/FixedRows/4/two_reads` | Named condition | 251,056 | 255,029 | 1.02× | 301,036 | 306,681 | 1.02× | 4,720 | 1,760 | No |
+| `projection/broken/Groups/0/two_reads` | Named condition | 565,497 | 429,487 | 0.76× | 617,337 | 491,411 | 0.80× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/3/two_reads` | Named condition | 589,318 | 458,812 | 0.78× | 641,158 | 520,736 | 0.81× | 6,270 | 2,400 | No |
+| `projection/broken/Groups/4/two_reads` | Named condition | 543,069 | 453,999 | 0.84× | 594,909 | 515,923 | 0.87× | 6,270 | 2,400 | No |
+| `projection/broken/List/0/two_reads` | Named condition | 404,122 | 126,785 | 0.31× | 449,482 | 171,789 | 0.38× | 3,762 | 2,016 | No |
+| `projection/broken/List/3/two_reads` | Named condition | 427,943 | 60,919 | 0.14× | 473,303 | 105,923 | 0.22× | 3,762 | 1,952 | No |
+| `projection/broken/List/4/two_reads` | Named condition | 381,694 | 122,696 | 0.32× | 427,054 | 167,700 | 0.39× | 3,762 | 2,016 | No |
+| `ragged/table12/step7/reorderedfalse/remotetrue/shortfalse/Hash/16/8` | Named condition | 1,730,564 | 2,163,193 | 1.25× | 1,774,120 | 2,219,837 | 1.25× | 5,777 | 5,248 | No |
+| `ragged/table12/step7/reorderedtrue/remotefalse/shortfalse/Return/16/8` | Named condition | 1,723,731 | 1,135,441 | 0.66× | 1,769,715 | 1,197,769 | 0.68× | 6,372 | 11,648 | No |
+| `ragged/table9/step5/reorderedfalse/remotetrue/shortfalse/Return/14/19` | Named condition | 1,535,571 | 1,900,106 | 1.24× | 1,579,835 | 1,955,214 | 1.24× | 5,477 | 9,440 | No |
+| `ragged/table9/step5/reorderedtrue/remotefalse/shortfalse/Hash/14/19` | Named condition | 1,510,359 | 1,022,468 | 0.68× | 1,554,199 | 1,081,132 | 0.70× | 5,839 | 5,216 | No |
+| `recursion/mutual/12/41` | Named condition | 152,806 | 136,810 | 0.90× | 175,430 | 161,850 | 0.92× | 662 | 608 | No |
+| `recursion/mutual/2/41` | Named condition | 31,446 | 33,530 | 1.07× | 54,070 | 58,570 | 1.08× | 662 | 608 | No |
+| `recursion/mutual/23/41` | Named condition | 286,302 | 250,418 | 0.87× | 308,926 | 275,458 | 0.89× | 662 | 608 | No |
+| `recursion/unwind/12/43` | Named condition | 174,754 | 234,143 | 1.34× | 197,542 | 258,891 | 1.31× | 597 | 672 | No |
+| `recursion/unwind/2/43` | Named condition | 35,104 | 52,573 | 1.50× | 57,892 | 77,321 | 1.34× | 597 | 672 | No |
+| `recursion/unwind/23/43` | Named condition | 328,369 | 433,870 | 1.32× | 351,157 | 458,618 | 1.31× | 597 | 672 | No |
+| `reduction/helper/2/12/83` | Named condition | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/2/83` | Named condition | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/23/83` | Named condition | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/reverse/3/12/91` | Named condition | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/2/91` | Named condition | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/23/91` | Named condition | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `scratch/Digest/4/16/9/62/56` | Named condition | 51,546 | 76,034 | 1.48× | 85,430 | 111,990 | 1.31× | 1,468 | 640 | No |
+| `scratch/Reordered/6/14/13/48/55` | Named condition | 443,762 | 365,785 | 0.82× | 507,778 | 422,773 | 0.83× | 4,762 | 5,056 | No |
+| `scratch/WithCopy/4/15/10/17/54` | Named condition | 334,506 | 275,121 | 0.82× | 388,234 | 323,489 | 0.83× | 3,640 | 2,944 | No |
+| `staged/EarlyExit/6/47/19/23/construct` | Named condition | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/EarlyExit/6/47/19/23/finalize` | Named condition | 733,308 | 325,162 | 0.44× | 789,492 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/EarlyExit/6/47/19/23/literal` | Named condition | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/EarlyExit/6/47/19/23/native` | Named condition | 608,175 | 509,003 | 0.84× | 664,359 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Helper/6/47/19/23/construct` | Named condition | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/Helper/6/47/19/23/finalize` | Named condition | 729,302 | 325,162 | 0.45× | 785,486 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/Helper/6/47/19/23/literal` | Named condition | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/Helper/6/47/19/23/native` | Named condition | 612,181 | 509,003 | 0.83× | 668,365 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Sparse/6/47/19/23/construct` | Named condition | 301,583 | 332,433 | 1.10× | 357,931 | 403,361 | 1.13× | 7,176 | 4,704 | No |
+| `staged/Sparse/6/47/19/23/finalize` | Named condition | 735,038 | 334,991 | 0.46× | 791,386 | 405,919 | 0.51× | 7,176 | 4,736 | No |
+| `staged/Sparse/6/47/19/23/literal` | Named condition | 13,628 | 11,291 | 0.83× | 69,976 | 82,219 | 1.17× | 7,176 | 3,936 | No |
+| `staged/Sparse/6/47/19/23/native` | Named condition | 609,905 | 510,875 | 0.84× | 666,253 | 581,803 | 0.87× | 7,176 | 2,144 | No |
+
+</details>
+
+<details>
+<summary>Rotated loop (60 rows)</summary>
+
+| Input | Form | V1 exec | Mul exec | Mul / V1 | V1 tx | Mul tx | Mul / V1 | Code bytes | Peak frame bytes | Above 3× |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `array_reduction/11/1/Both/false/false` | Rotated loop | 19,344 | 15,839 | 0.82× | 50,204 | 47,455 | 0.95× | 1,811 | 448 | No |
+| `array_reduction/11/1/Both/true/true` | Rotated loop | 66,391 | 87,512 | 1.32× | 111,351 | 189,224 | 1.70× | 13,695 | 3,232 | No |
+| `array_reduction/11/11/Both/false/false` | Rotated loop | 118,294 | 57,918 | 0.49× | 149,154 | 89,534 | 0.60× | 1,811 | 448 | No |
+| `array_reduction/11/11/Both/true/true` | Rotated loop | 163,784 | 99,204 | 0.61× | 208,744 | 200,916 | 0.96× | 13,695 | 1,984 | No |
+| `array_reduction/11/12/Both/false/false` | Rotated loop | 117,922 | 52,937 | 0.45× | 148,782 | 84,553 | 0.57× | 1,811 | 224 | No |
+| `array_reduction/11/12/Both/true/true` | Rotated loop | 157,855 | 52,937 | 0.34× | 202,815 | 154,649 | 0.76× | 13,695 | 224 | No |
+| `array_reduction/11/6/Both/false/false` | Rotated loop | 68,819 | 37,793 | 0.55× | 99,679 | 69,409 | 0.70× | 1,811 | 448 | No |
+| `array_reduction/11/6/Both/true/true` | Rotated loop | 115,732 | 95,216 | 0.82× | 160,692 | 196,928 | 1.23× | 13,695 | 2,656 | No |
+| `consecutive/step4/extrafalse/rotatefalse/6/62/17` | Rotated loop | 606,688 | 668,782 | 1.10× | 649,604 | 715,438 | 1.10× | 3,595 | 5,952 | No |
+| `consecutive/step4/extratrue/rotatefalse/6/62/17` | Rotated loop | 620,367 | 682,498 | 1.10× | 663,739 | 729,306 | 1.10× | 3,638 | 6,688 | No |
+| `consecutive/step6/extrafalse/rotatetrue/14/43/13` | Rotated loop | 1,288,199 | 1,341,940 | 1.04× | 1,331,115 | 1,391,124 | 1.05× | 4,010 | 9,632 | No |
+| `consecutive/step6/extratrue/rotatetrue/14/43/13` | Rotated loop | 1,320,143 | 1,373,885 | 1.04× | 1,363,515 | 1,423,701 | 1.04× | 4,160 | 10,976 | No |
+| `cyclic/6/6/15/false/false` | Rotated loop | 130,391 | 153,547 | 1.18× | 165,031 | 193,391 | 1.17× | 3,388 | 3,584 | No |
+| `cyclic/8/6/19/true/true` | Rotated loop | 325,400 | 479,607 | 1.47× | 379,752 | 550,395 | 1.45× | 8,482 | 4,704 | No |
+| `cyclic/8/7/17/false/true` | Rotated loop | 419,664 | 620,539 | 1.48× | 482,976 | 703,727 | 1.46× | 10,466 | 4,704 | No |
+| `growth/Rows/12/5/3/29/local` | Rotated loop | 9,372 | 8,590 | 0.92× | 32,560 | 31,626 | 0.97× | 185 | 768 | No |
+| `growth/Stream/21/6/1/51/reply-37-true` | Rotated loop | 617,914 | 827,532 | 1.34× | 662,382 | 880,700 | 1.33× | 4,774 | 3,648 | No |
+| `growth/TwoSnapshots/19/7/4/47/local` | Rotated loop | 486,482 | 531,814 | 1.09× | 531,926 | 581,446 | 1.09× | 4,286 | 2,624 | No |
+| `opaque/List/false/iterate` | Rotated loop | 490,045 | 431,753 | 0.88× | 532,385 | 473,037 | 0.89× | 3,174 | 2,048 | No |
+| `opaque/List/true/iterate` | Rotated loop | 132,766 | 4,940 | 0.04× | 174,402 | 34,048 | 0.20× | 1,150 | 1,440 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Hash/6/47/22` | Rotated loop | 965,683 | 1,729,797 | 1.79× | 1,013,591 | 1,793,177 | 1.77× | 6,211 | 3,808 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Return/6/47/22` | Rotated loop | 974,710 | 1,716,762 | 1.76× | 1,023,526 | 1,779,330 | 1.74× | 6,103 | 8,160 | No |
+| `packing/tails2/id0/nestedtrue/separatefalse/remotefalse/Snapshot/6/47/22` | Rotated loop | 1,993,756 | 1,945,368 | 0.98× | 2,045,408 | 2,031,876 | 0.99× | 9,551 | 15,136 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Hash/6/47/22` | Rotated loop | 1,253,195 | 1,248,494 | 1.00× | 1,309,147 | 1,311,778 | 1.00× | 5,749 | 4,480 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Return/6/47/22` | Rotated loop | 1,262,366 | 1,235,364 | 0.98× | 1,319,098 | 1,297,964 | 0.98× | 5,641 | 9,600 | No |
+| `packing/tails3/id2/nestedfalse/separatetrue/remotefalse/Snapshot/6/47/22` | Rotated loop | 2,569,080 | 1,489,908 | 0.58× | 2,628,648 | 1,579,224 | 0.60× | 9,562 | 17,888 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Hash/6/47/22` | Rotated loop | 1,674,789 | 2,760,520 | 1.65× | 1,736,853 | 2,843,232 | 1.64× | 8,732 | 5,504 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Return/6/47/22` | Rotated loop | 1,684,331 | 2,748,006 | 1.63× | 1,747,303 | 2,830,034 | 1.62× | 8,624 | 12,544 | No |
+| `packing/tails4/id2/nestedtrue/separatetrue/remotefalse/Snapshot/6/47/22` | Rotated loop | 3,413,208 | 3,029,121 | 0.89× | 3,478,888 | 3,139,873 | 0.90× | 12,794 | 23,712 | No |
+| `projection/FixedGroups/false/iterate` | Rotated loop | 687,288 | 583,284 | 0.85× | 735,680 | 641,400 | 0.87× | 5,627 | 2,304 | No |
+| `projection/FixedGroups/true/iterate` | Rotated loop | 151,127 | 4,953 | 0.03× | 194,611 | 33,817 | 0.17× | 1,182 | 1,472 | No |
+| `projection/FixedRows/false/iterate` | Rotated loop | 383,666 | 355,692 | 0.93× | 432,058 | 403,932 | 0.93× | 4,187 | 1,888 | No |
+| `projection/FixedRows/true/iterate` | Rotated loop | 83,237 | 4,807 | 0.06× | 117,349 | 31,331 | 0.27× | 798 | 1,088 | No |
+| `projection/Groups/false/iterate` | Rotated loop | 708,325 | 583,922 | 0.82× | 758,577 | 642,178 | 0.85× | 5,633 | 2,464 | No |
+| `projection/Groups/true/iterate` | Rotated loop | 155,181 | 5,014 | 0.03× | 201,301 | 36,090 | 0.18× | 1,342 | 1,632 | No |
+| `ragged/table12/step7/reorderedfalse/remotetrue/shortfalse/Hash/16/8` | Rotated loop | 1,730,564 | 2,163,193 | 1.25× | 1,774,120 | 2,219,837 | 1.25× | 5,777 | 5,248 | No |
+| `ragged/table12/step7/reorderedtrue/remotefalse/shortfalse/Return/16/8` | Rotated loop | 1,723,731 | 1,135,441 | 0.66× | 1,769,715 | 1,197,769 | 0.68× | 6,372 | 11,648 | No |
+| `ragged/table9/step5/reorderedfalse/remotetrue/shortfalse/Return/14/19` | Rotated loop | 1,535,571 | 1,900,106 | 1.24× | 1,579,835 | 1,955,214 | 1.24× | 5,477 | 9,440 | No |
+| `ragged/table9/step5/reorderedtrue/remotefalse/shortfalse/Hash/14/19` | Rotated loop | 1,510,359 | 1,022,468 | 0.68× | 1,554,199 | 1,081,132 | 0.70× | 5,839 | 5,216 | No |
+| `reduction/helper/2/12/83` | Rotated loop | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/2/83` | Rotated loop | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/helper/2/23/83` | Rotated loop | 31,618 | 81,052 | 2.56× | 55,554 | 110,376 | 1.99× | 1,315 | 800 | No |
+| `reduction/reverse/3/12/91` | Rotated loop | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/2/91` | Rotated loop | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `reduction/reverse/3/23/91` | Rotated loop | 34,182 | 93,050 | 2.72× | 58,294 | 123,330 | 2.12× | 1,466 | 832 | No |
+| `scratch/Digest/4/16/9/62/56` | Rotated loop | 51,546 | 76,034 | 1.48× | 85,430 | 111,990 | 1.31× | 1,468 | 640 | No |
+| `scratch/Reordered/6/14/13/48/55` | Rotated loop | 443,762 | 365,785 | 0.82× | 507,778 | 422,773 | 0.83× | 4,762 | 5,056 | No |
+| `scratch/WithCopy/4/15/10/17/54` | Rotated loop | 334,506 | 275,121 | 0.82× | 388,234 | 323,489 | 0.83× | 3,640 | 2,944 | No |
+| `staged/EarlyExit/6/47/19/23/construct` | Rotated loop | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/EarlyExit/6/47/19/23/finalize` | Rotated loop | 733,308 | 325,162 | 0.44× | 789,492 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/EarlyExit/6/47/19/23/literal` | Rotated loop | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/EarlyExit/6/47/19/23/native` | Rotated loop | 608,175 | 509,003 | 0.84× | 664,359 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Helper/6/47/19/23/construct` | Rotated loop | 299,853 | 322,604 | 1.08× | 356,037 | 392,680 | 1.10× | 6,997 | 4,704 | No |
+| `staged/Helper/6/47/19/23/finalize` | Rotated loop | 729,302 | 325,162 | 0.45× | 785,486 | 395,238 | 0.50× | 6,997 | 4,736 | No |
+| `staged/Helper/6/47/19/23/literal` | Rotated loop | 11,898 | 7,248 | 0.61× | 68,082 | 77,324 | 1.14× | 6,997 | 3,936 | No |
+| `staged/Helper/6/47/19/23/native` | Rotated loop | 612,181 | 509,003 | 0.83× | 668,365 | 579,079 | 0.87× | 6,997 | 2,144 | No |
+| `staged/Sparse/6/47/19/23/construct` | Rotated loop | 301,583 | 332,433 | 1.10× | 357,931 | 403,361 | 1.13× | 7,176 | 4,704 | No |
+| `staged/Sparse/6/47/19/23/finalize` | Rotated loop | 735,038 | 334,991 | 0.46× | 791,386 | 405,919 | 0.51× | 7,176 | 4,736 | No |
+| `staged/Sparse/6/47/19/23/literal` | Rotated loop | 13,628 | 11,291 | 0.83× | 69,976 | 82,219 | 1.17× | 7,176 | 3,936 | No |
+| `staged/Sparse/6/47/19/23/native` | Rotated loop | 609,905 | 510,875 | 0.84× | 666,253 | 581,803 | 0.87× | 7,176 | 2,144 | No |
+
+</details>
+
+### Probe inputs
+
+The [array](benches/performance/array_variants.rs), [layout](benches/performance/layout_variants.rs), [reply](benches/performance/reply_variants.rs) and [scalar](benches/performance/scalar_variants.rs) generators supplied the starting programs. The full assessment runs outside the repository. The regular benchmark commands also reproduce the two [promoted bounds comparisons](#snapshot). To reconstruct the extra comparisons, use the keys above and the following parameters.
+
+- Scalar cases used 2, 12 and 23 steps, including mutual recursion with seed 41 and unwinding with seed 43. Extraction used widths and offsets (5, 6), (9, 2) and (15, 7). Digest cases began at 11 and used salt 107. Scalar bytes began at 12 with payload 19,575.
+- Array cases included an 11-row suffix fold with 1, 6, 11 and 12 removals. Both forms sum amount and data length. One also refills the array and keeps a snapshot. Growth used local rows, two snapshots and a stream with a successful 37-byte reply.
+- Packing used six rows and widths 47 and 22. The staged cases used six rows, width 47, start 19 and trim 23. The keys give the remaining table sizes, strides, tags and output modes.
+- Reply cases used seed 33 and index 1. List and fixed-groups records put bytes first and used widths [11, 34, 66, 96] and [2, 47, 30, 95]. Fixed-rows and groups put the identifier first and used [97, 23] and [62, 99, 16, 127]. Malformed replies used faults 0, 3 and 4 on a two-field read. Dispatch used tags [13, 8, 2, 13, 15, 12].

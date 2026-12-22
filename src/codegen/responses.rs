@@ -159,42 +159,104 @@ fn simple_call(stmt: &Stmt) -> Option<(Local, Local, &[Value])> {
     if !args[..2].iter().all(|v| matches!(v.value, Expr::Constant(_))) { return None; }
     match &args[2].value {
         Expr::Constant(_) => (),
-        Expr::Cast { value, .. } if mutation::scalar(value) => (),
+        Expr::Cast { value, .. } if mutation::scalar(value) => {
+            let mut independent = true;
+            analysis::visit(value, &mut |e| independent &= !matches!(e, Expr::Local(_)));
+            if !independent { return None; }
+        }
         _ => return None,
     }
     Some((*ok, *reply, args))
 }
 
-fn negated(v: &Value) -> Option<Local> {
-    let Expr::Unary { op: Token::Not, operand } = &v.value else { return None };
-    analysis::local(operand)
+fn require_success(v: &Value, success: bool, pending: &mut analysis::Live) -> bool {
+    match &v.value {
+        Expr::Unary { op: Token::Not, operand } => require_success(operand, !success, pending),
+        Expr::Binary { op, left, right, .. }
+            if matches!((op, success), (Token::And, true) | (Token::Or, false)) =>
+            require_success(left, success, pending) && require_success(right, success, pending),
+        Expr::Local(id) if success => pending.remove(id),
+        _ => false,
+    }
+}
+
+struct CheckedCalls<'a> {
+    calls: Vec<&'a [Value]>,
+    data: Local,
+    failure: Option<&'a [u8]>,
+    projection: Projection,
+    lowered: Block,
+}
+
+impl<'a> CheckedCalls<'a> {
+    fn plan(body: &'a [Stmt]) -> Option<Self> {
+        let (first, mut rest) = body.split_first()?;
+        let (status, data, args) = simple_call(first)?;
+        let mut calls = vec![args];
+        let mut pending = analysis::Live::from([status]);
+        let mut unused = vec![status];
+        let mut lowered = vec![first.clone()];
+        let mut aliases = analysis::Live::from([data]);
+        while let Some((stmt, tail)) = rest.split_first() {
+            if let Some((ok, ignored, args)) = simple_call(stmt) {
+                calls.push(args);
+                pending.insert(ok);
+                unused.extend([ok, ignored]);
+            } else if let Stmt::Decl { binding, value } = stmt
+                && analysis::local(value).is_some_and(|id| aliases.contains(&id))
+            {
+                aliases.insert(*binding);
+                lowered.push(stmt.clone());
+            } else {
+                break;
+            }
+            rest = tail;
+        }
+        if calls.len() < 2 { return None; }
+        let mut failure = None;
+        while !pending.is_empty() {
+            let (stmt, tail) = rest.split_first()?;
+            let Stmt::If { condition, then_body, else_branch: None } = stmt else { return None };
+            if !require_success(condition, false, &mut pending) { return None; }
+            let payload = match then_body.as_slice() {
+                [Stmt::Revert(None)] => None,
+                [Stmt::Revert(Some(Value { ty: Ty::Bytes, value: Expr::Constant(error), .. }))] =>
+                    Some(error.as_slice()),
+                _ => return None,
+            };
+            if *failure.get_or_insert(payload) != payload { return None; }
+            rest = tail;
+        }
+        if analysis::escapes(rest, &unused) { return None; }
+        lowered.extend_from_slice(rest);
+        let plans = analyze(&mut lowered);
+        let projection = plans.get(&data)?.projection?;
+        if projection == Projection::Length { return None; }
+        Some(Self { calls, data, failure: failure?, projection, lowered })
+    }
 }
 
 impl Generator<'_> {
-    pub(super) fn deferred_word(&self, body: &[Stmt]) -> Result<bool> {
-        let [first, second, Stmt::If { condition, then_body, else_branch: None }, rest @ ..] = body
-            else { return Ok(false) };
-        let Some((ok, data, args)) = simple_call(first) else { return Ok(false) };
-        let Some((next, ignored, more)) = simple_call(second) else { return Ok(false) };
-        let Expr::Binary { op: Token::Or, left, right, .. } = &condition.value else { return Ok(false) };
-        if negated(left) != Some(ok) || negated(right) != Some(next)
-            || analysis::escapes(rest, &[ok, next, ignored]) || analysis::escapes(std::slice::from_ref(second), &[ok, data])
-        { return Ok(false); }
-        let [Stmt::Revert(Some(Value { ty: Ty::Bytes, value: Expr::Constant(error), .. }))] = then_body.as_slice()
-            else { return Ok(false) };
-        let mut lowered = vec![first.clone()];
-        lowered.extend_from_slice(rest);
-        let plans = analyze(&mut lowered);
-        let Some(Plan { projection: Some(kind @ (Projection::Word | Projection::Boolean)), .. }) = plans.get(&data)
-            else { return Ok(false) };
-        let [_, aliases @ .., Stmt::Halt(Some(result))] = lowered.as_slice() else { return Ok(false) };
+    pub(super) fn checked_calls(&self, body: &[Stmt]) -> Result<bool> {
+        let Some(plan) = CheckedCalls::plan(body) else { return Ok(false) };
+        let [_, aliases @ .., exit] = plan.lowered.as_slice() else { return Ok(false) };
+        let (result, op) = match exit {
+            Stmt::Halt(Some(v)) => (v, RETURN),
+            Stmt::Revert(Some(v)) => (v, REVERT),
+            _ => return Ok(false),
+        };
         if !expressions::stackable(result) { return Ok(false); }
         let a = &self.a;
-        let start = a.peak();
-        let len = u32::try_from(error.len())?;
-        let raw = start.checked_add(4).and_then(|n| n.checked_add(len)).context("error too large")?;
+        let saved = u32::try_from(plan.calls.len() - 1)?;
+        let flags = SCRATCH + 4;
+        let start = a.peak().max(flags.checked_add(saved).context("too many calls")?);
+        let size = match plan.failure {
+            Some(error) => u32::try_from(error.len())?.checked_add(4).context("error too large")?,
+            None => 0,
+        };
+        let raw = start.checked_add(size).context("error too large")?;
         let mut scope = Scope::default();
-        scope.vars.insert(data, raw);
+        scope.vars.insert(plan.data, raw);
         for stmt in aliases {
             let Stmt::Decl { binding, value } = stmt else { return Ok(false) };
             let Some(id) = analysis::local(value) else { return Ok(false) };
@@ -202,29 +264,31 @@ impl Generator<'_> {
             scope.vars.insert(*binding, raw);
         }
         let width = values::width(&result.ty).context("expected scalar result")?;
-        a.push_parts(&len.to_le_bytes(), error);
-        self.send_raw(&scope, args, 0, None)?;
-        a.pair(SCRATCH, 5, SWAP);
-        self.send_raw(&scope, more, 0, None)?;
-        let check = a.label();
+        a.reserve_prefix(start);
+        if let Some(error) = plan.failure { a.push_parts(&(size-4).to_le_bytes(), error); }
+        for (i, args) in plan.calls.iter().enumerate() {
+            self.send_raw(&scope, args, 0, None)?;
+            if i == 0 {
+                a.pair(SCRATCH, 5, SWAP);
+            } else if i < saved as usize {
+                a.pair(flags + i as u32, 1, SWAP);
+            }
+        }
         let fail = a.label();
-        let success = a.label();
+        let check = a.label();
         a.branch_top(check);
         a.mark(fail);
-        a.pair(start, 4 + len, REVERT);
+        a.pair(start, size, REVERT);
         a.mark(check);
-        a.pair(SCRATCH + 4, 1, DUP);
-        a.branch_top(success);
-        a.jump(fail);
-        a.mark(success);
-        a.pair(SCRATCH, 4, DUP);
-        a.push(&[0; 28]);
-        let mut expected = [0; 32];
-        expected[3] = 32;
-        a.push(&expected);
-        a.op(EQ);
-        a.require_top();
-        if *kind == Projection::Boolean {
+        for index in 0..saved {
+            let success = a.label();
+            a.pair(flags + index, 1, DUP);
+            a.branch_top(success);
+            a.jump(fail);
+            a.mark(success);
+        }
+        a.require_reply_word();
+        if plan.projection == Projection::Boolean {
             a.dup(raw, 32);
             a.push_word(2);
             a.op(LT);
@@ -232,7 +296,7 @@ impl Generator<'_> {
         }
         self.stack(&scope, result, width, 0)?;
         a.pair(0, width, SWAP);
-        a.pair(0, width, RETURN);
+        a.pair(0, width, op);
         Ok(true)
     }
 }

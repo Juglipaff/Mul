@@ -9,10 +9,19 @@ pub(super) struct Plans {
 }
 
 pub(super) struct ScalarLoop {
+    header: std::cell::OnceCell<Label>,
+    params: Vec<Local>,
+    target: FunctionId,
     condition: Value,
     seed: Value,
     next: Vec<Value>,
-    reduction: Option<Reduction>,
+    continuation: Continuation,
+}
+
+enum Continuation {
+    Tail,
+    Reduce(Reduction),
+    Replay { counter: Local, terms: Vec<(u8, Value)> },
 }
 
 struct Reduction {
@@ -21,28 +30,11 @@ struct Reduction {
     initial_seed: bool,
 }
 
-fn single_return(stmt: &Stmt) -> Option<&Value> {
-    match stmt {
-        Stmt::Return(values) if values.len() == 1 => values.first(),
-        Stmt::Block(body) if body.len() == 1 => single_return(&body[0]),
-        _ => None,
-    }
-}
-
-fn inverted(condition: &Value) -> Value {
-    match &condition.value {
-        Expr::Unary { op: Token::Not, operand } => operand.as_ref().clone(),
-        Expr::Binary { op: Token::NotEq, left, right, .. } => Value {
-            value: Expr::Binary {
-                op: Token::EqEq, left: left.clone(), right: right.clone(), check_divisor: false,
-            },
-            ..condition.clone()
-        },
-        _ => Value {
-            value: Expr::Unary { op: Token::Not, operand: Box::new(condition.clone()) },
-            ..condition.clone()
-        },
-    }
+fn return_path(mut body: &[Stmt]) -> Option<(&[Stmt], &Value)> {
+    while let [Stmt::Block(inner)] = body { body = inner; }
+    let (Stmt::Return(values), prefix) = body.split_last()? else { return None };
+    let [result] = values.as_slice() else { return None };
+    Some((prefix, result))
 }
 
 fn movable(value: &Value) -> bool {
@@ -50,27 +42,31 @@ fn movable(value: &Value) -> bool {
         && analysis::discardable(value, &Default::default())
 }
 
-impl ScalarLoop {
-    fn analyze(f: &Function) -> Option<Self> {
-        let [Stmt::If { condition, then_body, else_branch }, rest @ ..] = f.body.as_slice() else {
-            return None;
-        };
-        let [then_stmt] = then_body.as_slice() else { return None };
-        let yes = single_return(then_stmt)?;
-        let no = match (else_branch.as_deref(), rest) {
-            (None, [stmt]) => single_return(stmt)?,
-            (Some(stmt), []) => single_return(stmt)?,
-            _ => return None,
-        };
-        if !expressions::stackable(condition) { return None; }
-        let (condition, seed, step) = if expressions::stackable(yes) {
-            (condition.clone(), yes, no)
-        } else if expressions::stackable(no) {
-            (inverted(condition), no, yes)
-        } else {
-            return None;
-        };
-        let (call, fold) = match &step.value {
+fn replayable(value: &Value) -> bool {
+    let mut indexed = false;
+    analysis::visit(value, &mut |expr| indexed |= matches!(expr, Expr::Index { .. }));
+    !indexed && movable(value)
+}
+
+fn frame_term(value: &Value, params: &[Local]) -> bool {
+    if !movable(value) { return false; }
+    let mut available = true;
+    analysis::visit(value, &mut |expr| {
+        if let Expr::Local(id) = expr { available &= params.contains(id); }
+    });
+    available
+}
+
+fn unwind<'a>(prefix: &'a [Stmt], mut step: &'a Value, params: &[Local]) -> Option<(&'a Value, Vec<(u8, Value)>)> {
+    let mut declarations = prefix.iter().rev();
+    let mut terms = Vec::new();
+    loop {
+        match &step.value {
+            Expr::Local(id) => {
+                let Stmt::Decl { binding, value } = declarations.next()? else { return None };
+                if id != binding { return None; }
+                step = value;
+            }
             Expr::Binary { op, left, right, .. } if matches!(step.ty, Ty::Uint | Ty::Sint) => {
                 let op = match op {
                     Token::Plus => ADD,
@@ -80,24 +76,123 @@ impl ScalarLoop {
                     Token::BitXor => XOR,
                     _ => return None,
                 };
-                let (term, call) = if movable(left) { (left, right) } else if movable(right) {
-                    (right, left)
-                } else { return None };
-                (call.as_ref(), Some((op, term.as_ref())))
+                let (term, inner) = if frame_term(left, params) { (left, right) }
+                    else if frame_term(right, params) { (right, left) }
+                    else { return None };
+                terms.push((op, term.as_ref().clone()));
+                step = inner;
             }
-            _ => (step, None),
+            Expr::Call { .. } if declarations.len() == 0 => return Some((step, terms)),
+            _ => return None,
+        }
+    }
+}
+
+fn countdown(condition: &Value, params: &[Local], args: &[Value]) -> Option<Local> {
+    let constant = |v: &Value, n: u8| v.ty == Ty::Uint && matches!(&v.value,
+        Expr::Constant(bytes) if bytes.len() == 32 && bytes[..31] == [0; 31] && bytes[31] == n);
+    let (test, negated) = match &condition.value {
+        Expr::Unary { op: Token::Not, operand } => (&operand.value, true),
+        test => (test, false),
+    };
+    let Expr::Binary { op, left, right, .. } = test else { return None };
+    let index = match (op, negated) {
+        (Token::EqEq, false) | (Token::NotEq, true) if constant(left, 0) => right,
+        (Token::EqEq | Token::Le, false) | (Token::NotEq | Token::Gt, true) if constant(right, 0) => left,
+        (Token::Ge, false) | (Token::Lt, true) if constant(left, 0) => right,
+        (Token::Lt, false) | (Token::Ge, true) if constant(right, 1) => left,
+        (Token::Gt, false) | (Token::Le, true) if constant(left, 1) => right,
+        _ => return None,
+    };
+    if index.ty != Ty::Uint { return None; }
+    let counter = analysis::local(index)?;
+    if !params.contains(&counter) { return None; }
+    for (&param, arg) in params.iter().zip(args) {
+        if param == counter {
+            let Expr::Binary { op: Token::Minus, left, right, .. } = &arg.value else { return None };
+            if analysis::local(left) != Some(counter) || !constant(right, 1) { return None; }
+        } else if analysis::local(arg) != Some(param) {
+            return None;
+        }
+    }
+    Some(counter)
+}
+
+impl ScalarLoop {
+    fn header(&self, a: &Asm) -> Label {
+        *self.header.get_or_init(|| a.label())
+    }
+
+    fn reduction(&self) -> Option<&Reduction> {
+        match &self.continuation {
+            Continuation::Reduce(fold) => Some(fold),
+            _ => None,
+        }
+    }
+
+    fn analyze(f: &Function) -> Option<Self> {
+        let [Stmt::If { condition, then_body, else_branch }, rest @ ..] = f.body.as_slice() else {
+            return None;
         };
+        if !expressions::stackable(condition) { return None; }
+        let yes = return_path(then_body)?;
+        let no = match (else_branch.as_deref(), rest) {
+            (None, _) => return_path(rest)?,
+            (Some(stmt), []) => return_path(std::slice::from_ref(stmt))?,
+            _ => return None,
+        };
+        let (condition, seed, (prefix, step)) = match (yes, no) {
+            (([], seed), step) if expressions::stackable(seed) => (condition.clone(), seed, step),
+            (step, ([], seed)) if expressions::stackable(seed) => (flow::inverted(condition.clone()), seed, step),
+            _ => return None,
+        };
+        let (call, mut terms) = unwind(prefix, step, &f.params)?;
         let Expr::Call { target: Target::Function(id), args, .. } = &call.value else { return None };
-        if *id != f.id || !args.iter().all(expressions::stackable) { return None; }
-        let reduction = if let Some((op, term)) = fold {
-            if !analysis::repeatable(&condition) || !analysis::repeatable(seed)
-                || !args.iter().all(analysis::repeatable) { return None; }
-            let initial_seed = movable(seed) && f.params.iter().zip(args).all(|(&param, next)| {
-                analysis::local(next) == Some(param) || !analysis::references(seed, param)
-            });
-            Some(Reduction { op, term: term.clone(), initial_seed })
-        } else { None };
-        Some(Self { condition, seed: seed.clone(), next: args.clone(), reduction })
+        if args.len() != f.params.len() || !args.iter().all(expressions::stackable) { return None; }
+        let continuation = match terms.as_slice() {
+            [] => Continuation::Tail,
+            [(op, term)] => {
+                if !analysis::repeatable(&condition) || !analysis::repeatable(seed)
+                    || !args.iter().all(analysis::repeatable) { return None; }
+                let initial_seed = *id == f.id && movable(seed) && f.params.iter().zip(args)
+                    .all(|(&param, next)| analysis::local(next) == Some(param)
+                        || !analysis::references(seed, param));
+                Continuation::Reduce(Reduction { op: *op, term: term.clone(), initial_seed })
+            }
+            _ => {
+                if *id != f.id || !replayable(seed) || !terms.iter().all(|(_,v)| replayable(v)) {
+                    return None;
+                }
+                let counter = countdown(&condition, &f.params, args)?;
+                terms.reverse();
+                Continuation::Replay { counter, terms }
+            }
+        };
+        Some(Self {
+            header: Default::default(), params: f.params.clone(), target: *id, condition,
+            seed: seed.clone(), next: args.clone(), continuation,
+        })
+    }
+
+    fn retain_cycles(plans: &mut HashMap<FunctionId, Self>) {
+        let mut visited = std::collections::HashSet::new();
+        let mut eligible = std::collections::HashSet::new();
+        for &start in plans.keys() {
+            let mut path = Vec::new();
+            let mut current = start;
+            while let Some(plan) = plans.get(&current) {
+                if !visited.insert(current) { break; }
+                path.push(current);
+                current = plan.target;
+            }
+            let Some(first) = path.iter().position(|&id| id == current) else { continue };
+            let cycle = &path[first..];
+            let operation = |id: &FunctionId| plans[id].reduction().map(|r| r.op);
+            if cycle.iter().all(|id| operation(id) == operation(&current)) {
+                eligible.extend(cycle.iter().copied());
+            }
+        }
+        plans.retain(|id, _| eligible.contains(id));
     }
 }
 
@@ -174,6 +269,7 @@ impl Plans {
                 plans.leaves.insert(f.id);
             }
         }
+        ScalarLoop::retain_cycles(&mut plans.loops);
         loop {
             let count = costs.len();
             for f in &program.functions {
@@ -265,9 +361,9 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn argument_scope(f: &Function) -> Scope {
+    fn argument_scope(params: &[Local]) -> Scope {
         let mut scope = Scope::default();
-        for (i,param) in f.params.iter().enumerate() {
+        for (i,param) in params.iter().enumerate() {
             scope.vars.insert(*param,ARGS+i as u32*32);
         }
         scope
@@ -281,7 +377,7 @@ impl Generator<'_> {
     }
 
     fn emit_leaf(&self, f: &Function) -> Result<()> {
-        let scope = Self::argument_scope(f);
+        let scope = Self::argument_scope(&f.params);
         let Some((Stmt::Return(values),body)) = f.body.split_last() else { unreachable!() };
         for stmt in body {
             let Stmt::Assign {target,value} = stmt else { unreachable!() };
@@ -305,10 +401,14 @@ impl Generator<'_> {
         if values::width(&value.ty) != Some(32) || !args.iter().all(expressions::stackable) {
             return Ok(false);
         }
-        let f = program.functions.iter().find(|f| f.id == *id).context("missing loop function")?;
         self.arguments(&Scope::default(), args)?;
-        self.scalar_loop(f, plan)?;
-        self.a.pair(self.a.peak(), 32, op);
+        let mut current = plan;
+        loop {
+            self.scalar_loop(current)?;
+            self.a.pair(self.a.peak(), 32, op);
+            if current.target == *id { break; }
+            current = &self.plans.loops[&current.target];
+        }
         Ok(true)
     }
 
@@ -336,7 +436,12 @@ impl Generator<'_> {
         for (i, arg) in updates.iter().enumerate() {
             self.stack(scope, arg, 32, 32 + 32 * i as u32)?;
         }
-        let bytes = 32 * updates.len() as u32;
+        self.update_under_accumulator(start, 32 * updates.len() as u32);
+        Ok(())
+    }
+
+    fn update_under_accumulator(&self, start: Reg, bytes: u32) {
+        let a = &self.a;
         a.pair(start, bytes, SWAP);
         let offset_padding = 32 - std::mem::size_of::<u32>() as u32;
         a.dup(HP, 32);
@@ -344,15 +449,43 @@ impl Generator<'_> {
         a.op(ADD);
         a.push(&(bytes + offset_padding).to_be_bytes());
         a.op(POP);
+    }
+
+    fn replay_loop(&self, mut scope: Scope, counter: Local, seed: &Value, terms: &[(u8, Value)]) -> Result<()> {
+        let a = &self.a;
+        let limit = scope.vars[&counter];
+        scope.vars.insert(counter, SCRATCH);
+        let head = a.label();
+        let done = a.label();
+        a.push_word(0);
+        a.store(SCRATCH);
+        self.stack(&scope, seed, 32, 0)?;
+        a.mark(head);
+        a.dup(SCRATCH, 32);
+        a.dup(limit, 32);
+        a.op(EQ);
+        a.branch_top(done);
+        a.dup(SCRATCH, 32);
+        a.push_word(1);
+        a.op(ADD);
+        self.update_under_accumulator(SCRATCH, 32);
+        for (op, term) in terms {
+            self.stack(&scope, term, 32, 32)?;
+            a.op(*op);
+        }
+        a.jump(head);
+        a.mark(done);
         Ok(())
     }
 
-    fn scalar_loop(&self, f: &Function, plan: &ScalarLoop) -> Result<()> {
+    fn scalar_loop(&self, plan: &ScalarLoop) -> Result<()> {
         let a = &self.a;
-        let scope = Self::argument_scope(f);
-        let head = a.label();
+        let scope = Self::argument_scope(&plan.params);
+        if let Continuation::Replay { counter, terms } = &plan.continuation {
+            return self.replay_loop(scope, *counter, &plan.seed, terms);
+        }
         let done = a.label();
-        let depth = if let Some(fold) = &plan.reduction {
+        let depth = if let Some(fold) = plan.reduction() {
             if fold.initial_seed {
                 self.stack(&scope, &plan.seed, 32, 0)?;
             } else {
@@ -364,17 +497,17 @@ impl Generator<'_> {
             }
             32
         } else { 0 };
-        a.mark(head);
+        a.mark(plan.header(a));
         self.stack(&scope,&plan.condition,1,depth)?;
         a.branch_top(done);
-        if let Some(fold) = &plan.reduction {
-            self.fold_step(&scope, &f.params, &plan.next, fold)?;
+        if let Some(fold) = plan.reduction() {
+            self.fold_step(&scope, &plan.params, &plan.next, fold)?;
         } else {
             self.arguments(&scope,&plan.next)?;
         }
-        a.jump(head);
+        a.jump(self.plans.loops[&plan.target].header(a));
         a.mark(done);
-        match &plan.reduction {
+        match plan.reduction() {
             None => self.stack(&scope, &plan.seed, 32, 0)?,
             Some(fold) if !fold.initial_seed => {
                 self.stack(&scope, &plan.seed, 32, depth)?;
@@ -454,7 +587,7 @@ impl Generator<'_> {
             return self.emit_leaf(function);
         }
         if let Some(plan) = self.plans.loops.get(&function.id) {
-            self.scalar_loop(function, plan)?;
+            self.scalar_loop(plan)?;
             self.return_scalar();
             return Ok(());
         }

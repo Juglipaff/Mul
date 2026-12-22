@@ -261,65 +261,8 @@ impl Generator<'_> {
         Ok(true)
     }
 
-    fn sliced_digest(&self, body: &[Stmt]) -> Result<bool> {
-        use crate::ir::Builtin;
-        let [Stmt::Decl { binding, value }, exit] = body else { return Ok(false) };
-        let (op, out) = match exit {
-            Stmt::Halt(Some(v)) => (RETURN, v),
-            Stmt::Revert(Some(v)) => (REVERT, v),
-            _ => return Ok(false),
-        };
-        let framed = out.ty == Ty::Bytes;
-        let mut digest = out;
-        while let Expr::Cast { value: inner, .. } = &digest.value {
-            if digest.ty != Ty::Bytes && values::width(&digest.ty) != Some(32) { return Ok(false); }
-            digest = inner;
-        }
-        let Expr::Call { target: Target::Builtin(Builtin::Keccak), args, .. } = &digest.value
-            else { return Ok(false) };
-        let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &args[0].value
-            else { return Ok(false) };
-        let [source, start, len] = args.as_slice() else { return Ok(false) };
-        let Expr::Constant(bytes) = &start.value else { return Ok(false) };
-        if bytes.len() != 32 || bytes[..28] != [0; 28] || value.ty != Ty::Bytes
-            || !mutation::scalar(len) || analysis::references(len, *binding) { return Ok(false); }
-        let offset = u32::from_be_bytes(bytes[28..].try_into()?);
-        let (pool, limit, input) = match &value.value {
-            Expr::Constant(data) if offset as usize <= data.len() => {
-                let suffix = &data[offset as usize..];
-                (suffix, u32::try_from(suffix.len())?, 32u32)
-            }
-            Expr::Cast { value: word, check_width: false }
-                if offset <= 32 && word.ty == Ty::Uint && dce::same_scalar(word, len) =>
-                (&[][..], 32 - offset, offset),
-            _ => return Ok(false),
-        };
-        if let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &source.value {
-            let Expr::Binary { op: Token::Plus, left, right, .. } = &args[2].value else { return Ok(false) };
-            if analysis::local(&args[0]) != Some(*binding) || !matches!(&args[1].value,
-                Expr::Constant(n) if n == &[0; 32]) || !dce::same_scalar(left, len)
-                || !dce::same_scalar(right, start) { return Ok(false); }
-        } else if analysis::local(source) != Some(*binding) {
-            return Ok(false);
-        }
-        let a = &self.a;
-        let result = u32::try_from(pool.len())?.checked_add(32).context("literal too large")?;
-        self.stack(&Scope::default(), len, 32, 0)?;
-        a.dup(0, 32);
-        a.push_word(limit + 1);
-        a.op(LT);
-        a.require_top();
-        if !pool.is_empty() { a.push(pool); }
-        if framed { a.push(&32u32.to_le_bytes()); }
-        a.push(&input.to_be_bytes());
-        a.dup(0, 4);
-        a.op(SHA3);
-        a.pair(result, if framed { 36 } else { 32 }, op);
-        Ok(true)
-    }
-
     pub(super) fn direct_exit(&self, body: &[Stmt]) -> Result<bool> {
-        if self.conditional_bytes(body)? || self.sliced_digest(body)? || self.record_exit(body)?
+        if self.conditional_bytes(body)? || self.record_exit(body)?
             || self.window_exit(body)?
         {
             return Ok(true);

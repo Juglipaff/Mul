@@ -1,7 +1,7 @@
 use super::*;
 use analysis::{local, root};
 use crate::abi::Slot;
-use crate::ir::Builtin;
+use crate::ir::{Builtin, FunctionId};
 use facts::Scalar;
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
@@ -9,6 +9,8 @@ use std::collections::HashSet;
 
 #[derive(Clone, Default, PartialEq)]
 struct Fact {
+    parameter: Option<usize>,
+    floor: u32,
     number: Option<u32>,
     ceiling: Option<u32>,
     bits: Option<u32>,
@@ -20,6 +22,10 @@ struct Fact {
 }
 
 impl Fact {
+    fn lower(&self) -> u32 {
+        self.number.unwrap_or_else(|| self.floor.max(u32::from(self.nonzero)))
+    }
+
     fn upper(&self) -> Option<u32> {
         self.number.or(self.ceiling).or_else(|| {
             self.bits.filter(|&bits| bits <= 32).map(|bits| ((1u64 << bits) - 1) as u32)
@@ -52,6 +58,7 @@ impl Fact {
             BigUint::from_bytes_be(&inverted).bits() as u32 + 1
         } else { bits+1 };
         Self {
+            floor: value.to_u32().unwrap_or(u32::MAX),
             number: value.to_u32(), bits: Some(bits), signed_bits: Some(signed),
             nonzero: bits>0, ..Self::default()
         }
@@ -59,6 +66,8 @@ impl Fact {
 
     fn common(&self, other: &Self) -> Self {
         Self {
+            parameter: self.parameter.filter(|p| Some(*p) == other.parameter),
+            floor: self.lower().min(other.lower()),
             number: self.number.filter(|n| Some(*n)==other.number),
             ceiling: self.upper().zip(other.upper()).map(|(a, b)| a.max(b)),
             bits: self.bits.zip(other.bits).map(|(a,b)| a.max(b)),
@@ -106,18 +115,92 @@ fn key(v: &Value) -> Option<Key> {
     }
 }
 
-#[derive(Clone, Default)]
-struct State {
-    facts: HashMap<Local,Fact>,
-    indices: HashSet<(Local,Key)>,
-    slices: HashSet<(Local,Key,Key)>,
+#[derive(Clone, Copy)]
+enum Bound {
+    Known(u32),
+    Parameter(usize),
 }
 
-impl State {
+impl Bound {
+    fn length(fact: &Fact) -> Option<Self> {
+        fact.length.map(Self::Known).or_else(|| fact.parameter.map(Self::Parameter))
+    }
+
+    fn index(fact: &Fact) -> Self {
+        fact.parameter.map(Self::Parameter).unwrap_or_else(|| Self::Known(fact.lower()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FirstEffect {
+    Pure,
+    Barrier,
+    Revert,
+    Access { length: Bound, index: Bound },
+}
+
+impl FirstEffect {
+    fn access(length: Option<Bound>, index: Bound) -> Self {
+        match (length, index) {
+            (None, _) => Self::Barrier,
+            (Some(Bound::Known(0)), _) => Self::Revert,
+            (Some(Bound::Known(n)), Bound::Known(i)) =>
+                if i >= n { Self::Revert } else { Self::Barrier },
+            (Some(length), index) => Self::Access { length, index },
+        }
+    }
+
+    fn at_call(self, args: &[Fact]) -> Self {
+        match self {
+            Self::Access { length, index } => {
+                let limit = match length {
+                    Bound::Known(_) => Some(length),
+                    Bound::Parameter(i) => Bound::length(&args[i]),
+                };
+                let start = match index {
+                    Bound::Known(_) => index,
+                    Bound::Parameter(i) => Bound::index(&args[i]),
+                };
+                Self::access(limit, start)
+            }
+            Self::Revert => Self::Revert,
+            _ => Self::Barrier,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct State<'a> {
+    facts: HashMap<Local,Fact>,
+    indices: HashSet<(Local,Key)>,
+    outside: HashSet<(Local,Key)>,
+    slices: HashSet<(Local,Key,Key)>,
+    summaries: &'a HashMap<FunctionId, FirstEffect>,
+    entry: FirstEffect,
+    current: FirstEffect,
+}
+
+impl<'a> State<'a> {
+    fn new(summaries: &'a HashMap<FunctionId, FirstEffect>, params: &[Local]) -> Self {
+        let facts = params.iter().enumerate().map(|(i, &id)| {
+            (id, Fact { parameter: Some(i), ..Fact::default() })
+        }).collect();
+        Self {
+            facts, summaries, entry: FirstEffect::Pure, current: FirstEffect::Pure,
+            indices: HashSet::new(), outside: HashSet::new(), slices: HashSet::new(),
+        }
+    }
+
+    fn observe(&mut self, event: FirstEffect) {
+        if matches!(self.current, FirstEffect::Pure) { self.current = event; }
+        if matches!(self.entry, FirstEffect::Pure) { self.entry = event; }
+    }
+
     fn forget(&mut self, id: Local) {
         self.facts.remove(&id);
         let k = Key::Local(id);
         self.indices.retain(|&(a,i)| a!=id && i!=k);
+        self.outside.retain(|&(a,i)| a!=id && i!=k);
         self.slices.retain(|&(a,i,n)| a!=id && i!=k && n!=k);
     }
 
@@ -128,6 +211,7 @@ impl State {
             true
         });
         self.indices.retain(|k| other.indices.contains(k));
+        self.outside.retain(|k| other.outside.contains(k));
         self.slices.retain(|k| other.slices.contains(k));
     }
 
@@ -147,10 +231,15 @@ impl State {
         let unequal = matches!((op,truth),(EqEq,false)|(NotEq,true));
         let less = matches!((op,truth),(Lt,true)|(Ge,false));
         let greater = matches!((op,truth),(Gt,true)|(Le,false));
+        let at_least = matches!((op,truth),(Ge,true)|(Lt,false));
+        let at_most = matches!((op,truth),(Le,true)|(Gt,false));
         if let Some(Key::Literal(n)) = key(right) {
             if let Some(id) = local(left) {
                 let fact = self.facts.entry(id).or_default();
                 if n==0 && (unequal || greater || less) { fact.nonzero = true; }
+                if left.ty == Ty::Uint && (at_least || greater || equal) {
+                    fact.floor = fact.floor.max(n.saturating_add(u32::from(greater)));
+                }
                 if left.ty==Ty::Uint && less && n>0 {
                     let bits = 32-(n-1).leading_zeros();
                     fact.bits = Some(fact.bits.unwrap_or(256).min(bits));
@@ -166,6 +255,15 @@ impl State {
                 } else if greater || (unequal && n==0) {
                     fact.nonempty = true;
                 }
+            }
+        }
+        for (index, limit, invalid) in [(left, right, at_least || greater || equal),
+                                        (right, left, at_most || less || equal)] {
+            if invalid && index.ty == Ty::Uint
+                && let Expr::Call { target: Target::Builtin(Builtin::Len), args, .. } = &limit.value
+                && let (Some(id), Some(i)) = (local(&args[0]), key(index))
+            {
+                self.outside.insert((id, i));
             }
         }
         let (index, limit) = if greater { (right, left) } else { (left, right) };
@@ -202,8 +300,22 @@ impl State {
                 let seq = self.value(base);
                 let i = self.value(index);
                 let known = seq.length.zip(i.upper()).is_some_and(|(n,k)| k<n);
-                let repeated = local(base).zip(key(index)).is_some_and(|k| !self.indices.insert(k));
+                let pair = local(base).zip(key(index));
+                let repeated = pair.is_some_and(|k| !self.indices.insert(k));
                 *check_bounds = !(known || repeated);
+                if *check_bounds {
+                    let at_end = matches!(&index.value,
+                        Expr::Call { target: Target::Builtin(Builtin::Len), args, .. }
+                            if local(base).is_some() && local(base) == local(&args[0]));
+                    let event = if at_end || pair.is_some_and(|k| self.outside.contains(&k))
+                        || seq.length.is_some_and(|n| i.lower() >= n)
+                    {
+                        FirstEffect::Revert
+                    } else {
+                        FirstEffect::access(Bound::length(&seq), Bound::index(&i))
+                    };
+                    self.observe(event);
+                }
                 seq.element.map(|e| *e).unwrap_or_default()
             }
             Expr::Cast { value,check_width } => {
@@ -231,6 +343,9 @@ impl State {
                     let mut rhs = self.clone();
                     rhs.refine(left,*op==And);
                     rhs.value(right);
+                    if !matches!(rhs.current, FirstEffect::Pure) {
+                        self.observe(FirstEffect::Barrier);
+                    }
                     Fact::default()
                 } else {
                     let b = self.value(right);
@@ -243,7 +358,7 @@ impl State {
                     if v.ty == Ty::Uint {
                         let scalar = a.scalar(left).binary(op, &b.scalar(right));
                         Fact {
-                            number: scalar.number(), ceiling: scalar.upper(),
+                            number: scalar.number(), floor: scalar.lower(), ceiling: scalar.upper(),
                             bits: scalar.bits(), nonzero: scalar.nonzero(), ..Fact::default()
                         }
                     } else {
@@ -259,9 +374,15 @@ impl State {
             }
             Expr::Call { target,args,checks } => {
                 let facts: Vec<_> = args.iter_mut().map(|a| self.value(a)).collect();
+                if let Target::Function(id) = target && let Some(first) = self.summaries.get(id) {
+                    self.observe(first.at_call(&facts));
+                }
                 self.call(target,args,&facts,checks)
             }
         };
+        if matches!(self.current, FirstEffect::Pure) && !analysis::discardable_op(&v.value, |_| false) {
+            self.observe(FirstEffect::Barrier);
+        }
         match &v.ty {
             Ty::Bool => fact = Fact { bits:Some(1), ..Fact::default() },
             Ty::Address => fact.bits = Some(160),
@@ -336,10 +457,18 @@ impl State {
     }
 
     fn block(&mut self, body: &mut Block) -> bool {
-        body.iter_mut().all(|stmt| self.statement(stmt))
+        for (i, stmt) in body.iter_mut().enumerate() {
+            if !self.statement(stmt) {
+                if matches!(stmt, Stmt::Revert(None)) { body.truncate(i + 1); }
+                return false;
+            }
+        }
+        true
     }
 
     fn statement(&mut self, stmt: &mut Stmt) -> bool {
+        self.current = FirstEffect::Pure;
+        let mut falls = true;
         match stmt {
             Stmt::Decl { binding,value } => {
                 let fact = self.value(value);
@@ -365,6 +494,11 @@ impl State {
             Stmt::Block(body) => return self.block(body),
             Stmt::If { condition,then_body,else_branch } => {
                 self.value(condition);
+                if matches!(self.current, FirstEffect::Revert) {
+                    *stmt = Stmt::Revert(None);
+                    return false;
+                }
+                self.observe(FirstEffect::Barrier);
                 let mut other = self.clone();
                 self.refine(condition,true);
                 other.refine(condition,false);
@@ -376,29 +510,54 @@ impl State {
                     (false,false) => return false,
                     _ => (),
                 }
+                return true;
             }
             Stmt::While(body) => {
+                self.observe(FirstEffect::Barrier);
                 for id in analysis::writes(body) { self.forget(id); }
                 self.clone().block(body);
             }
             Stmt::Return(values) => {
                 for v in values { self.value(v); }
-                return false;
+                falls = false;
             }
             Stmt::Halt(value) | Stmt::Revert(value) => {
                 if let Some(v) = value { self.value(v); }
-                return false;
+                falls = false;
             }
             Stmt::Break | Stmt::Continue => return false,
             Stmt::Reserve(_) => (),
         }
-        true
+        if matches!(self.current, FirstEffect::Revert) {
+            *stmt = Stmt::Revert(None);
+            return false;
+        }
+        falls
     }
 }
 
 pub(super) fn eliminate(program: &mut Program) {
-    State::default().block(&mut program.body);
-    for function in &mut program.functions {
-        State::default().block(&mut function.body);
+    let positions: HashMap<_, _> = program.functions.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    let mut pending: Vec<_> = (0..program.functions.len()).map(|i| (i, false)).collect();
+    let mut visited = HashSet::new();
+    let mut summaries = HashMap::new();
+    while let Some((i, ready)) = pending.pop() {
+        let function = &mut program.functions[i];
+        if ready {
+            let mut state = State::new(&summaries, &function.params);
+            state.block(&mut function.body);
+            let first = state.entry;
+            summaries.insert(function.id, first);
+        } else if visited.insert(i) {
+            pending.push((i, true));
+            for stmt in &mut function.body {
+                analysis::values_mut(stmt, &mut |value| analysis::visit(value, &mut |expr| {
+                    if let Expr::Call { target: Target::Function(id), .. } = expr {
+                        pending.push((positions[id], false));
+                    }
+                }));
+            }
+        }
     }
+    State::new(&summaries, &[]).block(&mut program.body);
 }
