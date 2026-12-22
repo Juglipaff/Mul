@@ -38,10 +38,16 @@ impl<DB: Database> Inspector<DB> for Trace {
 }
 
 fn transact(db: &mut InMemoryDB, to: TxKind, data: &[u8], value: u128, trace: &mut Trace) -> ResultAndState {
+    transact_on(db, to, data, value, trace, SpecId::CANCUN)
+}
+
+fn transact_on(
+    db: &mut InMemoryDB, to: TxKind, data: &[u8], value: u128, trace: &mut Trace, spec: SpecId,
+) -> ResultAndState {
     Evm::builder()
         .with_db(db)
         .with_external_context(trace)
-        .with_spec_id(SpecId::CANCUN)
+        .with_spec_id(spec)
         .modify_cfg_env(|cfg| cfg.chain_id = 31337)
         .modify_block_env(|block| {
             block.timestamp = U256::from(1_700_000_000u64);
@@ -53,7 +59,7 @@ fn transact(db: &mut InMemoryDB, to: TxKind, data: &[u8], value: u128, trace: &m
             tx.transact_to = to;
             tx.value = U256::from(value);
             tx.data = data.to_vec().into();
-            tx.gas_limit = LIMIT;
+            tx.gas_limit = if spec == SpecId::PRAGUE { 20_000_000 } else { LIMIT };
             tx.gas_price = U256::ZERO;
         })
         .append_handler_register(inspector_handle_register)
@@ -143,12 +149,24 @@ impl Env {
     }
 
     pub fn measure(&self, case: &Case, label: &str, program: Option<&[u8]>) -> (Value,Effects) {
+        self.measure_on(case, label, program, SpecId::CANCUN, &[])
+    }
+
+    pub fn measure_on(
+        &self, case: &Case, label: &str, program: Option<&[u8]>, spec: SpecId,
+        contracts: &[([u8; 20], Vec<u8>)],
+    ) -> (Value, Effects) {
         let (mut db,input) = match program {
             Some(code) => (self.vm.clone(),abi("multicall(bytes)",&[Token::Bytes(code.to_vec())])),
             None => (self.native.clone(),case.native.clone()),
         };
+        for (address, runtime) in contracts {
+            let code = revm::primitives::Bytecode::new_raw(runtime.clone().into());
+            let info = AccountInfo::new(U256::ZERO, 1, code.hash_slow(), code);
+            db.insert_account_info(Address::from(*address), info);
+        }
         let mut trace = Trace::default();
-        let run = transact(&mut db,TxKind::Call(self.executor),&input,case.value,&mut trace);
+        let run = transact_on(&mut db,TxKind::Call(self.executor),&input,case.value,&mut trace,spec);
         let tag = format!("{} / {label}",case.name);
         let gas = run.result.gas_used();
         let refund = match &run.result {
@@ -199,10 +217,10 @@ impl Env {
 
 #[derive(Debug,PartialEq)]
 pub struct Effects {
-    calls: Vec<(Address,Address,U256,Vec<u8>)>,
-    storage: BTreeMap<(Address,U256),U256>,
-    balances: BTreeMap<Address,U256>,
-    logs: Vec<Log>,
+    pub(crate) calls: Vec<(Address,Address,U256,Vec<u8>)>,
+    pub(crate) storage: BTreeMap<(Address,U256),U256>,
+    pub(crate) balances: BTreeMap<Address,U256>,
+    pub(crate) logs: Vec<Log>,
 }
 
 fn program_stats(code: &[u8]) -> Value {

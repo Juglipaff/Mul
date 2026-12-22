@@ -1,6 +1,8 @@
 use super::*;
 use crate::ir::Builtin;
 
+#[path = "history.rs"]
+mod history;
 #[path = "reductions.rs"]
 mod reductions;
 
@@ -102,9 +104,8 @@ impl Region {
         }
         if scope.reserved.contains(&id) {
             escape = Escape::Pinned;
-        } else {
-            self.layouts.entry(reg).or_insert_with(|| ty.clone());
         }
+        self.layouts.entry(reg).or_insert_with(|| ty.clone());
         self.roots.insert(reg, escape);
     }
 
@@ -1065,7 +1066,8 @@ impl Generator<'_> {
                 _ => ty,
             };
             let fields = self.fields.get(row)?;
-            if fields.len() > 16 || fields.iter().any(|t| *t != Ty::Bytes && values::width(t).is_none()) {
+            if fields.len() > 16 || fields.iter().any(|t| *t != Ty::Bytes
+                && !analysis::byte_array(t) && values::width(t).is_none()) {
                 return None;
             }
         }
@@ -1077,7 +1079,8 @@ impl Generator<'_> {
         let fields = &self.fields[ty];
         let size = (fields.len() as u32 + 1) * 32;
         let mut dynamic = fields.iter().enumerate().filter(|(_, ty)| **ty == Ty::Bytes);
-        if let Some((index, _)) = dynamic.next() && dynamic.next().is_none() {
+        if let Some((index, _)) = dynamic.next() && dynamic.next().is_none()
+            && !fields.iter().any(analysis::byte_array) {
             return a.isolated(|| {
                 let first = a.read_words(ptr, size / 32);
                 let offset = (index as u32 + 1) * 32;
@@ -1122,6 +1125,41 @@ impl Generator<'_> {
         a.op(DUP);
         a.bump(size);
         for (index, field) in fields.iter().enumerate() {
+            if analysis::byte_array(field) {
+                let mark = a.checkpoint();
+                let slot = a.add(copy, (index as u32 + 1) * 32);
+                let array = a.length(slot);
+                let stable = a.label();
+                a.dup(array, 32);
+                a.dup(base, 32);
+                a.op(LT);
+                a.branch_top(stable);
+                a.dup(HP, 32);
+                a.dup(discard, 32);
+                a.op(SUB);
+                a.store_at(slot);
+                let start = a.copy(HP);
+                let count = a.length(array);
+                a.append_mem(array, a.add(a.scale(count, true), 32));
+                a.each_slot(start, count, |child| {
+                    let ptr = a.length(child);
+                    let keep = a.label();
+                    a.dup(ptr, 32);
+                    a.dup(base, 32);
+                    a.op(LT);
+                    a.branch_top(keep);
+                    a.dup(HP, 32);
+                    a.dup(discard, 32);
+                    a.op(SUB);
+                    a.store_at(child);
+                    a.append_mem(ptr, a.add(a.length(ptr), 32));
+                    a.mark(keep);
+                    Ok(())
+                })?;
+                a.mark(stable);
+                a.release(mark, &[]);
+                continue;
+            }
             if *field != Ty::Bytes { continue; }
             a.temporaries(|| {
                 let slot = a.add(copy, (index as u32 + 1) * 32);
@@ -1145,7 +1183,43 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn compact_roots(&self, roots: &BTreeMap<Reg, Ty>, base: Reg, progress: Reg, by_size: bool) -> Result<()> {
+    fn nested_buffers(&self, ty: &Ty) -> bool {
+        let row = if let Ty::Array(elem, _) = ty { elem.as_ref() } else { ty };
+        self.fields.get(row).is_some_and(|fields| fields.iter().any(analysis::byte_array))
+    }
+
+    fn collection_period(&self, roots: &BTreeMap<Reg, Ty>) -> Option<Reg> {
+        let a = &self.a;
+        let tables = roots.iter().filter(|(_, ty)|
+            matches!(ty, Ty::Array(elem, _) if self.fields.contains_key(elem.as_ref())));
+        if tables.clone().count() < 2 || roots.values().any(|t| self.nested_buffers(t)) {
+            return None;
+        }
+        a.push_word(0);
+        for (&ptr, _) in tables {
+            let missing = a.label();
+            a.dup(ptr, 32);
+            a.push_word(0);
+            a.op(EQ);
+            a.branch_top(missing);
+            a.load_word(ptr);
+            a.op(ADD);
+            a.mark(missing);
+        }
+        let count = a.take();
+        let ready = a.label();
+        a.dup(count, 32);
+        a.push_word(8);
+        a.op(GT);
+        a.branch_top(ready);
+        a.push_word(8);
+        a.store(count);
+        a.mark(ready);
+        Some(count)
+    }
+
+    fn compact_roots(&self, roots: &BTreeMap<Reg, Ty>, base: Reg, progress: Reg, by_size: bool,
+        period: Option<Reg>, snapshot: Option<(Reg, Reg, Reg)>) -> Result<()> {
         let a = &self.a;
         let mark = a.checkpoint();
         let skip = a.label();
@@ -1162,15 +1236,37 @@ impl Generator<'_> {
             a.op(ADD);
             a.store(progress);
             a.dup(progress, 32);
-            let interval = if roots.values().any(analysis::byte_array) { 2 } else { 8 };
-            a.push_word(interval);
+            if let Some(interval) = period {
+                a.dup(interval, 32);
+            } else if roots.values().any(|ty| self.nested_buffers(ty)) {
+                a.push_word(3);
+                if let Some((ptr, _, promoted)) = snapshot && matches!(roots[&ptr], Ty::Array(..)) {
+                    let ready = a.label();
+                    a.branch(promoted, ready);
+                    a.dup(ptr, 32);
+                    a.push_word(0);
+                    a.op(EQ);
+                    a.branch_top(ready);
+                    a.load_word(ptr);
+                    a.op(ADD);
+                    a.mark(ready);
+                }
+            } else if roots.values().any(analysis::byte_array) {
+                a.push_word(2);
+            } else {
+                a.push_word(8);
+            }
             a.op(LT);
             a.branch_top(skip);
             a.push_word(0);
             a.store(progress);
         }
         let discard = a.bin(HP, SUB, base);
-        for (&ptr, ty) in roots {
+        let mut order = roots.iter().collect::<Vec<_>>();
+        if let Some((snapshot, _, _)) = snapshot {
+            order.sort_by_key(|(reg, _)| **reg != snapshot);
+        }
+        for (&ptr, ty) in order {
             let temp = a.checkpoint();
             let stable = a.label();
             a.dup(ptr, 32);
@@ -1214,6 +1310,15 @@ impl Generator<'_> {
                 _ => self.copy_record(ptr, ty, discard, base)?,
             }
             a.set(ptr, dest);
+            if let Some((first, watermark, promoted)) = snapshot && ptr == first {
+                a.branch(promoted, stable);
+                a.push_word(1);
+                a.store(promoted);
+                a.dup(HP, 32);
+                a.dup(discard, 32);
+                a.op(SUB);
+                a.store(watermark);
+            }
             a.mark(stable);
             a.release(temp, &[]);
         }
@@ -1224,6 +1329,7 @@ impl Generator<'_> {
         a.dup(discard, 32);
         a.op(SUB);
         a.store(HP);
+        if let Some((_, watermark, _)) = snapshot { a.set(base, watermark); }
         if by_size { a.set(progress, HP); }
         a.mark(skip);
         a.release(mark, &[]);
@@ -1406,7 +1512,7 @@ impl Generator<'_> {
         }
         a.mark(next);
         if let Some((roots, base, progress)) = cleanup {
-            self.compact_roots(roots, base, progress, true)?;
+            self.compact_roots(roots, base, progress, true, None, None)?;
         }
         a.jump(head);
         if let Some((limit, sync)) = counted {
@@ -1488,12 +1594,35 @@ impl Generator<'_> {
         if let Some(id) = private { a.detach(scope.vars[&id], false); }
         let movable = base.and_then(|start| roots
             .map(|roots| (roots, start, if private.is_some() { a.copy(HP) } else { a.num(0) })));
+        let period = roots.filter(|_| private.is_none()).and_then(|r| self.collection_period(r));
+        let snapshot = movable.and_then(|(roots, start, _)| {
+            if private.is_some() { return None; }
+            roots.iter().find_map(|(&reg, ty)| {
+                if !self.nested_buffers(ty) { return None; }
+                let whole = |v: &Value, write: bool| write && analysis::local(v)
+                    .is_some_and(|id| scope.vars.get(&id) == Some(&reg));
+                analysis::any_value(body, &whole).then(|| (reg, a.copy(start), a.num(0)))
+            })
+        });
         let reset = base.filter(|_| region.roots.is_empty()).map(|start| (start,a.pop_bias(start)));
         let head = a.label();
         let next = a.label();
         let end = a.label();
         let mut inner = scope.clone();
         inner.jumps = Some((if base.is_some() { next } else { head },end));
+        for id in invariants::guarded_scalars(body, scope) {
+            inner.lazy_scalars.insert(id, (a.zeroed_reg(), a.reg()));
+        }
+        let exit_test = match body.as_slice() {
+            [Stmt::If { condition, then_body, else_branch: None }, ..]
+                if snapshot.is_some() && matches!(then_body.as_slice(), [Stmt::Break])
+                    && mutation::scalar(condition) => Some(condition),
+            _ => None,
+        };
+        if let Some(condition) = exit_test {
+            self.stack(scope, condition, 1, 0)?;
+            a.branch_top(end);
+        }
         a.mark(head);
         if let Some(id) = private {
             let mark = a.checkpoint();
@@ -1508,14 +1637,20 @@ impl Generator<'_> {
                 }
             }
             a.release(mark, &[]);
+        } else if exit_test.is_some() {
+            self.block(&inner, &body[1..].to_vec())?;
         } else {
             self.block(&inner,body)?;
         }
         a.mark(next);
+        if let Some(condition) = exit_test {
+            self.stack(scope, condition, 1, 0)?;
+            a.branch_top(end);
+        }
         if let Some((start,bias)) = reset {
             a.rewind_loop(start,bias);
         } else if let Some((roots, start, rounds)) = movable {
-            self.compact_roots(roots, start, rounds, private.is_some())?;
+            self.compact_roots(roots, start, rounds, private.is_some(), period, snapshot)?;
         } else if let Some(start) = base {
             region.reclaim(a,start);
         }

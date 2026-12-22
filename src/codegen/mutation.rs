@@ -25,6 +25,14 @@ fn push(stmt: &Stmt) -> Option<(Local,&Value)> {
     Some((local(&args[0])?,&args[1]))
 }
 
+fn builder_value(value: &Value) -> bool {
+    match &value.value {
+        Expr::Local(_) | Expr::Constant(_) => true,
+        Expr::Call { target: Target::Constructor, args, .. } => args.iter().all(builder_value),
+        _ => scalar(value),
+    }
+}
+
 fn expand_builder(stmt: &Stmt, functions: &[crate::ir::Function]) -> Option<Stmt> {
     let Stmt::Assign {target,value}=stmt else {return None};
     let Expr::Call {target:Target::Function(id),args,..}=&value.value else {return None};
@@ -32,13 +40,22 @@ fn expand_builder(stmt: &Stmt, functions: &[crate::ir::Function]) -> Option<Stmt
     let [action,Stmt::Return(ret)]=f.body.as_slice() else {return None};
     let first=*f.params.first()?;
     if ret.len()!=1 || local(&ret[0])!=Some(first) || local(args.first()?)?!=local(target)? {return None;}
-    if !args[1..].iter().all(|v|matches!(v.value,Expr::Local(_) | Expr::Constant(_)) && scalar(v)) {return None;}
+    if !args[1..].iter().all(|v| matches!(v.value, Expr::Local(_)) || scalar(v)) {return None;}
     let action_body=match action {
         Stmt::If {condition,then_body,else_branch:None} if scalar(condition) && then_body.len()==1 => &then_body[0],
         _ => action,
     };
     let (dst,item)=push(action_body)?;
-    if dst!=first || !scalar(item) {return None;}
+    if dst!=first || !builder_value(item) {return None;}
+    for (param, arg) in f.params.iter().zip(args).skip(1) {
+        if !matches!(arg.value, Expr::Local(_) | Expr::Constant(_)) {
+            let condition = match action {
+                Stmt::If { condition, .. } => analysis::uses(condition, *param),
+                _ => 0,
+            };
+            if condition + analysis::uses(item, *param) > 1 { return None; }
+        }
+    }
     let mut expanded=action.clone();
     analysis::values_mut(&mut expanded,&mut |v|inline::substitute(v,&f.params,args));
     Some(expanded)
@@ -485,6 +502,58 @@ pub(super) fn updated_item(id: Local, stream: Local, item: &Value, edit: &Stmt) 
     Some(row)
 }
 
+struct PromotedField<'a> {
+    table: Local,
+    index: &'a Value,
+    field: usize,
+    destination: &'a Value,
+    cached: Value,
+}
+
+impl PromotedField<'_> {
+    fn substitute(&self, value: &mut Value) {
+        if let Some((table, index, _, field)) = record_field(value)
+            && table == self.table && field == self.field && dce::same_scalar(index, self.index)
+        {
+            *value = self.cached.clone();
+        } else {
+            analysis::children(value, |child| self.substitute(child));
+        }
+    }
+
+    fn commit(&self) -> Stmt {
+        Stmt::Assign { target: self.destination.clone(), value: self.cached.clone() }
+    }
+
+    fn rewrite(&self, steps: &[Stmt]) -> Option<Block> {
+        let mut block = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step {
+                Stmt::Assign { target, value } if local(value) == Some(self.table) => {
+                    if local(target)? == self.table { return None; }
+                    block.push(self.commit());
+                    block.push(step.clone());
+                }
+                Stmt::Assign { .. } => {
+                    let mut assignment = step.clone();
+                    analysis::values_mut(&mut assignment, &mut |value| self.substitute(value));
+                    let Stmt::Assign { target, value } = &assignment else { unreachable!() };
+                    if local(target).is_none() || !scalar(value) { return None; }
+                    block.push(assignment);
+                }
+                Stmt::If { condition, then_body, else_branch: None } => {
+                    let mut condition = condition.clone();
+                    self.substitute(&mut condition);
+                    if !scalar(&condition) { return None; }
+                    block.push(Stmt::If { condition, then_body: self.rewrite(then_body)?, else_branch: None });
+                }
+                _ => return None,
+            }
+        }
+        Some(block)
+    }
+}
+
 fn indexed_increment<'a>(actions: &'a [Stmt], id: Local, fields: &[Ty]) -> Option<(u32, &'a Value)> {
     let [init @ Stmt::Decl { .. }, Stmt::While(body)] = actions else { return None };
     let counted = Counted::parse(body)?;
@@ -628,7 +697,38 @@ impl Generator<'_> {
         Ok(true)
     }
 
+    fn promote_record_field(&self, scope: &Scope, body: &Block) -> Result<bool> {
+        let [guard @ Stmt::If { condition, then_body, else_branch: None }, steps @ ..] = body.as_slice()
+            else { return Ok(false) };
+        let Some(Stmt::Assign { target, .. }) = steps.first() else { return Ok(false) };
+        let Some((table, index, _, field)) = record_field(target) else { return Ok(false) };
+        if !matches!(then_body.as_slice(), [Stmt::Break]) || !scalar(condition)
+            || values::width(&target.ty).is_none() || !scalar(index)
+            || !scope.vars.contains_key(&table) || scope.record_views.contains_key(&table)
+            || scope.owned_records.contains_key(&table)
+            || analysis::writes(body).iter().any(|&id| analysis::references(index, id))
+        { return Ok(false); }
+        let Some(id) = scope.vars.keys().max().and_then(|key| key.checked_add(1)) else { return Ok(false) };
+        let mut cached = target.clone();
+        cached.value = Expr::Local(id);
+        let field = PromotedField { table, index, field, destination: target, cached };
+        let Some(mut block) = field.rewrite(steps) else { return Ok(false) };
+        block.insert(0, guard.clone());
+        let mark = self.a.checkpoint();
+        let done = self.a.label();
+        self.stack(scope, condition, 1, 0)?;
+        self.a.branch_top(done);
+        let mut inner = scope.clone();
+        inner.vars.insert(id, self.expr(scope, target)?);
+        self.emit_loop(&inner, &block)?;
+        self.statement(&mut inner, &field.commit())?;
+        self.a.mark(done);
+        self.a.release(mark, &[]);
+        Ok(true)
+    }
+
     pub(super) fn record_loop(&self, scope: &Scope, body: &Block) -> Result<bool> {
+        if self.promote_record_field(scope, body)? { return Ok(true); }
         for stmt in body {
             let Stmt::Assign { target, .. } = stmt else { continue };
             let Some((id, _, _, _)) = record_field(target) else { continue };

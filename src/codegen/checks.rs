@@ -2,6 +2,7 @@ use super::*;
 use analysis::{local, root};
 use crate::abi::Slot;
 use crate::ir::Builtin;
+use facts::Scalar;
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use std::collections::HashSet;
@@ -9,6 +10,7 @@ use std::collections::HashSet;
 #[derive(Clone, Default, PartialEq)]
 struct Fact {
     number: Option<u32>,
+    ceiling: Option<u32>,
     bits: Option<u32>,
     signed_bits: Option<u32>,
     nonzero: bool,
@@ -18,6 +20,19 @@ struct Fact {
 }
 
 impl Fact {
+    fn upper(&self) -> Option<u32> {
+        self.number.or(self.ceiling).or_else(|| {
+            self.bits.filter(|&bits| bits <= 32).map(|bits| ((1u64 << bits) - 1) as u32)
+        })
+    }
+
+    fn scalar(&self, value: &Value) -> Scalar {
+        match &value.value {
+            Expr::Constant(data) => Scalar::literal(data),
+            _ => Scalar::from_parts(self.number, self.bits, self.nonzero),
+        }
+    }
+
     fn length(n: u32) -> Self {
         Self { length: Some(n), nonempty: n>0, ..Self::default() }
     }
@@ -45,6 +60,7 @@ impl Fact {
     fn common(&self, other: &Self) -> Self {
         Self {
             number: self.number.filter(|n| Some(*n)==other.number),
+            ceiling: self.upper().zip(other.upper()).map(|(a, b)| a.max(b)),
             bits: self.bits.zip(other.bits).map(|(a,b)| a.max(b)),
             signed_bits: self.signed_bits.zip(other.signed_bits).map(|(a,b)| a.max(b)),
             nonzero: self.nonzero && other.nonzero,
@@ -185,7 +201,7 @@ impl State {
             Expr::Index { base,index,check_bounds } => {
                 let seq = self.value(base);
                 let i = self.value(index);
-                let known = seq.length.zip(i.number).is_some_and(|(n,k)| k<n);
+                let known = seq.length.zip(i.upper()).is_some_and(|(n,k)| k<n);
                 let repeated = local(base).zip(key(index)).is_some_and(|k| !self.indices.insert(k));
                 *check_bounds = !(known || repeated);
                 seq.element.map(|e| *e).unwrap_or_default()
@@ -224,16 +240,21 @@ impl State {
                             self.facts.entry(id).or_default().nonzero = true;
                         }
                     }
-                    let mut out = Fact::default();
-                    match op {
-                        BitAnd => out.bits = a.bits.into_iter().chain(b.bits).min(),
-                        BitOr => out.nonzero = a.nonzero || b.nonzero,
-                        Percent if v.ty==Ty::Uint => {
-                            out.bits = b.number.filter(|&d| d>0).map(|d| 32-(d-1).leading_zeros());
+                    if v.ty == Ty::Uint {
+                        let scalar = a.scalar(left).binary(op, &b.scalar(right));
+                        Fact {
+                            number: scalar.number(), ceiling: scalar.upper(),
+                            bits: scalar.bits(), nonzero: scalar.nonzero(), ..Fact::default()
                         }
-                        _ => (),
+                    } else {
+                        let mut out = Fact::default();
+                        match op {
+                            BitAnd => out.bits = a.bits.into_iter().chain(b.bits).min(),
+                            BitOr => out.nonzero = a.nonzero || b.nonzero,
+                            _ => (),
+                        }
+                        out
                     }
-                    out
                 }
             }
             Expr::Call { target,args,checks } => {
@@ -281,7 +302,7 @@ impl State {
                     }
                 }
                 Slice => {
-                    let known = facts[1].number.zip(facts[2].number)
+                    let known = facts[1].upper().zip(facts[2].upper())
                         .and_then(|(start,n)| start.checked_add(n))
                         .zip(facts[0].length).is_some_and(|(end,n)| end<=n);
                     let repeated = match (local(&args[0]),key(&args[1]),key(&args[2])) {
@@ -357,7 +378,7 @@ impl State {
                 }
             }
             Stmt::While(body) => {
-                for stmt in body.iter() { self.forget_writes(stmt); }
+                for id in analysis::writes(body) { self.forget(id); }
                 self.clone().block(body);
             }
             Stmt::Return(values) => {
@@ -372,27 +393,6 @@ impl State {
             Stmt::Reserve(_) => (),
         }
         true
-    }
-
-    fn forget_writes(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Assign { target,.. } => {
-                if let Some(id) = root(target) { self.forget(id); }
-            }
-            Stmt::Expr(Value { value:Expr::Call {
-                target:Target::Builtin(Builtin::Push | Builtin::Pop),args,..
-            },.. }) => {
-                if let Some(id) = root(&args[0]) { self.forget(id); }
-            }
-            Stmt::Block(body) | Stmt::While(body) => {
-                for s in body { self.forget_writes(s); }
-            }
-            Stmt::If { then_body,else_branch,.. } => {
-                for s in then_body { self.forget_writes(s); }
-                if let Some(s) = else_branch { self.forget_writes(s); }
-            }
-            _ => (),
-        }
     }
 }
 

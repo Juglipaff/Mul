@@ -4,6 +4,11 @@ use std::collections::HashSet;
 
 use analysis::{Live, discardable, pure_functions};
 
+#[path = "affine.rs"]
+mod affine;
+#[path = "cse.rs"]
+mod cse;
+
 #[derive(Clone, Copy)]
 struct Flow {
     falls_through: bool,
@@ -21,7 +26,13 @@ fn trim(body: &mut Block) -> Flow {
             break;
         }
     }
-    fold_increments(body);
+    let ordered = body.windows(2).any(|pair| {
+        increment(&pair[0]).is_some_and(|(_, delta)| !mutation::scalar(delta))
+            && same_increment(&pair[0], &pair[1])
+    });
+    if ordered { fold_increments(body); }
+    affine::simplify_exit(body, ordered);
+    if !ordered { fold_increments(body); }
     flow
 }
 
@@ -71,6 +82,10 @@ fn trim_stmt(stmt: &mut Stmt) -> Flow {
 }
 
 pub(super) fn same_scalar(a: &Value, b: &Value) -> bool {
+    scalar_match(a, b, false)
+}
+
+fn scalar_match(a: &Value, b: &Value, keep_first: bool) -> bool {
     if a.ty != b.ty { return false; }
     match (&a.value, &b.value) {
         (Expr::Local(x), Expr::Local(y)) => x == y,
@@ -79,7 +94,8 @@ pub(super) fn same_scalar(a: &Value, b: &Value) -> bool {
          Expr::Call { target: Target::Builtin(Builtin::CallValue), .. }) => true,
         (Expr::Binary { op, left, right, check_divisor },
          Expr::Binary { op: other, left: x, right: y, check_divisor: check }) =>
-            op == other && check_divisor == check && same_scalar(left,x) && same_scalar(right,y),
+            op == other && (check_divisor == check || (keep_first && *check_divisor))
+                && scalar_match(left, x, keep_first) && scalar_match(right, y, keep_first),
         _ => false,
     }
 }
@@ -94,7 +110,7 @@ fn increment(stmt: &Stmt) -> Option<(Local, &Value)> {
 
 fn same_increment(first: &Stmt, next: &Stmt) -> bool {
     match (increment(first), increment(next)) {
-        (Some((x, a)), Some((y, b))) => x == y && same_scalar(a, b),
+        (Some((x, a)), Some((y, b))) => x == y && scalar_match(a, b, true),
         _ => false,
     }
 }
@@ -157,6 +173,48 @@ fn fold_increments(body: &mut Block) {
         i = end;
     }
     body.truncate(kept);
+}
+
+fn fold_append_input(item: &mut Value, id: Local, value: &Value) -> bool {
+    if !analysis::repeatable(value) || analysis::uses(item, id) != 1 { return false; }
+    if analysis::local(item) == Some(id) && matches!(value.value, Expr::Call { target: Target::Constructor, .. }) {
+        *item = value.clone();
+        return true;
+    }
+    if !matches!(value.value, Expr::Call { target: Target::Builtin(Builtin::Slice), .. }) {
+        return false;
+    }
+    let Expr::Call { target: Target::Constructor, args, .. } = &mut item.value else { return false };
+    for field in args {
+        if analysis::local(field) == Some(id) {
+            *field = value.clone();
+            return true;
+        }
+        if !analysis::repeatable(field) || !discardable(field, &HashSet::new()) { return false; }
+    }
+    false
+}
+
+pub(super) fn forwarded_append(body: &[Stmt]) -> Option<Block> {
+    let at = body.iter().position(|stmt| matches!(stmt,
+        Stmt::Expr(Value { value: Expr::Call { target: Target::Builtin(Builtin::Push), .. }, .. })))?;
+    let (before, tail) = body.split_at(at);
+    let (push, after) = tail.split_first()?;
+    if !matches!(before.last(), Some(Stmt::Decl { .. })) { return None; }
+    let mut append = push.clone();
+    let Stmt::Expr(Value { value: Expr::Call { args, .. }, .. }) = &mut append else { return None };
+    let target = analysis::local(&args[0])?;
+    let mut keep = before.len();
+    while let Some(Stmt::Decl { binding, value }) = before[..keep].last() {
+        if *binding == target || analysis::escapes(after, &[*binding])
+            || !fold_append_input(&mut args[1], *binding, value) { break; }
+        keep -= 1;
+    }
+    if keep == before.len() { return None; }
+    let mut steps = before[..keep].to_vec();
+    steps.push(append);
+    steps.extend_from_slice(after);
+    Some(steps)
 }
 
 fn forward_slice_width(push: &mut Value, id: Local, value: &Value) -> bool {
@@ -231,6 +289,13 @@ pub(super) fn forward_returns(body: &mut Block) {
 }
 
 fn substitute_first(consumer: &mut Value, id: Local, value: &Value) -> bool {
+    if let Expr::Call { target: Target::Encode { .. }, args, .. } = &mut consumer.value {
+        if args.iter().skip(1).any(|arg| analysis::references(arg, id)) ||
+            !analysis::repeatable(value) {
+            return false;
+        }
+        return args.first_mut().is_some_and(|first| substitute_first(first, id, value));
+    }
     if !expressions::stackable(value) || !expressions::stackable(consumer)
         || analysis::uses(consumer, id) != 1 { return false; }
     let mut first = &*consumer;
@@ -430,4 +495,5 @@ pub(super) fn eliminate(program: &mut Program) {
         }
     }
     program.functions.retain(|f| reachable.contains(&f.id));
+    cse::simplify(program);
 }

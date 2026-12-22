@@ -26,3 +26,8 @@ revm = { version = "19.7", default-features = false, features = ["std"] }
 name = "performance"
 path = "benches/performance/main.rs"
 harness = false
+
+[[bench]]
+name = "generality"
+path = "benches/performance/generality.rs"
+harness = false

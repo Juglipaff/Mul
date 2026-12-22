@@ -21,7 +21,79 @@ fn scalar_lifetimes(body: &[Stmt]) -> HashMap<usize, Vec<Local>> {
     ends
 }
 
+struct Arm<'a> {
+    selector: &'a Value,
+    tag: &'a Value,
+    action: &'a Stmt,
+    output: Option<Local>,
+}
+
+impl<'a> Arm<'a> {
+    fn parse(stmt: &'a Stmt) -> Option<Self> {
+        let Stmt::If { condition, then_body, else_branch: None } = stmt else { return None };
+        let Expr::Binary { op: Token::EqEq, left, right, .. } = &condition.value else { return None };
+        let (selector, tag) = match (&left.value, &right.value) {
+            (_, Expr::Constant(_)) => (left.as_ref(), right.as_ref()),
+            (Expr::Constant(_), _) => (right.as_ref(), left.as_ref()),
+            _ => return None,
+        };
+        if !expressions::stackable(selector) || !analysis::repeatable(selector)
+            || !analysis::discardable(selector, &Default::default()) { return None; }
+        let [action] = then_body.as_slice() else { return None };
+        let output = match action {
+            Stmt::Return(_) | Stmt::Halt(_) | Stmt::Revert(_) => None,
+            Stmt::Assign { target, value } => {
+                let id = analysis::local(target)?;
+                if analysis::references(selector, id) || analysis::references(value, id)
+                    || !expressions::stackable(value) || !analysis::repeatable(value)
+                    || !analysis::discardable(value, &Default::default()) { return None; }
+                Some(id)
+            }
+            _ => return None,
+        };
+        Some(Self { selector, tag, action, output })
+    }
+}
+
 impl Generator<'_> {
+    fn selection(&self, scope: &mut Scope, body: &[Stmt]) -> Result<usize> {
+        let Some(first) = Arm::parse(&body[0]) else { return Ok(0) };
+        let mut arms = vec![first];
+        for arm in body[1..].iter().map_while(Arm::parse) {
+            if arms[0].output != arm.output || !dce::same_scalar(arms[0].selector, arm.selector) { break; }
+            arms.push(arm);
+        }
+        let consumed = arms.len();
+        if consumed < 2 { return Ok(0); }
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let selector = self.read_operand(scope, arms[0].selector)?;
+        let last_write = arms[0].output.is_some();
+        if last_write { arms.reverse(); }
+        let mut seen = std::collections::HashSet::new();
+        let mut branches = Vec::new();
+        for arm in arms {
+            let Expr::Constant(tag) = &arm.tag.value else { unreachable!() };
+            if !seen.insert(tag.as_slice()) { continue; }
+            let label = a.label();
+            a.dup(selector, 32);
+            self.stack(scope, arm.tag, 32, 32)?;
+            a.op(EQ);
+            a.branch_top(label);
+            branches.push((label, arm.action));
+        }
+        a.release(mark, &[]);
+        let end = a.label();
+        a.jump(end);
+        for (label, action) in branches {
+            a.mark(label);
+            self.statement(scope, action)?;
+            if last_write { a.jump(end); }
+        }
+        a.mark(end);
+        Ok(consumed)
+    }
+
     fn input_lanes(&self, scope: &mut Scope, body: &[Stmt]) -> usize {
         let lanes: Vec<_> = body.iter().take(32).map_while(|stmt| {
             let Stmt::Decl { binding, value } = stmt else { return None };
@@ -85,6 +157,7 @@ impl Generator<'_> {
                 index += 2;
                 continue;
             }
+            if self.fixed_record_loop(&scope, tail)? || self.word_array_loop(&scope, tail)? { break; }
             if self.static_roots(&scope, tail)? { break; }
             if self.native_record_snapshot(&scope, tail)? { break; }
             if let Some(consumed) = self.selected_input(&mut scope, tail)? {
@@ -120,23 +193,29 @@ impl Generator<'_> {
             if let Stmt::While(inner) = stmt {
                 let prefix = &body[..index];
                 if self.pack_loop(&scope, prefix, inner, &tail[1..])? { break; }
+                if let Some(steps) = dce::forwarded_append(inner)
+                    && self.pack_loop(&scope, prefix, &steps, &tail[1..])? { break; }
                 if self.record_loop(&scope, inner)? || self.mutation_loop(&scope, prefix, inner)? || self.buffer_loop(&scope, prefix, inner)?
-                    || self.capacity_loop(&scope, inner)? {
+                    || self.capacity_loop(&scope, inner)?
+                    || self.growing_loop(&scope, prefix, inner, &tail[1..])? {
                     index += 1;
                     continue;
                 }
             }
-            if !self.edit_inserted(&scope, &body[..index], stmt)? {
+            let selected = self.selection(&mut scope, tail)?;
+            if selected == 0 && !self.edit_inserted(&scope, &body[..index], stmt)? {
                 self.statement(&mut scope, stmt)?;
             }
-            if let Some(expired) = lifetimes.get(&index) {
-                for id in expired {
-                    if let Some(reg) = scope.vars.remove(id) {
-                        self.a.retire(mark, reg);
+            for _ in 0..selected.max(1) {
+                if let Some(expired) = lifetimes.get(&index) {
+                    for id in expired {
+                        if let Some(reg) = scope.vars.remove(id) {
+                            self.a.retire(mark, reg);
+                        }
                     }
                 }
+                index += 1;
             }
-            index += 1;
         }
         self.a.release(mark, &[]);
         Ok(())
@@ -156,11 +235,20 @@ impl Generator<'_> {
         match stmt {
             Stmt::Reserve(binding) => {
                 scope.reserved.insert(*binding);
-                scope.vars.insert(*binding, a.reg());
+                scope.vars.insert(*binding, a.zeroed_reg());
                 return Ok(());
             }
             Stmt::Decl { binding, value } => {
-                let result = if values::width(&value.ty).is_some()
+                let result = if let Some((ready, saved)) = scope.lazy_scalars.remove(binding) {
+                    let done = a.label();
+                    a.branch(ready, done);
+                    a.set(saved, self.expr(scope, value)?);
+                    a.push_word(1);
+                    a.store(ready);
+                    a.mark(done);
+                    a.release(mark, &[]);
+                    saved
+                } else if values::width(&value.ty).is_some()
                     && matches!(&value.value, Expr::Constant(bytes) if bytes.iter().all(|&b| b == 0))
                 {
                     a.zeroed_reg()

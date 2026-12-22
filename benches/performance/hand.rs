@@ -18,55 +18,55 @@ const DIV: u8 = 33;
 const EQ: u8 = 40;
 
 #[derive(Default)]
-struct Tape(Vec<u8>);
+pub(crate) struct Tape(pub(crate) Vec<u8>);
 
 impl Tape {
-    fn op(&mut self, op: u8) {
+    pub(crate) fn op(&mut self, op: u8) {
         self.0.push(op);
     }
 
-    fn push(&mut self, data: &[u8]) {
+    pub(crate) fn push(&mut self, data: &[u8]) {
         self.op(0);
         self.0.extend((data.len() as u32).to_be_bytes());
         self.0.extend(data);
     }
 
-    fn number(&mut self, x: u128) {
+    pub(crate) fn number(&mut self, x: u128) {
         self.push(&word(x));
     }
 
-    fn range(&mut self, op: u8, start: u32, len: u32) {
+    pub(crate) fn range(&mut self, op: u8, start: u32, len: u32) {
         self.push(&[start.to_be_bytes(),len.to_be_bytes()].concat());
         self.op(op);
     }
 
-    fn finish(mut self, start: u32, size: u32) -> Vec<u8> {
+    pub(crate) fn finish(mut self, start: u32, size: u32) -> Vec<u8> {
         self.range(RETURN,start,size);
         self.0
     }
 
-    fn branch(&mut self) -> usize {
+    pub(crate) fn branch(&mut self) -> usize {
         self.push(&[0;4]);
         self.op(JUMPI);
         self.0.len()-5
     }
 
-    fn mark(&mut self, patch: usize) {
+    pub(crate) fn mark(&mut self, patch: usize) {
         let pc = self.0.len() as u32;
         self.0[patch..patch+4].copy_from_slice(&pc.to_be_bytes());
     }
 
-    fn jump(&mut self, pc: u32) {
+    pub(crate) fn jump(&mut self, pc: u32) {
         self.push(&[&[1u8][..],&pc.to_be_bytes()].concat());
         self.op(JUMPI);
     }
 
-    fn address(&mut self, op: u8) {
+    pub(crate) fn address(&mut self, op: u8) {
         self.push(&[0;12]);
         self.op(op);
     }
 
-    fn invoke(&mut self, target: Address, len: u32, base: u32, returned: u32) {
+    pub(crate) fn invoke(&mut self, target: Address, len: u32, base: u32, returned: u32) {
         self.push(&[target.as_slice(),&[0;32],&len.to_be_bytes()].concat());
         self.op(CALL);
         let success = self.branch();

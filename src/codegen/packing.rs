@@ -1014,6 +1014,13 @@ impl Generator<'_> {
             return Ok(false);
         };
         let exact_count = if at > 0 { batch_count(prefix, &steps) } else { None };
+        if exact_count.is_some() && !analysis::escapes(rest, &[id])
+            && fields.iter().all(|field| expressions::stackable(field) || slice_args(field).is_some())
+        {
+            self.check_unused_rows(scope, &steps, at, fields)?;
+            self.block(scope, &rest.to_vec())?;
+            return Ok(true);
+        }
         if let Some(count) = exact_count
             && let Some(plan) = VariableRecord::snapshots(fields, rest, id)
         {
@@ -1022,6 +1029,7 @@ impl Generator<'_> {
         }
         if let Some(plan) = VariableRecord::parse(fields, rest, id) {
             let count = exact_count.filter(|_| plan.guard.is_none());
+            if plan.nested && count.is_none() { return Ok(false); }
             if plan.multiple && plan.native.is_some() { return Ok(false); }
             if let Some(count) = count
                 && self.consecutive_slices(scope, prefix, &steps, at, &plan, count)
@@ -1035,6 +1043,7 @@ impl Generator<'_> {
         let Some((elem, selector)) = consumer(&mut tail, id) else { return Ok(false) };
         let Slot::Tuple(slots) = &elem else { return Ok(false) };
         if let Some(plan) = VariableRecord::from_fields(fields, slots, selector, Destination::Bytes(id, &tail)) {
+            if plan.nested && exact_count.is_none() { return Ok(false); }
             self.variable_batch(scope, prefix, steps, at, plan, exact_count)?;
             return Ok(true);
         }
@@ -1058,6 +1067,32 @@ impl Generator<'_> {
         let ptr = self.a.pack_payload(start, count, width, elem.dynamic(), selector);
         self.consume_packed(scope, mark, ptr, id, &tail)?;
         Ok(true)
+    }
+
+    fn check_unused_rows(&self, scope: &Scope, steps: &[Stmt], at: usize, fields: &[Value]) -> Result<()> {
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let head = a.label();
+        let end = a.label();
+        let mut inner = scope.clone();
+        inner.jumps = Some((head, end));
+        a.mark(head);
+        for stmt in &steps[..at] { self.statement(&mut inner, stmt)?; }
+        for field in fields {
+            if analysis::discardable(field, &Default::default()) { continue; }
+            if let Some((source, from, len, checked)) = slice_args(field) {
+                let start = self.slice_operand(&inner, from)?;
+                let size = self.slice_operand(&inner, len)?;
+                if checked { a.check_slice(inner.vars[&source], Some(start), size); }
+            } else {
+                self.expr(&inner, field)?;
+            }
+        }
+        for stmt in &steps[at..] { self.statement(&mut inner, stmt)?; }
+        a.jump(head);
+        a.mark(end);
+        a.release(mark, &[]);
+        Ok(())
     }
 
     fn pack_records(
@@ -1140,12 +1175,15 @@ struct RecordEdit<'a> {
     index: &'a Value,
     offset: u32,
     replacement: &'a Value,
+    guard: Option<&'a Value>,
+    following: Option<Vec<u32>>,
 }
 
 struct VariableRecord<'a> {
     fields: &'a [Value],
     bytes: usize,
     multiple: bool,
+    nested: bool,
     source: Local,
     from: &'a Value,
     len: &'a Value,
@@ -1155,7 +1193,18 @@ struct VariableRecord<'a> {
     edit: Option<RecordEdit<'a>>,
     guard: Option<&'a Value>,
     native: Option<(&'a Value, u8)>,
+    native_first: bool,
     rest: &'a [Stmt],
+}
+
+fn slice_args(field: &Value) -> Option<(Local, &Value, &Value, bool)> {
+    let Expr::Call { target: Target::Builtin(Builtin::Slice), args, checks } = &field.value
+        else { return None };
+    let [base, from, len] = args.as_slice() else { return None };
+    if base.ty != Ty::Bytes || !expressions::stackable(from) || !expressions::stackable(len) {
+        return None;
+    }
+    Some((analysis::local(base)?, from, len, !matches!(checks, Checks::Proven)))
 }
 
 fn exit(stmt: &Stmt) -> Option<(&Value, u8)> {
@@ -1168,8 +1217,18 @@ fn exit(stmt: &Stmt) -> Option<(&Value, u8)> {
 
 impl<'a> VariableRecord<'a> {
     fn snapshots(fields: &'a [Value], rest: &'a [Stmt], id: Local) -> Option<Self> {
-        let [Stmt::Decl { binding, value: before }, Stmt::Assign { target, value }, last] = rest
+        let [Stmt::Decl { binding, value: before }, change, last] = rest
             else { return None };
+        let independent = |v: &Value| !references(v, id) && !references(v, *binding);
+        let (guard, change) = match change {
+            Stmt::If { condition, then_body, else_branch: None } => {
+                if !independent(condition) || !expressions::stackable(condition) { return None; }
+                let [write] = then_body.as_slice() else { return None };
+                (Some(condition), write)
+            }
+            write => (None, write),
+        };
+        let Stmt::Assign { target, value } = change else { return None };
         let (output, op) = exit(last)?;
         let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &output.value
             else { return None };
@@ -1186,19 +1245,22 @@ impl<'a> VariableRecord<'a> {
         let Expr::Field { base, index: field } = &target.value else { return None };
         let Expr::Index { base, index, .. } = &base.value else { return None };
         if analysis::local(base) != Some(id) { return None; }
-        for input in [index.as_ref(), value] {
-            if !expressions::stackable(input) || references(input, id) || references(input, *binding) {
-                return None;
-            }
-        }
-        match slots.get(*field)? {
-            Slot::Uint(256) | Slot::Int(256) | Slot::Address | Slot::Bool => (),
-            Slot::Uint(bits) if fits_unsigned(value, *bits) => (),
+        if !independent(index) || !expressions::stackable(index) || !independent(value) { return None; }
+        let following = match slots.get(*field)? {
+            Slot::Uint(256) | Slot::Int(256) | Slot::Address | Slot::Bool
+                if expressions::stackable(value) => None,
+            Slot::Uint(bits) if expressions::stackable(value) && fits_unsigned(value, *bits) => None,
+            Slot::Bytes | Slot::String if value.ty == Ty::Bytes
+                && matches!(value.value, Expr::Constant(_) | Expr::Local(_)) =>
+                Some(slots.iter().enumerate().skip(*field + 1)
+                    .filter(|(_, slot)| slot.dynamic())
+                    .map(|(i, _)| u32::try_from(i).ok()?.checked_mul(32))
+                    .collect::<Option<Vec<_>>>()?),
             _ => return None,
-        }
+        };
         let mut plan = Self::from_fields(fields, slots, *selector, Destination::Exit(op))?;
         let offset = u32::try_from(*field).ok()?.checked_mul(32)?;
-        plan.edit = Some(RecordEdit { index, offset, replacement: value });
+        plan.edit = Some(RecordEdit { index, offset, replacement: value, guard, following });
         Some(plan)
     }
 
@@ -1206,20 +1268,29 @@ impl<'a> VariableRecord<'a> {
         let (first, mut rest) = rest.split_first()?;
         let mut guard = None;
         let mut native = None;
+        let mut native_first = false;
         let (value, op) = if let Stmt::If { condition, then_body, else_branch: None } = first {
             if references(condition, id) || !expressions::stackable(condition) { return None; }
             guard = Some(condition);
             let [stmt] = then_body.as_slice() else { return None };
-            if let [Stmt::If { condition, then_body, else_branch: None }, after @ ..] = rest
+            let mut selected = exit(stmt)?;
+            if let [Stmt::If { condition: next, then_body, else_branch: None }, after @ ..] = rest
                 && let [other] = then_body.as_slice()
                 && let Some((array, opcode)) = exit(other)
-                && analysis::local(array) == Some(id)
-                && expressions::stackable(condition) && !references(condition, id)
+                && expressions::stackable(next) && !references(next, id)
             {
-                native = Some((condition, opcode));
-                rest = after;
+                if analysis::local(selected.0) == Some(id) {
+                    native = Some((condition, selected.1));
+                    native_first = true;
+                    guard = Some(next);
+                    selected = (array, opcode);
+                    rest = after;
+                } else if analysis::local(array) == Some(id) {
+                    native = Some((next, opcode));
+                    rest = after;
+                }
             }
-            exit(stmt)?
+            selected
         } else if let Stmt::Decl { binding, value } = first {
             let (result, op) = exit(rest.first()?)?;
             if analysis::local(result) != Some(*binding) { return None; }
@@ -1235,6 +1306,7 @@ impl<'a> VariableRecord<'a> {
         let mut plan = Self::from_fields(fields, slots, *selector, Destination::Exit(op))?;
         plan.guard = guard;
         plan.native = native;
+        plan.native_first = native_first;
         plan.rest = rest;
         Some(plan)
     }
@@ -1244,15 +1316,19 @@ impl<'a> VariableRecord<'a> {
         if slots.len() != fields.len() { return None; }
         let mut tail = None;
         let mut multiple = false;
+        let mut nested = false;
         for (i, (slot, field)) in slots.iter().zip(fields).enumerate() {
             match slot {
                 Slot::Bytes | Slot::String => {
-                    let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &field.value
+                    multiple |= tail.replace((i, slice_args(field)?)).is_some();
+                }
+                Slot::Tuple(parts) if slot.dynamic() => {
+                    let Expr::Call { target: Target::Constructor, args, .. } = &field.value
                         else { return None };
-                    let [base, from, len] = args.as_slice() else { return None };
-                    if base.ty != Ty::Bytes || analysis::local(base).is_none()
-                        || !expressions::stackable(from) || !expressions::stackable(len) { return None; }
-                    multiple |= tail.replace(i).is_some();
+                    let child = Self::from_fields(args, parts, None, Destination::Exit(RETURN))?;
+                    tail = Some((i, (child.source, child.from, child.len, child.checked)));
+                    multiple = true;
+                    nested = true;
                 }
                 Slot::Uint(bits) if expressions::stackable(field) && fits_unsigned(field, *bits) => (),
                 Slot::Uint(256) | Slot::Int(256) | Slot::Address | Slot::Bool
@@ -1260,17 +1336,10 @@ impl<'a> VariableRecord<'a> {
                 _ => return None,
             }
         }
-        let bytes = tail?;
-        let Expr::Call { target: Target::Builtin(Builtin::Slice), args, checks } = &fields[bytes].value
-            else { return None };
-        let [base, from, len] = args.as_slice() else { return None };
-        if base.ty != Ty::Bytes || !expressions::stackable(from) || !expressions::stackable(len) {
-            return None;
-        }
+        let (bytes, (source, from, len, checked)) = tail?;
         Some(Self {
-            fields, bytes, multiple, source: analysis::local(base)?, from, len,
-            checked: !matches!(checks, Checks::Proven), selector, destination,
-            guard: None, native: None, rest: &[], edit: None,
+            fields, bytes, multiple, nested, source, from, len, checked, selector, destination,
+            guard: None, native: None, native_first: false, rest: &[], edit: None,
         })
     }
 }
@@ -1432,10 +1501,16 @@ fn batch_count(prefix: &[Stmt], steps: &[Stmt]) -> Option<Local> {
     let Stmt::Decl { binding, value } = prefix.last()? else { return None };
     if *binding != index || literal(value).and_then(number) != Some(0) { return None; }
     let mut advanced = false;
-    for stmt in body {
+    for (pos, stmt) in body.iter().enumerate() {
         match stmt {
             Stmt::Decl { value, .. } if expressions::stackable(value) => (),
             Stmt::Assign { target, value } if !advanced && analysis::local(target) == Some(index) => {
+                let value = if let Some(next) = analysis::local(value) {
+                    body[..pos].iter().find_map(|stmt| match stmt {
+                        Stmt::Decl { binding, value } if *binding == next => Some(value),
+                        _ => None,
+                    })?
+                } else { value };
                 let Expr::Binary { op: Token::Plus, left, right, .. } = &value.value else { return None };
                 if analysis::local(left) != Some(index) || literal(right).and_then(number) != Some(1) {
                     return None;
@@ -2063,29 +2138,77 @@ impl Generator<'_> {
         &self, scope: &Scope, edit: &RecordEdit<'_>, table: &Table, count: Reg, len: Reg,
     ) -> Result<Reg> {
         let a = &self.a;
+        let start = a.add(table.output, 4);
+        let done = a.label();
+        if let Some(condition) = edit.guard {
+            let apply = a.label();
+            self.stack(scope, condition, 1, 0)?;
+            a.branch_top(apply);
+            a.append_mem(start, len);
+            a.jump(done);
+            a.mark(apply);
+        }
         let index = self.slice_operand(scope, edit.index)?;
         a.dup(index, 32);
         a.dup(count, 32);
         a.op(LT);
         a.require_top();
-        let value = self.slice_operand(scope, edit.replacement)?;
         a.dup(table.base, 32);
         a.dup(index, 32);
         a.push_word(32);
         a.op(MUL);
         a.op(ADD);
         let slot = a.take();
-        a.load_word(slot);
-        a.dup(table.base, 32);
-        a.op(ADD);
-        a.push_word(edit.offset);
-        a.op(ADD);
-        a.dup(len, 32);
-        a.op(ADD);
-        let field = a.take();
-        a.append_mem(a.add(table.output, 4), len);
-        a.write(field, value, 32);
-        Ok(a.bin(len, ADD, len))
+        let row = a.bin(table.base, ADD, a.read(slot, 32));
+        let field = a.add(row, edit.offset);
+        if let Some(following) = &edit.following {
+            let end = a.copy(HP);
+            let tail = a.bin(row, ADD, a.read(field, 32));
+            a.load_word(tail);
+            a.round_row(0);
+            let suffix = a.bin(tail, ADD, a.take());
+            a.append_mem(start, a.bin(tail, SUB, start));
+            self.append_replacement(scope, edit.replacement)?;
+            let delta = a.bin(HP, SUB, a.bin(suffix, ADD, len));
+            a.append_mem(suffix, a.bin(end, SUB, suffix));
+            let adjust = |ptr| a.write(ptr, a.bin(a.read(ptr, 32), ADD, delta), 32);
+            if !following.is_empty() {
+                let copy = a.bin(row, ADD, len);
+                for &offset in following { adjust(a.add(copy, offset)); }
+            }
+            let remaining = a.bin(count, SUB, a.add(index, 1));
+            let cursor = a.bin(slot, ADD, len);
+            a.repeat(remaining, |_| {
+                a.set(cursor, a.add(cursor, 32));
+                adjust(cursor);
+                Ok(())
+            })?;
+        } else {
+            let value = self.slice_operand(scope, edit.replacement)?;
+            a.append_mem(start, len);
+            a.write(a.bin(field, ADD, len), value, 32);
+        }
+        a.mark(done);
+        Ok(a.bin(HP, SUB, start))
+    }
+
+    fn append_replacement(&self, scope: &Scope, replacement: &Value) -> Result<()> {
+        let a = &self.a;
+        if let Some(bytes) = literal(replacement) {
+            let padded = bytes.len().next_multiple_of(32);
+            a.push_word(u32::try_from(bytes.len())?);
+            a.push(bytes);
+            if padded != bytes.len() { a.push(&[0; 32][..padded - bytes.len()]); }
+            a.bump(u32::try_from(padded + 32)?);
+        } else {
+            let ptr = self.slice_operand(scope, replacement)?;
+            let len = a.length(ptr);
+            let pad = a.record_padding(len);
+            let size = a.add(a.bin(len, ADD, pad), 32);
+            a.emit_record_tail(a.add(ptr, 32), len, pad);
+            a.advance(size);
+        }
+        Ok(())
     }
 
     fn exit_single_record(
@@ -2168,8 +2291,8 @@ impl Generator<'_> {
         let empty = (!nonempty && matches!(plan.destination, Destination::Bytes(..))).then_some(end);
         let table = limit.map(|_| a.reserve_table(count, plan.selector, prefix, minimum, empty, bound));
         let start = table.is_none().then(|| a.copy(HP));
-        let first_stride = self.first_stride(scope, &steps, &plan, width);
-        let mut row = self.prepare_row(scope, &facts, at, plan.fields, first_stride);
+        let first_stride = if plan.nested { None } else { self.first_stride(scope, &steps, &plan, width) };
+        let mut row = if plan.nested { None } else { self.prepare_row(scope, &facts, at, plan.fields, first_stride) };
         if at == steps.len() && nonempty_index.is_some() && let Some(row) = &mut row {
             for slice in &mut row.slices {
                 if slice.checked && let Some((width, end)) = facts.last_slice_bound(scope, slice) {
@@ -2278,8 +2401,10 @@ impl Generator<'_> {
         let size = a.bin(HP, SUB, start);
         let encoded = a.label();
         if let Some(condition) = plan.guard {
-            self.stack(scope, condition, 1, 0)?;
-            a.branch_top(encoded);
+            if !plan.native_first {
+                self.stack(scope, condition, 1, 0)?;
+                a.branch_top(encoded);
+            }
             if let Some((condition, op)) = plan.native {
                 let native = a.label();
                 let skip = a.label();
@@ -2289,6 +2414,10 @@ impl Generator<'_> {
                 a.mark(native);
                 a.native_rows(start, count, width, plan.fields, op)?;
                 a.mark(skip);
+            }
+            if plan.native_first {
+                self.stack(scope, condition, 1, 0)?;
+                a.branch_top(encoded);
             }
             self.block(scope, &plan.rest.to_vec())?;
         }
@@ -2658,8 +2787,39 @@ impl Generator<'_> {
         Ok(())
     }
 
+    fn nested_row(&self, scope: &Scope, fields: &[Value], facts: &SliceFacts<'_>) -> Result<()> {
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let width = u32::try_from(fields.len())?.checked_mul(32).context("record too wide")?;
+        let base = a.copy(HP);
+        a.push(&vec![0; width as usize]);
+        a.bump(width);
+        for (i, field) in fields.iter().enumerate() {
+            let scratch = a.checkpoint();
+            let slot = a.add(base, i as u32 * 32);
+            if let Some((source, from, len, checked)) = slice_args(field) {
+                a.write(slot, a.bin(HP, SUB, base), 32);
+                let (ptr, len) = self.record_slice(scope, facts, source, from, len, checked)?;
+                let padding = a.record_padding(len);
+                let size = a.add(a.bin(len, ADD, padding), 32);
+                a.emit_record_tail(ptr, len, padding);
+                a.advance(size);
+            } else if let Expr::Call { target: Target::Constructor, args, .. } = &field.value {
+                a.write(slot, a.bin(HP, SUB, base), 32);
+                self.nested_row(scope, args, facts)?;
+            } else {
+                self.stack(scope, field, 32, 0)?;
+                a.write(slot, a.take(), 32);
+            }
+            a.release(scratch, &[]);
+        }
+        a.release(mark, &[]);
+        Ok(())
+    }
+
     fn variable_row(&self, scope: &Scope, plan: &VariableRecord<'_>, width: u32,
                     first_stride: Option<Reg>, facts: &SliceFacts<'_>) -> Result<()> {
+        if plan.nested { return self.nested_row(scope, plan.fields, facts); }
         let a = &self.a;
         let mark = a.checkpoint();
         if plan.multiple {

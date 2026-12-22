@@ -5,6 +5,18 @@ use expressions::stackable;
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 
+#[path = "literal_tail.rs"]
+mod literal_tail;
+
+#[path = "filtered.rs"]
+mod filtered;
+
+impl Generator<'_> {
+    pub(super) fn filtered_builder(&self, program: &Program) -> Result<bool> {
+        filtered::emit(self, &program.body)
+    }
+}
+
 pub(super) fn length_guard(v: &Value) -> Option<(&Value,Local)> {
     let Expr::Binary {op:Token::Ge,left,right,..} = &v.value else { return None };
     let Expr::Call {target:Target::Builtin(Builtin::Len),args,..} = &right.value else { return None };
@@ -86,9 +98,29 @@ fn fold(v: &Value, prev: Option<&Stmt>) -> Option<Value> {
     None
 }
 
-fn expose_scalar_prefix(v: &mut Value, prev: Option<&Stmt>) {
+fn fixed_parts<'a>(value: &'a Value, parts: &mut Vec<(&'a Value, u32)>) -> Option<u32> {
+    let len = match &value.value {
+        Expr::Constant(data) => u32::try_from(data.len()).ok()?,
+        Expr::Cast { value, check_width: false } if local(value).is_some() => values::width(&value.ty)?,
+        Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } =>
+            return fixed_parts(&args[0], parts)?.checked_add(fixed_parts(&args[1], parts)?),
+        _ => return None,
+    };
+    parts.push((value, len));
+    Some(len)
+}
+
+fn expose_scalar_prefix(v: &mut Value, prev: Option<&Stmt>, in_loop: bool) {
     if v.ty != Ty::Bytes { return; }
     let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &mut v.value else { return };
+    if in_loop && constant(&args[1]).is_some() && constant(&args[2]).is_some()
+        && let Some(init) = prior(&args[0], prev)
+        && matches!(init.value, Expr::Call { target: Target::Builtin(Builtin::Concat), .. })
+        && fixed_parts(init, &mut Vec::new()).is_some()
+    {
+        args[0] = init.clone();
+        return;
+    }
     if constant(&args[1]) != Some(0) { return; }
     let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &mut args[0].value else { return };
     let Some(init) = prior(&args[0], prev) else { return };
@@ -98,7 +130,47 @@ fn expose_scalar_prefix(v: &mut Value, prev: Option<&Stmt>) {
 }
 
 impl Generator<'_> {
+    fn fixed_bytes(&self, scope: &Scope, v: &Value) -> Option<Reg> {
+        let Expr::Call { target: Target::Builtin(op), args, .. } = &v.value else { return None };
+        let mut parts = Vec::new();
+        let (start, end) = match op {
+            Builtin::Concat => (0, fixed_parts(v, &mut parts)?),
+            Builtin::Slice => {
+                let start = constant(&args[1])?;
+                let end = start.checked_add(constant(&args[2])?)?;
+                if end > fixed_parts(&args[0], &mut parts)? { return None; }
+                (start, end)
+            }
+            _ => return None,
+        };
+        let size = (end - start).checked_add(32)?;
+        let a = &self.a;
+        let ptr = a.copy(HP);
+        a.push_word(end - start);
+        let mut offset = 0;
+        for (part, width) in parts {
+            let lo = start.saturating_sub(offset);
+            let hi = end.saturating_sub(offset).min(width);
+            if lo < hi {
+                match &part.value {
+                    Expr::Constant(data) => a.push(&data[lo as usize..hi as usize]),
+                    Expr::Cast { value, .. } => {
+                        let word = scope.vars[&local(value).unwrap()];
+                        a.pair(word + 32 - width + lo, hi - lo, DUP);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            offset += width;
+        }
+        a.bump(size);
+        Some(ptr)
+    }
+
     pub(super) fn scalar_byte_prefix(&self, scope: &Scope, v: &Value) -> Result<Option<Reg>> {
+        if scope.jumps.is_some() && v.ty == Ty::Bytes && let Some(ptr) = self.fixed_bytes(scope, v) {
+            return Ok(Some(ptr));
+        }
         let Expr::Call { target: Target::Builtin(Builtin::Slice), args, .. } = &v.value else { return Ok(None) };
         let [base, start, count] = args.as_slice() else { return Ok(None) };
         if v.ty != Ty::Bytes || constant(start) != Some(0) || !stackable(count) { return Ok(None); }
@@ -122,15 +194,67 @@ impl Generator<'_> {
     }
 }
 
-fn simplify_block(body: &mut Block) {
+fn captured_append(push: &Stmt, rest: &[Stmt]) -> Option<[Stmt; 2]> {
+    let [array, item] = resize(push, Builtin::Push)? else { return None };
+    let id = local(array)?;
+    let [Stmt::If { condition, then_body, else_branch: None }, Stmt::Assign { target, value }, ..] = rest
+        else { return None };
+    let [Stmt::Assign { target: saved, value: source }] = then_body.as_slice() else { return None };
+    let alias = local(saved)?;
+    if alias == id || local(source) != Some(id) || analysis::references(item, alias)
+        || !analysis::repeatable(item) || !analysis::discardable(item, &Default::default())
+        || !analysis::repeatable(condition) || analysis::references(condition, id)
+        || !analysis::repeatable(value) || analysis::references(value, id)
+    { return None; }
+    let Expr::Index { base, index, .. } = &target.value else { return None };
+    let Expr::Binary { op: Token::Minus, left, right, .. } = &index.value else { return None };
+    let Expr::Call { target: Target::Builtin(Builtin::Len), args, .. } = &left.value else { return None };
+    if local(base) != Some(id) || local(&args[0]) != Some(id) || constant(right) != Some(1) {
+        return None;
+    }
+    let append = |dst: &Value, element: &Value| Stmt::Expr(Value {
+        ty: Ty::Void,
+        origin: element.origin.clone(),
+        value: Expr::Call {
+            target: Target::Builtin(Builtin::Push),
+            args: vec![dst.clone(), element.clone()],
+            checks: Checks::Proven,
+        },
+    });
+    Some([
+        Stmt::If {
+            condition: condition.clone(),
+            then_body: vec![then_body[0].clone(), append(saved, item)],
+            else_branch: None,
+        },
+        append(array, value),
+    ])
+}
+
+fn fuse_captured_appends(body: &mut Block) {
+    let mut steps = std::mem::take(body).into_iter();
+    while let Some(stmt) = steps.next() {
+        if let Some(pair) = captured_append(&stmt, steps.as_slice()) {
+            body.extend(pair);
+            steps.nth(1);
+        } else {
+            body.push(stmt);
+        }
+    }
+}
+
+fn simplify_block(body: &mut Block, in_loop: bool) {
+    literal_tail::simplify(body);
+    if in_loop && body.len() >= 3 { fuse_captured_appends(body); }
     let mut prev = None;
     for stmt in body {
         match stmt {
             Stmt::Decl {value,..} | Stmt::Assign {value,..} | Stmt::Halt(Some(value)) | Stmt::Revert(Some(value)) => {
                 while let Some(next) = fold(value,prev) { *value=next; }
-                expose_scalar_prefix(value, prev);
+                expose_scalar_prefix(value, prev, in_loop);
             }
-            Stmt::Block(b) | Stmt::While(b) => simplify_block(b),
+            Stmt::Block(b) => simplify_block(b, in_loop),
+            Stmt::While(b) => simplify_block(b, true),
             Stmt::If {condition,then_body,else_branch} => {
                 if let Expr::Binary {op:op @ (Token::EqEq | Token::NotEq),left,right,..}=&condition.value
                     && let Expr::Call {target:Target::Builtin(Builtin::Len),args,..}=&left.value
@@ -139,8 +263,8 @@ fn simplify_block(body: &mut Block) {
                 {
                     condition.value=Expr::Constant(vec![u8::from((n==k)==(*op==Token::EqEq))]);
                 }
-                simplify_block(then_body);
-                if let Some(Stmt::Block(b)) = else_branch.as_deref_mut() { simplify_block(b); }
+                simplify_block(then_body, in_loop);
+                if let Some(Stmt::Block(b)) = else_branch.as_deref_mut() { simplify_block(b, in_loop); }
             }
             _ => (),
         }
@@ -149,8 +273,8 @@ fn simplify_block(body: &mut Block) {
 }
 
 pub(super) fn simplify(program: &mut Program) {
-    simplify_block(&mut program.body);
-    for f in &mut program.functions { simplify_block(&mut f.body); }
+    simplify_block(&mut program.body, false);
+    for f in &mut program.functions { simplify_block(&mut f.body, false); }
 }
 
 enum Step<'a> {
@@ -358,6 +482,234 @@ fn resize(stmt: &Stmt, op: Builtin) -> Option<&[Value]> {
     let Stmt::Expr(Value { value: Expr::Call { target: Target::Builtin(name), args, .. }, .. }) = stmt
         else { return None };
     (*name == op).then_some(args)
+}
+
+struct Append<'a> {
+    id: Local,
+    item: &'a Value,
+    bytes: bool,
+}
+
+impl<'a> Append<'a> {
+    fn parse(stmt: &'a Stmt) -> Option<Self> {
+        if let Some([dst, item]) = resize(stmt, Builtin::Push) {
+            return Some(Self { id: local(dst)?, item, bytes: false });
+        }
+        let Stmt::Assign { target, value } = stmt else { return None };
+        let Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } = &value.value
+            else { return None };
+        let id = local(target)?;
+        (target.ty == Ty::Bytes && local(&args[0]) == Some(id))
+            .then(|| Self { id, item: &args[1], bytes: true })
+    }
+
+    fn scalar(&self) -> Option<(&Value, u32)> {
+        if !self.bytes { return stackable(self.item).then_some((self.item, 32)); }
+        let Expr::Cast { value, check_width: false } = &self.item.value else { return None };
+        stackable(value).then_some((value, values::width(&value.ty)?))
+    }
+}
+
+#[derive(Default)]
+struct Growth {
+    buffers: BTreeMap<Local, bool>,
+    assigned: analysis::Live,
+    reads: analysis::Live,
+    needs_values: analysis::Live,
+    append_allocates: bool,
+    scratch: bool,
+    conditional: bool,
+}
+
+impl Growth {
+    fn scan(&mut self, steps: &[Stmt]) -> Option<()> {
+        for stmt in steps {
+            let value = if let Some(action) = Append::parse(stmt) {
+                self.buffers.insert(action.id, action.bytes);
+                self.append_allocates |= action.scalar().is_none();
+                if !analysis::discardable(action.item, &Default::default())
+                    || action.bytes && known_len(action.item).is_none()
+                {
+                    self.needs_values.insert(action.id);
+                }
+                action.item
+            } else {
+                match stmt {
+                    Stmt::Decl { value, .. } => {
+                        self.scratch |= !stackable(value);
+                        value
+                    }
+                    Stmt::Assign { target, value } => {
+                        self.assigned.insert(local(target)?);
+                        self.scratch |= !stackable(value);
+                        value
+                    }
+                    Stmt::If { condition, then_body, else_branch: None } if stackable(condition) => {
+                        self.conditional = true;
+                        self.scan(then_body)?;
+                        condition
+                    }
+                    Stmt::Continue | Stmt::Break => continue,
+                    _ => return None,
+                }
+            };
+            if !analysis::repeatable(value) { return None; }
+            analysis::reads(value, &mut self.reads, &mut Default::default());
+        }
+        Some(())
+    }
+
+    fn count_only(&self, id: Local, tail: &[Stmt]) -> bool {
+        if self.reads.contains(&id) || self.needs_values.contains(&id) { return false; }
+        let [Stmt::Halt(Some(value)) | Stmt::Revert(Some(value))] = tail else { return false };
+        let mut lengths = 0;
+        analysis::visit(value, &mut |e| {
+            if let Expr::Call { target: Target::Builtin(Builtin::Len), args, .. } = e
+                && local(&args[0]) == Some(id) { lengths += 1; }
+        });
+        lengths > 0 && lengths == analysis::uses(value, id)
+    }
+}
+
+enum Storage {
+    Tail,
+    Count(Reg),
+    Capacity(Reg),
+}
+
+impl Generator<'_> {
+    pub(super) fn growing_loop(&self, scope: &Scope, prefix: &[Stmt], body: &Block, tail: &[Stmt]) -> Result<bool> {
+        let [Stmt::If { condition, then_body, else_branch: None }, steps @ ..] = body.as_slice()
+            else { return Ok(false) };
+        if !matches!(then_body.as_slice(), [Stmt::Break]) || !stackable(condition) { return Ok(false); }
+        let mut plan = Growth::default();
+        if plan.scan(steps).is_none() || !plan.conditional || plan.buffers.is_empty()
+            || plan.buffers.keys().any(|id| !scope.vars.contains_key(id) || plan.assigned.contains(id)
+                || scope.reserved.contains(id) || scope.record_views.contains_key(id)
+                || scope.owned_records.contains_key(id))
+        { return Ok(false); }
+        analysis::reads(condition, &mut plan.reads, &mut Default::default());
+        let a = &self.a;
+        let mark = a.checkpoint();
+        let mut storage = BTreeMap::new();
+        for (&id, &bytes) in &plan.buffers {
+            let ptr = scope.vars[&id];
+            let mode = if plan.count_only(id, tail) {
+                Storage::Count(a.length(ptr))
+            } else if !plan.append_allocates && !plan.scratch && plan.buffers.len() == 1 {
+                if !fresh_tail(prefix, id) { a.detach(ptr, bytes); }
+                Storage::Tail
+            } else {
+                Storage::Capacity(a.length(ptr))
+            };
+            storage.insert(id, mode);
+        }
+        let retained = plan.scratch.then(|| a.copy(HP));
+        let (head, end) = (a.label(), a.label());
+        let next = retained.map_or(head, |_| a.label());
+        let mut inner = scope.clone();
+        inner.jumps = Some((next, end));
+        a.mark(head);
+        self.stack(scope, condition, 1, 0)?;
+        a.branch_top(end);
+        self.growing_block(&mut inner, steps, &storage, retained)?;
+        if let Some(base) = retained {
+            a.mark(next);
+            a.rewind(base);
+        }
+        a.jump(head);
+        a.mark(end);
+        if let Some(base) = retained { a.rewind(base); }
+        for (id, mode) in storage {
+            if let Storage::Count(len) = mode {
+                a.set(scope.vars[&id], HP);
+                a.append(len, 32);
+            }
+        }
+        a.release(mark, &[]);
+        Ok(true)
+    }
+
+    fn growing_block(&self, scope: &mut Scope, steps: &[Stmt],
+        storage: &BTreeMap<Local, Storage>, retained: Option<Reg>) -> Result<()> {
+        let a = &self.a;
+        let mark = a.checkpoint();
+        for stmt in steps {
+            if let Stmt::If { condition, then_body, .. } = stmt {
+                self.stack(scope, condition, 1, 0)?;
+                match then_body.as_slice() {
+                    [Stmt::Continue] => a.branch_top(scope.jumps.unwrap().0),
+                    [Stmt::Break] => a.branch_top(scope.jumps.unwrap().1),
+                    _ => {
+                        let (enter, next) = (a.label(), a.label());
+                        a.branch_top(enter);
+                        a.jump(next);
+                        a.mark(enter);
+                        self.growing_block(&mut scope.clone(), then_body, storage, retained)?;
+                        a.mark(next);
+                    }
+                }
+                continue;
+            }
+            let append = Append::parse(stmt);
+            let input = match (&append, stmt) {
+                (Some(action), _) => Some(action.item),
+                (_, Stmt::Decl { value, .. } | Stmt::Assign { value, .. }) => Some(value),
+                _ => None,
+            };
+            if let Some(value) = input && values::width(&value.ty).is_none() {
+                for (id, mode) in storage {
+                    if let Storage::Capacity(capacity) = mode && analysis::references(value, *id) {
+                        a.load_word(scope.vars[id]);
+                        a.store(*capacity);
+                    }
+                }
+            }
+            let Some(action) = append else {
+                self.statement(scope, stmt)?;
+                if let Some(base) = retained && let Stmt::Assign { target, .. } = stmt
+                    && values::width(&target.ty).is_none() {
+                    a.set(base, HP);
+                }
+                continue;
+            };
+            let ptr = scope.vars[&action.id];
+            let checkpoint = a.checkpoint();
+            match storage[&action.id] {
+                Storage::Tail => {
+                    let (value, width) = action.scalar().context("expected scalar append")?;
+                    self.stack(scope, value, width, 0)?;
+                    a.bump(width);
+                    a.adjust_length(ptr, ADD, if action.bytes { width } else { 1 });
+                }
+                Storage::Count(count) => {
+                    let n = if action.bytes { known_len(action.item).context("expected static chunk width")? } else { 1 };
+                    a.dup(count, 32);
+                    a.push_word(n);
+                    a.op(ADD);
+                    a.store(count);
+                }
+                Storage::Capacity(capacity) => {
+                    let item = self.expr(scope, action.item)?;
+                    if action.bytes {
+                        let len = a.length(ptr);
+                        a.append_chunk(ptr, capacity, len, item);
+                        a.write(ptr, len, 32);
+                    } else {
+                        a.ensure_space(ptr, capacity);
+                        a.load_word(ptr);
+                        a.word_address(ptr);
+                        a.write(a.take(), item, 32);
+                        a.adjust_length(ptr, ADD, 1);
+                    }
+                    if let Some(base) = retained { a.set(base, HP); }
+                }
+            }
+            a.release(checkpoint, &[]);
+        }
+        a.release(mark, &[]);
+        Ok(())
+    }
 }
 
 fn reads_elements(v: &Value, id: Local) -> bool {

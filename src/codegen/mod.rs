@@ -14,14 +14,19 @@ mod calls;
 mod checks;
 mod control;
 mod dce;
+mod demand;
 mod exits;
 mod expressions;
 mod external;
+mod facts;
+mod flow;
 mod frames;
 mod heap;
 mod inline;
+mod invariants;
 mod mutation;
 mod opcode;
+mod progressions;
 mod responses;
 mod stack;
 mod validation;
@@ -41,6 +46,7 @@ struct Generator<'a> {
 #[derive(Clone, Default)]
 struct Scope {
     vars: HashMap<Local, Reg>,
+    lazy_scalars: HashMap<Local, (Reg, Reg)>,
     nonempty_batch: Option<Local>,
     owned_records: HashMap<Local, (Reg, Reg)>,
     record_views: HashMap<Local, u32>,
@@ -98,7 +104,11 @@ fn optimize(program: &mut Program) {
     }
     inline::expand(program);
     mutation::inline_builders(program);
+    facts::simplify(program);
+    demand::simplify(program);
+    invariants::simplify(program);
     checks::eliminate(program);
+    progressions::simplify(program);
     abi_fold::simplify(program);
     buffers::simplify(program);
     dce::eliminate(program);
@@ -107,19 +117,26 @@ fn optimize(program: &mut Program) {
 fn emit(program: &mut Program) -> Result<Vec<u8>> {
     let a = Asm::default();
     let functions = program.functions.iter().map(|f| (f.id, a.label())).collect();
-    let generator = Generator {
+    let mut generator = Generator {
         a,
         functions,
         plans: frames::Plans::new(program),
         fields: &program.fields,
     };
+    if generator.versioned_exit(program)? || generator.fold_history(&program.body)? {
+        return generator.a.finish();
+    }
     if program.functions.is_empty() && generator.direct_exit(&program.body)? {
         return generator.a.finish();
     }
     if generator.indexed_rows(&program.body)? || generator.paired_slices(&program.body) || generator.retained_digest(&program.body)?
         || generator.selected_entry(&program.body)?
+        || generator.filtered_builder(program)?
         || generator.strided_rows(&program.body)?
     {
+        return generator.a.finish();
+    }
+    if program.functions.is_empty() && generator.fixed_byte_loop(&program.body) {
         return generator.a.finish();
     }
     let slots = program.functions.iter()

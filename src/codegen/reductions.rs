@@ -287,3 +287,275 @@ impl Generator<'_> {
         Ok(true)
     }
 }
+
+#[derive(Clone, Copy)]
+enum Storage {
+    Scalar,
+    Bytes(u32),
+    Rows { count: u32, width: u32 },
+}
+
+impl Storage {
+    fn size(self) -> u32 {
+        match self {
+            Storage::Scalar => 32,
+            Storage::Bytes(n) => n,
+            Storage::Rows { count, width } => 4 + count * (4 + width),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ByteFrame {
+    scope: Scope,
+    layout: HashMap<Local, Storage>,
+    has_hash: bool,
+}
+
+impl ByteFrame {
+    fn scalar(&self, value: &Value) -> Option<Value> {
+        let mut v = value.clone();
+        self.fold_lengths(&mut v)?;
+        expressions::stackable(&v).then_some(v)
+    }
+
+    fn fold_lengths(&self, v: &mut Value) -> Option<()> {
+        match &v.value {
+            Expr::Call { target: Target::Builtin(Builtin::Len), args, .. } => {
+                let len = match *self.layout.get(&analysis::local(&args[0])?)? {
+                    Storage::Rows { count, .. } => count,
+                    Storage::Bytes(n) => n,
+                    _ => return None,
+                };
+                let mut word = vec![0; 32];
+                word[28..].copy_from_slice(&len.to_be_bytes());
+                v.value = Expr::Constant(word);
+            }
+            Expr::Local(id) if !matches!(self.layout.get(id), Some(Storage::Scalar)) => return None,
+            Expr::Index { .. } | Expr::Field { .. } => return None,
+            _ => {
+                let mut ok = Some(());
+                analysis::children(v, |part| ok = ok.and_then(|_| self.fold_lengths(part)));
+                ok?;
+            }
+        }
+        Some(())
+    }
+
+    fn width(&self, value: &Value) -> Option<u32> {
+        let width = match &value.value {
+            Expr::Constant(bytes) => u32::try_from(bytes.len()).ok()?,
+            Expr::Cast { value, .. } => values::width(&value.ty)?,
+            Expr::Local(id) => match self.layout.get(id)? {
+                Storage::Bytes(n) => *n,
+                _ => return None,
+            },
+            Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } =>
+                self.width(&args[0])?.checked_add(self.width(&args[1])?)?,
+            Expr::Call { target: Target::Builtin(Builtin::Keccak), .. } => 32,
+            _ => return None,
+        };
+        (width <= 4096).then_some(width)
+    }
+
+    fn layout(&self, value: &Value) -> Option<Storage> {
+        if values::width(&value.ty).is_some() { return Some(Storage::Scalar); }
+        if value.ty == Ty::Bytes { return Some(Storage::Bytes(self.width(value)?)); }
+        if !analysis::byte_array(&value.ty) { return None; }
+        match &value.value {
+            Expr::Local(id) => self.layout.get(id).copied(),
+            Expr::Array(rows) => {
+                let width = self.width(rows.first()?)?;
+                let count = u32::try_from(rows.len()).ok()?;
+                if count > 1024 || rows.iter().any(|v| self.width(v) != Some(width)) { return None; }
+                Some(Storage::Rows { count, width })
+            }
+            _ => None,
+        }
+    }
+
+    fn bytes(&self, g: &Generator<'_>, value: &Value) -> Option<()> {
+        let a = &g.a;
+        match &value.value {
+            Expr::Constant(data) => if !data.is_empty() { a.push(data); },
+            Expr::Cast { value, .. } => {
+                g.stack(&self.scope, &self.scalar(value)?, values::width(&value.ty)?, 0).ok()?;
+            }
+            Expr::Local(id) => {
+                let n = self.layout.get(id)?.size();
+                if n != 0 { a.pair(self.scope.vars[id], n, DUP); }
+            }
+            Expr::Call { target: Target::Builtin(Builtin::Concat), args, .. } => {
+                for part in args { self.bytes(g, part)?; }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn store(&mut self, g: &Generator<'_>, id: Local, value: &Value) -> Option<()> {
+        let a = &g.a;
+        let dst = *self.scope.vars.get(&id)?;
+        let layout = self.layout[&id];
+        let size = layout.size();
+        let mut pop = size;
+        match layout {
+            Storage::Scalar => g.stack(&self.scope, &self.scalar(value)?, 32, 0).ok()?,
+            Storage::Rows { count, width } => match &value.value {
+                Expr::Array(rows) => {
+                    a.push(&count.to_le_bytes());
+                    for row in rows {
+                        a.push(&width.to_le_bytes());
+                        self.bytes(g, row)?;
+                    }
+                }
+                Expr::Local(other) if matches!(self.layout[other], Storage::Rows { count: n, width: w }
+                    if n == count && w == width) => a.pair(self.scope.vars[other], size, DUP),
+                _ => return None,
+            },
+            Storage::Bytes(n) => {
+                if self.width(value)? != n { return None; }
+                if let Expr::Call { target: Target::Builtin(Builtin::Keccak), args, .. } = &value.value {
+                    let len = self.width(&args[0])?;
+                    self.bytes(g, &args[0])?;
+                    a.dup(HP, 4);
+                    a.push(&len.to_be_bytes());
+                    a.op(SHA3);
+                    self.has_hash = true;
+                    pop += len;
+                } else {
+                    self.bytes(g, value)?;
+                }
+            }
+        }
+        if size > 0 {
+            a.pair(dst, size, SWAP);
+            a.pop_top(pop);
+        }
+        Some(())
+    }
+
+    fn write(&self, g: &Generator<'_>, base: &Value, index: &Value, rhs: &Value) -> Option<()> {
+        let id = analysis::local(base)?;
+        let Storage::Rows { count, width } = self.layout[&id] else { return None };
+        if self.width(rhs)? != width || width == 0 { return None; }
+        let a = &g.a;
+        let index = self.scalar(index)?;
+        g.stack(&self.scope, &index, 32, 0).ok()?;
+        let bounded = matches!(&index.value, Expr::Binary { op: Token::Percent, right, .. }
+            if index.ty == Ty::Uint && literal_word(right).is_some_and(|n| n > 0 && n <= count));
+        if !bounded {
+            a.store(SCRATCH);
+            a.dup(SCRATCH, 32);
+            a.push_word(count);
+            a.op(LT);
+            a.require_top();
+            a.dup(SCRATCH, 32);
+        }
+        a.push_word(width + 4);
+        a.op(MUL);
+        a.push_word(self.scope.vars[&id] + 8);
+        a.op(ADD);
+        a.store(SCRATCH);
+        let source = analysis::local(rhs)?;
+        a.pair(self.scope.vars[&source], width, DUP);
+        a.dup(SCRATCH, 4);
+        a.push(&width.to_be_bytes());
+        a.op(SWAP);
+        a.pop_top(width);
+        Some(())
+    }
+
+    fn statements(&mut self, g: &Generator<'_>, body: &[Stmt]) -> Option<()> {
+        let a = &g.a;
+        for stmt in body {
+            match stmt {
+                Stmt::Decl { binding, value } => {
+                    let layout = self.layout(value)?;
+                    let size = layout.size();
+                    if size > 16384 || a.top() + size > 65536 { return None; }
+                    let addr = a.reg_group(size.div_ceil(32));
+                    self.layout.insert(*binding, layout);
+                    self.scope.vars.insert(*binding, addr);
+                    self.store(g, *binding, value)?;
+                }
+                Stmt::Assign { target, value } => match &target.value {
+                    Expr::Local(id) => self.store(g, *id, value)?,
+                    Expr::Index { base, index, .. } => self.write(g, base, index, value)?,
+                    _ => return None,
+                },
+                Stmt::If { condition, then_body, else_branch: None } => {
+                    let yes = a.label();
+                    let skip = a.label();
+                    g.stack(&self.scope, &self.scalar(condition)?, 1, 0).ok()?;
+                    a.branch_top(yes);
+                    a.jump(skip);
+                    a.mark(yes);
+                    self.statements(g, then_body)?;
+                    a.mark(skip);
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn result(&self, a: &Asm, result: &Value) -> Option<u32> {
+        let (fields, record) = match &result.value {
+            Expr::Call { target: Target::Constructor, args, .. } => (args.as_slice(), true),
+            _ => (std::slice::from_ref(result), false),
+        };
+        let mut size = 0u32;
+        for field in fields {
+            let layout = self.layout.get(&analysis::local(field)?)?;
+            let len = match layout {
+                Storage::Bytes(n) => n + 4,
+                Storage::Rows { .. } => layout.size(),
+                _ => return None,
+            };
+            size = size.checked_add(len)?;
+        }
+        if record { a.push(&size.to_le_bytes()); }
+        for field in fields {
+            let id = analysis::local(field)?;
+            let layout = self.layout[&id];
+            if let Storage::Bytes(n) = layout { a.push(&n.to_le_bytes()); }
+            if layout.size() > 0 { a.pair(self.scope.vars[&id], layout.size(), DUP); }
+        }
+        size.checked_add(if record { 4 } else { 0 })
+    }
+}
+
+impl Generator<'_> {
+    pub(in crate::codegen) fn fixed_byte_loop(&mut self, body: &[Stmt]) -> bool {
+        let [init @ .., Stmt::While(steps), Stmt::Halt(Some(result))] = body else { return false };
+        let [Stmt::If { condition, then_body, else_branch: None }, rest @ ..] = steps.as_slice()
+            else { return false };
+        if !matches!(then_body.as_slice(), [Stmt::Break])
+            || !analysis::any_value(rest, &|v, _| matches!(v.value,
+                Expr::Call { target: Target::Builtin(Builtin::Keccak), .. })) { return false; }
+        let emit = || -> Option<()> {
+            let mut frame = ByteFrame::default();
+            let a = &self.a;
+            a.reserve_prefix(64);
+            frame.statements(self, init)?;
+            let head = a.label();
+            let end = a.label();
+            a.mark(head);
+            self.stack(&frame.scope, &frame.scalar(condition)?, 1, 0).ok()?;
+            a.branch_top(end);
+            frame.statements(self, rest)?;
+            if !frame.has_hash { return None; }
+            a.jump(head);
+            a.mark(end);
+            let len = frame.result(a, result)?;
+            a.dup(HP, 4);
+            a.push(&len.to_be_bytes());
+            a.op(RETURN);
+            Some(())
+        };
+        if emit().is_some() { return true; }
+        self.a = Asm::default();
+        false
+    }
+}

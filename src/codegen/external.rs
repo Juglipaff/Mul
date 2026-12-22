@@ -28,9 +28,18 @@ fn local(v: &Value,id: Local) -> bool {
 }
 
 pub(super) fn failure_guard(stmt: &Stmt,status: Local) -> bool {
-    let Stmt::If {condition,then_body,else_branch:None} = stmt else {return false};
-    matches!(then_body.as_slice(),[Stmt::Revert(None)])
-        && matches!(&condition.value,Expr::Unary {op:Token::Not,operand} if local(operand,status))
+    matches!(failure_payload(stmt, status), Some(None))
+}
+
+pub(super) fn failure_payload(stmt: &Stmt, status: Local) -> Option<Option<&[u8]>> {
+    let Stmt::If { condition, then_body, else_branch: None } = stmt else { return None };
+    let Expr::Unary { op: Token::Not, operand } = &condition.value else { return None };
+    if !local(operand, status) { return None; }
+    match then_body.as_slice() {
+        [Stmt::Revert(None)] => Some(None),
+        [Stmt::Revert(Some(Value { ty: Ty::Bytes, value: Expr::Constant(data), .. }))] => Some(Some(data)),
+        _ => None,
+    }
 }
 
 fn reply_word(v: &Value, data: Local) -> bool {
@@ -146,30 +155,68 @@ impl SelectedInput {
 }
 
 impl SelectedInput {
-    pub(super) fn parse(tail: &[Stmt]) -> Option<(Self, &[Stmt])> {
+    fn literal_assignment(stmt: &Stmt, binding: Local) -> Option<&[u8]> {
+        let Stmt::Assign { target, value } = stmt else { return None };
+        let Expr::Constant(data) = &value.value else { return None };
+        (local(target, binding) && value.ty == Ty::Bytes).then_some(data.as_slice())
+    }
+
+    fn available(condition: &Value, binding: Local, scope: Option<&Scope>) -> bool {
+        if !mutation::scalar(condition) { return false; }
+        let mut available = true;
+        analysis::visit(condition, &mut |expr| {
+            if let Expr::Local(id) = expr {
+                available &= *id != binding && scope.is_some_and(|s| s.vars.contains_key(id));
+            }
+        });
+        available
+    }
+
+    fn parse<'a>(tail: &'a [Stmt], scope: Option<&Scope>) -> Option<(Self, &'a [Stmt])> {
         let [Stmt::Decl { binding, value }, rest @ ..] = tail else { return None };
         let Expr::Constant(default) = &value.value else { return None };
         if value.ty != Ty::Bytes { return None; }
-        let mut choices = Vec::new();
-        for stmt in rest {
-            let Stmt::If { condition, then_body, else_branch: None } = stmt else { break };
-            let [Stmt::Assign { target, value }] = then_body.as_slice() else { break };
-            let Expr::Constant(data) = &value.value else { break };
-            if !local(target, *binding) || !mutation::scalar(condition) { break; }
-            choices.push((condition, data));
+        let mut fallback = default.as_slice();
+        let mut groups = Vec::new();
+        let mut after = rest;
+        while let [first @ Stmt::If { .. }, remaining @ ..] = after {
+            let mut branch = first;
+            let mut arms = Vec::new();
+            loop {
+                match branch {
+                    Stmt::If { condition, then_body, else_branch } => {
+                        if !Self::available(condition, *binding, scope) { return None; }
+                        let [assign] = then_body.as_slice() else { return None };
+                        arms.push((condition, Self::literal_assignment(assign, *binding)?));
+                        let Some(other) = else_branch.as_deref() else { break };
+                        branch = other;
+                    }
+                    Stmt::Block(body) => match body.as_slice() {
+                        [] => break,
+                        [next] => branch = next,
+                        _ => return None,
+                    },
+                    _ => {
+                        fallback = Self::literal_assignment(branch, *binding)?;
+                        groups.clear();
+                        break;
+                    }
+                }
+            }
+            groups.push(arms);
+            after = remaining;
         }
-        if choices.is_empty() { return None; }
-        let after = &rest[choices.len()..];
+        if groups.is_empty() { return None; }
         Some((Self {
-            id: *binding, default: default.clone(),
-            choices: choices.into_iter().rev().map(|(v, data)| (v.clone(), data.clone())).collect(),
+            id: *binding, default: fallback.to_vec(),
+            choices: groups.into_iter().rev().flatten().map(|(v, data)| (v.clone(), data.to_vec())).collect(),
         }, after))
     }
 }
 
 impl Generator<'_> {
     pub(super) fn selected_input(&self, scope: &mut Scope, tail: &[Stmt]) -> Result<Option<usize>> {
-        let Some((input, rest)) = SelectedInput::parse(tail) else { return Ok(None) };
+        let Some((input, rest)) = SelectedInput::parse(tail, Some(scope)) else { return Ok(None) };
         let [Stmt::TupleDecl { value, .. }, after @ ..] = rest else { return Ok(None) };
         let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value else { return Ok(None) };
         if !local(&args[2], input.id) || !args[..2].iter().all(|v| matches!(&v.value, Expr::Constant(_)))
@@ -231,7 +278,7 @@ impl Generator<'_> {
     }
 
     pub(super) fn selected_entry(&self, body: &[Stmt]) -> Result<bool> {
-        let Some((input, rest)) = SelectedInput::parse(body) else { return self.identity_literal(body) };
+        let Some((input, rest)) = SelectedInput::parse(body, None) else { return self.identity_literal(body) };
         if let [Stmt::TupleDecl { bindings, value }, check, terminal] = rest
             && let [status, data] = bindings.as_slice()
             && let Expr::Call { target: Target::Builtin(Builtin::Call), args, .. } = &value.value

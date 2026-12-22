@@ -4,20 +4,20 @@ const SHL: u8 = 49;
 const SHR: u8 = 50;
 
 impl Tape {
-    fn check(&mut self) {
+    pub(crate) fn check(&mut self) {
         let pass = self.branch();
         self.range(REVERT, 0, 0);
         self.mark(pass);
     }
 
-    fn expect(&mut self, pos: u32, n: u32) {
+    pub(crate) fn expect(&mut self, pos: u32, n: u32) {
         self.range(DUP, pos, 32);
         self.number(n.into());
         self.op(EQ);
         self.check();
     }
 
-    fn check_tail(&mut self, pos: u32, size: u32) -> u32 {
+    pub(crate) fn check_tail(&mut self, pos: u32, size: u32) -> u32 {
         self.expect(pos, size);
         let end = pos + 32 + size.div_ceil(32) * 32;
         if size % 32 != 0 {
@@ -343,7 +343,7 @@ pub fn edit_records(raw: &[u8], widths: &[u32], mode: u32, arg: u32) -> Vec<u8> 
     t.finish(start,32)
 }
 
-const TOP: u32 = 288;
+pub(crate) const TOP: u32 = 288;
 const INDEX: u32 = 320;
 const WIDTH: u32 = 352;
 const COUNT: u32 = 384;
@@ -355,18 +355,18 @@ const TEMP: u32 = 544;
 const STREAM: u32 = 576;
 
 impl Tape {
-    fn load(&mut self, slot: u32) { self.range(DUP,slot,32); }
+    pub(crate) fn load(&mut self, slot: u32) { self.range(DUP,slot,32); }
 
-    fn low(&mut self, slot: u32) { self.range(DUP,slot+28,4); }
+    pub(crate) fn low(&mut self, slot: u32) { self.range(DUP,slot+28,4); }
 
-    fn assign(&mut self, slot: u32) {
+    pub(crate) fn assign(&mut self, slot: u32) {
         self.range(SWAP,slot,32);
         self.low(TOP);
         self.push(&32u32.to_be_bytes());
         self.op(POP);
     }
 
-    fn little(&mut self, slot: u32) {
+    pub(crate) fn little(&mut self, slot: u32) {
         for i in 0..4 { self.range(DUP,slot+31-i,1); }
     }
 

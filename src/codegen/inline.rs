@@ -39,6 +39,29 @@ fn eager_once(values: &[Value], id: Local) -> bool {
     values.iter().map(|v| analysis::uses(v, id)).sum::<usize>() == 1
 }
 
+fn scalar_outputs(body: &[Stmt]) -> Option<Vec<Value>> {
+    let [prefix @ .., Stmt::Return(results)] = body else { return None };
+    if prefix.len() > MAX_COST || !results.iter().all(expressions::stackable) { return None; }
+    let mut values = results.clone();
+    for stmt in prefix.iter().rev() {
+        let (id, rhs) = match stmt {
+            Stmt::Decl { binding, value } => (*binding, value),
+            Stmt::Assign { target, value } => (analysis::local(target)?, value),
+            _ => return None,
+        };
+        if !expressions::stackable(rhs) || !analysis::repeatable(rhs)
+            || !analysis::discardable(rhs, &Default::default())
+            || values.iter().map(|v| analysis::uses(v, id)).sum::<usize>() != 1
+        {
+            return None;
+        }
+        for result in &mut values {
+            substitute(result, &[id], std::slice::from_ref(rhs));
+        }
+    }
+    Some(values)
+}
+
 fn cost(expr: &Expr) -> usize {
     match expr {
         Expr::Constant(data) => 1+data.len().div_ceil(32),
@@ -55,11 +78,23 @@ struct Template {
     params: Vec<Local>,
     values: Vec<Value>,
     conditional: bool,
+    discarded: bool,
 }
 
 impl Template {
     fn from_function(f: &Function) -> Option<Self> {
-        if f.results==0 || f.params.len()>MAX_COST { return None; }
+        if f.params.len()>MAX_COST { return None; }
+        if f.results == 0 {
+            let body = match f.body.as_slice() {
+                [body @ .., Stmt::Return(values)] if values.is_empty() => body,
+                body => body,
+            };
+            let values = body.iter().map(|stmt| match stmt {
+                Stmt::Expr(value) if analysis::repeatable(value) => Some(value.clone()),
+                _ => None,
+            }).collect::<Option<Vec<_>>>()?;
+            return Some(Self { params: f.params.clone(), values, conditional: false, discarded: true });
+        }
         let mut conditional=false;
         let values = match f.body.as_slice() {
             [Stmt::Return(values),..] => values.clone(),
@@ -73,9 +108,9 @@ impl Template {
                 conditional=true;
                 vec![condition.clone(),yes[0].clone(),other[0].clone()]
             }
-            _ => return None,
+            body => scalar_outputs(body)?,
         };
-        Some(Self {params:f.params.clone(),values,conditional})
+        Some(Self {params:f.params.clone(),values,conditional,discarded:false})
     }
 
     fn dependencies(&self, single_site: bool) -> Option<Vec<FunctionId>> {
@@ -98,12 +133,21 @@ impl Template {
     }
 
     fn instantiate(&self,args: &[Value]) -> Option<Vec<Value>> {
+        let ordered = matches!((self.params.as_slice(), self.values.as_slice()),
+            ([a, b], [Value { value: Expr::Binary { op, left, right, .. }, .. }])
+                if !matches!(op, Token::And | Token::Or)
+                    && analysis::local(left) == Some(*a) && analysis::local(right) == Some(*b));
         for (&param,arg) in self.params.iter().zip(args) {
+            let local_length = matches!(&arg.value,
+                Expr::Call { target: Target::Builtin(Builtin::Len), args, .. }
+                    if analysis::local(&args[0]).is_some())
+                && self.values.iter().map(|v| analysis::uses(v, param)).sum::<usize>() == 1;
             let constructor_arg = matches!(self.values.as_slice(), [Value { value: Expr::Call { target: Target::Constructor, .. }, .. }])
                 && expressions::stackable(arg) && analysis::discardable(arg, &Default::default())
                 && analysis::uses(&self.values[0], param) == 1
                 && !contains_gas(arg);
-            if !stable(arg) && !constructor_arg && !eager_once(&self.values,param) { return None; }
+            if !ordered && !stable(arg) && !local_length && !constructor_arg
+                && !eager_once(&self.values,param) { return None; }
         }
         let mut values=self.values.clone();
         for value in &mut values { substitute(value,&self.params,args); }
@@ -144,7 +188,7 @@ impl Inliner {
     fn call(&self,v: &Value,conditional: bool) -> Option<Vec<Value>> {
         let Expr::Call {target:Target::Function(id),args,..}=&v.value else { return None };
         let template=self.0.get(id)?;
-        if template.conditional!=conditional { return None; }
+        if template.discarded || template.conditional!=conditional { return None; }
         template.instantiate(args)
     }
 
@@ -167,7 +211,17 @@ impl Inliner {
                         continue;
                     }
                 }
-                Stmt::Expr(v) => children(v,|child| self.value(child)),
+                Stmt::Expr(v) => {
+                    children(v, |child| self.value(child));
+                    if let Expr::Call { target: Target::Function(id), args, .. } = &v.value
+                        && let Some(template) = self.0.get(id)
+                        && template.discarded && args.iter().all(stable)
+                        && let Some(values) = template.instantiate(args)
+                    {
+                        out.extend(values.into_iter().map(Stmt::Expr));
+                        continue;
+                    }
+                }
                 Stmt::Assign {target,value} => {
                     self.value(target);
                     self.value(value);

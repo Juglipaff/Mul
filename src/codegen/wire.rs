@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "reply.rs"]
+mod reply;
+
 #[derive(Clone, Copy)]
 enum Layout {
     Dynamic,
@@ -88,29 +91,37 @@ impl Reduction {
         } else {
             (b, y, a, x)
         };
-        if seed.ty != Ty::Uint || start.ty != Ty::Uint || literal(start)? != 0
+        if seed.ty != Ty::Uint || start.ty != Ty::Uint
             || analysis::local(result)? != *total { return None; }
         let [Stmt::If { condition, then_body, else_branch: None },
-            Stmt::Assign { target, value: update }, Stmt::Assign { target: counter, value: next }]
+            Stmt::Assign { target: first, value: x }, Stmt::Assign { target: second, value: y }]
             = body.as_slice() else { return None };
-        let Expr::Binary { op: Token::EqEq | Token::Ge, left, right, .. } = &condition.value
+        let Expr::Binary { op, left, right, .. } = &condition.value
             else { return None };
-        if analysis::local(left)? != *i || analysis::local(target)? != *total
-            || !matches!(then_body.as_slice(), [Stmt::Break]) { return None; }
-        let Expr::Binary { op: Token::Plus, left: cursor, right: step, .. } = &next.value
+        if analysis::local(left)? != *i || !matches!(then_body.as_slice(), [Stmt::Break]) {
+            return None;
+        }
+        let (update, next, limit, step_op) = match (analysis::local(first)?, analysis::local(second)?) {
+            (dst, counter) if dst == *total && counter == *i && literal(start) == Some(0)
+                && matches!(op, Token::EqEq | Token::Ge) => (x, y, right.as_ref(), Token::Plus),
+            (counter, dst) if dst == *total && counter == *i && literal(right) == Some(0)
+                && matches!(op, Token::EqEq) => (y, x, start, Token::Minus),
+            _ => return None,
+        };
+        let Expr::Binary { op, left: cursor, right: step, .. } = &next.value
             else { return None };
-        if analysis::local(counter)? != *i || analysis::local(cursor)? != *i || literal(step)? != 1 {
+        if *op != step_op || analysis::local(cursor)? != *i || literal(step)? != 1 {
             return None;
         }
         let group = match layout {
             Layout::Groups => {
-                let Expr::Index { base, index, .. } = &length_of(right)?.value else { return None };
+                let Expr::Index { base, index, .. } = &length_of(limit)?.value else { return None };
                 if analysis::local(base)? != id { return None; }
                 Some(literal(index)?.checked_mul(32)?)
             }
-            Layout::Dynamic if analysis::local(length_of(right)?)? == id => None,
-            Layout::Fixed(n) if literal(right) == Some(n)
-                || analysis::local(length_of(right)?)? == id => None,
+            Layout::Dynamic if analysis::local(length_of(limit)?)? == id => None,
+            Layout::Fixed(n) if literal(limit) == Some(n)
+                || analysis::local(length_of(limit)?)? == id => None,
             _ => return None,
         };
         let mut columns = Vec::new();
@@ -488,6 +499,7 @@ impl Generator<'_> {
     }
 
     pub(in crate::codegen) fn identity_literal(&self, body: &[Stmt]) -> Result<bool> {
+        if self.literal_reply(body)? { return Ok(true); }
         let [Stmt::TupleDecl { bindings, value }, check,
             Stmt::Decl { binding, value: decode }, rest @ ..] = body else { return Ok(false) };
         let [ok, reply] = bindings.as_slice() else { return Ok(false) };

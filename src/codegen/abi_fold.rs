@@ -156,18 +156,6 @@ impl Layout<'_> {
     }
 }
 
-impl Generator<'_> {
-    pub(super) fn encoded_exit(&self, v: &Value, op: u8) -> Result<bool> {
-        let Some(payload) = layout(v) else { return Ok(false) };
-        let len = payload.len()?;
-        let size = len.checked_add(4).context("ABI result too large")?;
-        self.a.push(&len.to_le_bytes());
-        payload.emit(self,&Scope::default(),4)?;
-        self.a.pair(0,size,op);
-        Ok(true)
-    }
-}
-
 fn constant_decode(slots: &[Slot], raw: &[u8]) -> Option<Vec<Value>> {
     let mut tail = slots.len()*32;
     let mut out = Vec::new();

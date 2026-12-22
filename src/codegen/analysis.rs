@@ -206,6 +206,35 @@ pub(super) fn escapes(body: &[Stmt], roots: &[Local]) -> bool {
     any_value(body, &|v, _| roots.iter().any(|&id| references(v, id)))
 }
 
+pub(super) fn writes(body: &[Stmt]) -> Live {
+    let graph = flow::Graph::new(body);
+    let reached = graph.reachable();
+    graph.nodes.iter().zip(reached).filter_map(|(node, reachable)| {
+        if !reachable { return None; }
+        match node.stmt {
+            Stmt::Assign { target, .. } => root(target),
+            Stmt::Expr(Value { value: Expr::Call {
+                target: Target::Builtin(Builtin::Push | Builtin::Pop), args, ..
+            }, .. }) => root(&args[0]),
+            _ => None,
+        }
+    }).collect()
+}
+
+pub(super) fn repeatable(value: &Value) -> bool {
+    let mut stable = true;
+    visit(value, &mut |expr| {
+        if let Expr::Call { target, .. } = expr {
+            stable &= !matches!(target, Target::Function(_) | Target::Builtin(
+                Builtin::Gas | Builtin::Balance | Builtin::ExtCodeSize | Builtin::ExtCodeCopy |
+                Builtin::ExtCodeHash | Builtin::Create | Builtin::Create2 | Builtin::Call |
+                Builtin::Push | Builtin::Pop
+            ));
+        }
+    });
+    stable
+}
+
 pub(super) fn any_value(body: &[Stmt], check: &impl Fn(&Value, bool) -> bool) -> bool {
     let used = |v: &Value| check(v, false);
     body.iter().any(|stmt| match stmt {

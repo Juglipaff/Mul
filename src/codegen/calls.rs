@@ -1,6 +1,11 @@
 use super::*;
 use crate::ir::Builtin;
 
+enum SequenceLength {
+    Known(u32),
+    AtPointer(Reg),
+}
+
 struct CheckedCall<'a> {
     args: &'a [Value],
     reply: Local,
@@ -172,6 +177,9 @@ impl Generator<'_> {
                 Ok(vec![self.a.wrap(digest, 32)])
             }
             Target::Builtin(Builtin::Call) => self.external(scope, args),
+            Target::Builtin(Builtin::Len) if let Expr::Call {
+                target: Target::Builtin(Builtin::Slice), args: parts, checks
+            } = &args[0].value => self.slice_length(scope, parts, checks),
             Target::Builtin(Builtin::Push | Builtin::Pop) => self.resize_array(scope, args, required),
             Target::Builtin(Builtin::Slice) if node.ty == Ty::Bytes
                 && matches!(args[0].value, Expr::Constant(_))
@@ -301,6 +309,26 @@ impl Generator<'_> {
         }
     }
 
+    fn slice_length(&self, scope: &Scope, args: &[Value], checks: &Checks) -> Result<Vec<Reg>> {
+        let size = match &args[0].value {
+            Expr::Constant(bytes) if args[0].ty == Ty::Bytes =>
+                SequenceLength::Known(u32::try_from(bytes.len())?),
+            Expr::Cast { value, check_width: false } if let Some(width) = values::width(&value.ty)
+                && analysis::discardable(value, &Default::default()) && analysis::repeatable(value) =>
+                SequenceLength::Known(width),
+            _ => SequenceLength::AtPointer(self.read_operand(scope, &args[0])?),
+        };
+        let offset = self.read_operand(scope, &args[1])?;
+        let len = self.expr(scope, &args[2])?;
+        if !matches!(checks, Checks::Proven) {
+            self.slice_bounds(|| match size {
+                SequenceLength::Known(n) => self.a.push_word(n),
+                SequenceLength::AtPointer(ptr) => self.a.load_word(ptr),
+            }, offset, len);
+        }
+        Ok(vec![len])
+    }
+
     fn slice_bounds(&self, size: impl Fn(), offset: Reg, len: Reg) {
         let a = &self.a;
         let fail = a.label();
@@ -321,9 +349,34 @@ impl Generator<'_> {
         a.mark(valid);
     }
 
+    fn extend_sequence(&self, ptr: Reg, array: bool, size: u32, emit: impl FnOnce(&Asm)) -> Result<Reg> {
+        let a = &self.a;
+        let len = a.length(ptr);
+        let payload = a.scale(len, array);
+        let from = a.add(ptr, 32);
+        let result = a.copy(HP);
+        a.dup(len, 32);
+        a.push_word(if array { 1 } else { size });
+        a.op(ADD);
+        a.dup(from, 4);
+        a.dup(payload, 4);
+        a.op(DUP);
+        emit(a);
+        a.dup(HP, 32);
+        a.push_word(size.checked_add(32).context("sequence suffix too large")?);
+        a.op(ADD);
+        a.dup(payload, 32);
+        a.op(ADD);
+        a.store(HP);
+        Ok(result)
+    }
+
     fn build_bytes(&self, scope: &Scope, op: Builtin, args: &[Value], required: bool) -> Result<Vec<Reg>> {
         let a = &self.a;
         let x = self.read_operand(scope, &args[0])?;
+        if scope.jumps.is_some() && op == Builtin::Concat && let Expr::Constant(data) = &args[1].value {
+            return Ok(vec![self.extend_sequence(x, false, u32::try_from(data.len())?, |a| a.push(data))?]);
+        }
         let mut parts = Vec::with_capacity(2);
         if op == Builtin::Slice && zero(&args[1]) {
             let len = self.read_operand(scope, &args[2])?;
@@ -383,8 +436,13 @@ impl Generator<'_> {
         let place = self.place(scope, &args[0])?;
         let ptr = place.get(a);
         let value = if let Some(item) = args.get(1) {
-            let item = self.expr(scope, item)?;
-            a.concat(ptr, a.sequence(&[item]), true)
+            if scope.jumps.is_some() {
+                let item = self.read_operand(scope, item)?;
+                self.extend_sequence(ptr, true, 32, |a| a.dup(item, 32))?
+            } else {
+                let item = self.expr(scope, item)?;
+                a.concat(ptr, a.sequence(&[item]), true)
+            }
         } else {
             let len = a.length(ptr);
             if required { a.require(a.bin(a.num(0), LT, len)); }
