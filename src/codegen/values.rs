@@ -6,15 +6,69 @@ pub(super) enum SnapshotExit {
     AddIndex { offset: u32, stop: Reg, length: Reg },
 }
 
+enum RecordPart {
+    Scalar(Reg, u32),
+    Frame(Reg),
+    Bytes { len: Reg, data: Reg },
+}
+
+enum RecordSize {
+    Fixed(u32),
+    Dynamic(Reg),
+}
+
+impl Asm {
+    fn emit_record(&self, parts: Vec<RecordPart>) {
+        for part in parts {
+            match part {
+                RecordPart::Scalar(start, size) => self.pair(start, size, DUP),
+                RecordPart::Frame(size) => self.push_prefix(size),
+                RecordPart::Bytes { len, data } => {
+                    self.push_prefix(len);
+                    self.dup(data, 4);
+                    self.dup(len, 4);
+                    self.op(DUP);
+                }
+            }
+        }
+    }
+
+    fn append_frame_size(&self, size: Reg) {
+        self.dup(HP, 32);
+        self.dup(size, 32);
+        self.op(ADD);
+        self.push_word(4);
+        self.op(ADD);
+        self.store(HP);
+    }
+}
+
+fn scalar_part(parts: &mut Vec<RecordPart>, field: Reg, width: u32) {
+    let start = field + 32 - width;
+    if let Some(RecordPart::Scalar(offset, size)) = parts.last_mut()
+        && *offset + *size == start
+    {
+        *size += width;
+    } else {
+        parts.push(RecordPart::Scalar(start, width));
+    }
+}
+
+pub(super) enum Slot {
+    Field { offset: u32, size: u32 },
+    Index(Reg),
+}
+
 pub(super) struct Place {
     pub root: Reg,
-    pub path: Vec<(Reg,Reg)>,
+    pub path: Vec<(Reg, Slot)>,
 }
 
 impl Place {
     pub fn get(&self, a: &Asm) -> Reg {
         match self.path.last() {
-            Some((base,index)) => a.read(a.element(*base,*index),32),
+            Some((base, Slot::Field { offset, .. })) => a.read(a.add(*base, *offset), 32),
+            Some((base, Slot::Index(index))) => a.read(a.element(*base, *index), 32),
             None => self.root,
         }
     }
@@ -381,9 +435,18 @@ impl Generator<'_> {
         match &value.value {
             Expr::Local(id) => Ok(Place { root: scope.vars[id], path: Vec::new() }),
             Expr::Field { base,.. } | Expr::Index { base,.. } => {
-                let mut place = self.place(scope,base)?;
+                let mut place = self.place(scope, base)?;
                 let ptr = place.get(&self.a);
-                place.path.push((ptr,self.index(scope,value,ptr)?));
+                let slot = if let Expr::Field { index, .. } = value.value {
+                    let bytes = |words: usize| words.checked_add(1)?.checked_mul(32)
+                        .and_then(|n| u32::try_from(n).ok());
+                    let size = bytes(self.fields[&base.ty].len()).context("record too large")?;
+                    let offset = bytes(index).context("field offset too large")?;
+                    Slot::Field { offset, size }
+                } else {
+                    Slot::Index(self.index(scope, value, ptr)?)
+                };
+                place.path.push((ptr, slot));
                 Ok(place)
             }
             _ => bail!("not an assignable location"),
@@ -392,14 +455,43 @@ impl Generator<'_> {
 
     pub(super) fn replace(&self, place: Place, mut value: Reg) {
         let a = &self.a;
-        for (ptr,index) in place.path.into_iter().rev() {
-            let len = a.length(ptr);
+        for (ptr, slot) in place.path.into_iter().rev() {
+            let mark = a.checkpoint();
             let copy = a.copy(HP);
-            a.append_mem(ptr,a.add(a.scale(len,true),32));
-            a.write(a.element(copy,index),value,32);
+            match slot {
+                Slot::Field { offset, size } => {
+                    let end = offset + 32;
+                    let tail = (end < size).then(|| a.add(ptr, end));
+                    if offset == 32 {
+                        a.push_word(size / 32 - 1);
+                    } else {
+                        a.dup(ptr, 4);
+                        a.push(&offset.to_be_bytes());
+                        a.op(DUP);
+                    }
+                    a.dup(value, 32);
+                    if let Some(tail) = tail {
+                        a.dup(tail, 4);
+                        a.push(&(size - end).to_be_bytes());
+                        a.op(DUP);
+                    }
+                    a.bump(size);
+                }
+                Slot::Index(index) => {
+                    a.load_word(ptr);
+                    a.push_word(1);
+                    a.op(ADD);
+                    a.push_word(32);
+                    a.op(MUL);
+                    let bytes = a.take();
+                    a.append_mem(ptr, bytes);
+                    a.write(a.element(copy, index), value, 32);
+                }
+            }
+            a.release(mark, &[copy]);
             value = copy;
         }
-        a.set(place.root,value);
+        a.set(place.root, value);
     }
 
     fn dynamic(&self, ty: &Ty) -> bool {
@@ -442,12 +534,12 @@ impl Generator<'_> {
             a.set(HP,compacted);
             return Ok(());
         }
-        if matches!(ty,Ty::Struct { .. }) && self.dynamic(ty) {
-            let fields=&self.fields[ty];
+        if matches!(ty, Ty::Struct { .. }) && self.record_fields(&self.fields[ty]) {
+            return self.serialize_record(r, &self.fields[ty]);
+        }
+        if matches!(ty, Ty::Struct { .. }) && self.dynamic(ty) {
+            let fields = &self.fields[ty];
             let leaf = |t: &Ty| *t == Ty::Bytes || width(t).is_some();
-            if fields.iter().all(leaf) {
-                return self.serialize_record(r, fields, None);
-            }
             if fields.iter().all(|field| {
                 let elem = if let Ty::Array(inner, _) = field { inner.as_ref() } else { field };
                 leaf(elem) || (matches!(elem, Ty::Struct { .. }) && self.fields[elem].iter().all(leaf))
@@ -477,94 +569,132 @@ impl Generator<'_> {
         }
     }
 
-    fn serialize_record(&self, r: Reg, fields: &[Ty], wire_base: Option<(Reg, bool)>) -> Result<()> {
+    fn record_fields(&self, fields: &[Ty]) -> bool {
+        fields.iter().all(|ty| match ty {
+            Ty::Bytes => true,
+            Ty::Struct { .. } => self.record_fields(&self.fields[ty]),
+            _ => width(ty).is_some(),
+        })
+    }
+
+    fn collect_record(&self, r: Reg, fields: &[Ty], parts: &mut Vec<RecordPart>) -> Result<RecordSize> {
+        let a = &self.a;
+        let first = a.read_words(r, u32::try_from(fields.len())? + 1) + 32;
+        let mut tails = 0;
+        for (i, ty) in fields.iter().enumerate() {
+            if *ty == Ty::Bytes {
+                let field = first + i as u32 * 32;
+                a.load_word(field);
+                a.dup(field, 32);
+                a.push_word(32);
+                a.op(ADD);
+                tails += 2;
+            }
+        }
+        let mut next = if tails == 0 { 0 } else { a.store_words(tails) };
+        let header = parts.len();
+        let mut fixed = 0u32;
+        let mut lengths = Vec::new();
+        for (i, ty) in fields.iter().enumerate() {
+            let field = first + i as u32 * 32;
+            let bytes = match ty {
+                Ty::Bytes => {
+                    parts.push(RecordPart::Bytes { len: next, data: next + 32 });
+                    lengths.push(next);
+                    next += 64;
+                    4
+                }
+                Ty::Struct { .. } => {
+                    match self.collect_record(field, &self.fields[ty], parts)? {
+                        RecordSize::Fixed(n) => n,
+                        RecordSize::Dynamic(len) => {
+                            lengths.push(len);
+                            4
+                        }
+                    }
+                }
+                _ => {
+                    let n = width(ty).context("expected scalar field")?;
+                    scalar_part(parts, field, n);
+                    n
+                }
+            };
+            fixed = fixed.checked_add(bytes).context("record too large")?;
+        }
+        if lengths.is_empty() { return Ok(RecordSize::Fixed(fixed)); }
+        a.push_word(fixed);
+        for length in lengths {
+            a.dup(length, 32);
+            a.op(ADD);
+        }
+        let size = a.take();
+        parts.insert(header, RecordPart::Frame(size));
+        Ok(RecordSize::Dynamic(size))
+    }
+
+    fn serialize_record(&self, r: Reg, fields: &[Ty]) -> Result<()> {
+        let a = &self.a;
+        a.isolated(|| {
+            let mut parts = Vec::new();
+            let size = self.collect_record(r, fields, &mut parts)?;
+            a.emit_record(parts);
+            match size {
+                RecordSize::Fixed(0) => (),
+                RecordSize::Fixed(n) => a.bump(n),
+                RecordSize::Dynamic(len) => a.append_frame_size(len),
+            }
+            Ok(())
+        })
+    }
+
+    fn serialize_wire_record(&self, r: Reg, fields: &[Ty], base: Reg, index_native: bool) -> Result<()> {
         let a = &self.a;
         let fixed = fields.iter().try_fold(0u32, |n,t| n.checked_add(width(t).unwrap_or(4)))
             .context("record too large")?;
         a.isolated(|| {
             let words = u32::try_from(fields.len())? + 1;
-            let (first, wire) = if let Some((base, index_native)) = wire_base {
-                if index_native {
-                    a.dup(HP, 32);
-                    a.dup(r, 4);
-                    a.push(&32u32.to_be_bytes());
-                    a.op(SWAP);
-                } else {
-                    a.load_word(r);
-                }
-                a.dup(base, 32);
-                a.op(ADD);
-                a.pair(SCRATCH, 32, SWAP);
-                a.dup(SCRATCH, 4);
-                a.push(&(words * 32).to_be_bytes());
-                a.op(DUP);
-                let first = a.reg_group(words);
-                a.pair(first, words * 32, SWAP);
-                let len = first + (words - 1) * 32;
-                a.dup(SCRATCH, 32);
-                a.push_word(words * 32);
-                a.op(ADD);
-                a.dup(len, 32);
-                a.push_word(fixed);
-                a.op(ADD);
-                let data = a.reg_group(2);
-                a.pair(data, 64, SWAP);
+            if index_native {
                 a.dup(HP, 32);
-                a.dup(data + 32, 32);
-                a.op(ADD);
-                a.push_word(4);
-                a.op(ADD);
-                a.pair(HP, 32, SWAP);
-                a.push(&((words + 3) * 32 + 28).to_be_bytes());
-                a.op(POP);
-                (first, Some((data, len)))
+                a.dup(r, 4);
+                a.push(&32u32.to_be_bytes());
+                a.op(SWAP);
             } else {
-                (a.read_words(r, words) + 32, None)
-            };
-            let mut parts: Vec<(Reg, u32, Option<Reg>)> = Vec::with_capacity(fields.len());
+                a.load_word(r);
+            }
+            a.dup(base, 32);
+            a.op(ADD);
+            a.pair(SCRATCH, 32, SWAP);
+            a.dup(SCRATCH, 4);
+            a.push(&(words * 32).to_be_bytes());
+            a.op(DUP);
+            let first = a.reg_group(words);
+            a.pair(first, words * 32, SWAP);
+            let len = first + (words - 1) * 32;
+            a.dup(SCRATCH, 32);
+            a.push_word(words * 32);
+            a.op(ADD);
+            a.dup(len, 32);
+            a.push_word(fixed);
+            a.op(ADD);
+            let data = a.reg_group(2);
+            a.pair(data, 64, SWAP);
+            a.dup(HP, 32);
+            a.dup(data + 32, 32);
+            a.op(ADD);
+            a.push_word(4);
+            a.op(ADD);
+            a.pair(HP, 32, SWAP);
+            a.push(&((words + 3) * 32 + 28).to_be_bytes());
+            a.op(POP);
+            let mut parts = vec![RecordPart::Frame(data + 32)];
             for (i, ty) in fields.iter().enumerate() {
-                let field = first + i as u32 * 32;
                 if let Some(n) = width(ty) {
-                    if n == 32 && let Some((_, size, None)) = parts.last_mut() {
-                        *size += n;
-                    } else {
-                        parts.push((field + 32 - n, n, None));
-                    }
-                } else if let Some((data, len)) = wire {
-                    parts.push((data, 4, Some(len)));
+                    scalar_part(&mut parts, first + i as u32 * 32, n);
                 } else {
-                    parts.push((a.add(field, 32), 4, Some(a.length(field))));
+                    parts.push(RecordPart::Bytes { len, data });
                 }
             }
-            let size = if let Some((data, _)) = wire {
-                data + 32
-            } else {
-                a.push_word(fixed);
-                for len in parts.iter().filter_map(|part| part.2) {
-                    a.dup(len, 32);
-                    a.op(ADD);
-                }
-                a.take()
-            };
-            a.push_prefix(size);
-            for (ptr, n, len) in parts {
-                if let Some(len) = len {
-                    a.push_prefix(len);
-                    a.dup(ptr, 4);
-                    a.dup(len, 4);
-                    a.op(DUP);
-                } else {
-                    a.pair(ptr, n, DUP);
-                }
-            }
-            if wire.is_none() {
-                a.dup(HP, 32);
-                a.dup(size, 32);
-                a.op(ADD);
-                a.push_word(4);
-                a.op(ADD);
-                a.store(HP);
-            }
+            a.emit_record(parts);
             Ok(())
         })
     }
@@ -573,7 +703,7 @@ impl Generator<'_> {
         let a = &self.a;
         let base = a.add(ptr, 32);
         a.each_slot(ptr, count, |slot| {
-            self.serialize_record(slot, fields, Some((base, index_native)))?;
+            self.serialize_wire_record(slot, fields, base, index_native)?;
             if let Some((cut, end)) = split {
                 let save = a.label();
                 let skip = a.label();
@@ -657,7 +787,7 @@ impl Generator<'_> {
                 a.push_prefix(a.add(kept, 1));
                 a.bump(4);
                 a.append_mem(first, a.bin(end, SUB, first));
-                self.serialize_record(last, fields, None)?;
+                self.serialize_record(last, fields)?;
                 let size = a.bin(HP, SUB, a.add(start, 4));
                 a.push_prefix(size);
                 a.dup(start, 4);
@@ -715,12 +845,7 @@ impl Generator<'_> {
                 a.dup(data, 4);
                 a.dup(n, 4);
                 a.op(DUP);
-                a.dup(HP, 32);
-                a.dup(n, 32);
-                a.op(ADD);
-                a.push_word(4);
-                a.op(ADD);
-                a.store(HP);
+                a.append_frame_size(n);
             }
             Ty::Array(elem,size) => {
                 let n = a.length(r);
@@ -739,7 +864,7 @@ impl Generator<'_> {
                     a.each_slot(r, n, |slot| self.serialize_value(a.length(slot), elem, active))?;
                     a.mark(empty);
                 } else {
-                    a.repeat(n,|i| self.serialize_value(a.read(a.element(r,i),32),elem,active))?;
+                    a.each_slot(r, n, |slot| self.serialize_value(a.length(slot), elem, active))?;
                 }
             }
             Ty::Struct { .. } => {

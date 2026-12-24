@@ -8,6 +8,7 @@ mod abi;
 mod abi_fold;
 mod analysis;
 mod asm;
+mod bindings;
 mod buffers;
 mod bytecode;
 mod calls;
@@ -116,47 +117,53 @@ fn optimize(program: &mut Program) {
     dce::eliminate(program);
 }
 
+impl Generator<'_> {
+    fn planned_entry(&mut self, program: &Program) -> Result<bool> {
+        let body = &program.body;
+        if self.versioned_exit(program)? || self.fold_history(body)?
+            || (program.functions.is_empty() && self.direct_exit(body)?)
+            || self.indexed_rows(body)? || self.paired_slices(body) || self.retained_digest(body)?
+            || self.selected_entry(body)? || self.filtered_builder(program)? || self.strided_rows(body)?
+            || (program.functions.is_empty() && self.fixed_byte_loop(body))
+        {
+            return Ok(true);
+        }
+        let slots = program.functions.iter()
+            .map(|f| f.params.len().max(f.results))
+            .max().unwrap_or(0);
+        self.a.reserve_prefix(ARGS + 32 * slots as u32);
+        Ok(self.terminal_loop(program)? || self.checked_calls(body)?
+            || self.single_tail_entry(body)? || self.range_digest(body)?)
+    }
+}
+
 fn emit(program: &mut Program) -> Result<Vec<u8>> {
-    let a = Asm::default();
-    let functions = program.functions.iter().map(|f| (f.id, a.label())).collect();
-    let mut generator = Generator {
-        a,
-        functions,
-        plans: frames::Plans::new(program),
-        fields: &program.fields,
+    let plans = frames::Plans::new(program);
+    let create = |plans| {
+        let a = Asm::default();
+        let functions = program.functions.iter().map(|f| (f.id, a.label())).collect();
+        Generator { a, functions, plans, fields: &program.fields }
     };
-    if generator.versioned_exit(program)? || generator.fold_history(&program.body)? {
+    let mut generator = create(plans);
+    if generator.planned_entry(program)? {
         return generator.a.finish();
     }
-    if program.functions.is_empty() && generator.direct_exit(&program.body)? {
-        return generator.a.finish();
+    if let Some(mut view) = bindings::resolved(program) {
+        validation::validate(&view).context("invalid resolved IR")?;
+        let mut candidate = create(frames::Plans::new(&mut view));
+        if candidate.planned_entry(&view)? || candidate.fixed_record_loop(&Scope::default(), &view.body)? {
+            return candidate.a.finish();
+        }
     }
-    if generator.indexed_rows(&program.body)? || generator.paired_slices(&program.body) || generator.retained_digest(&program.body)?
-        || generator.selected_entry(&program.body)?
-        || generator.filtered_builder(program)?
-        || generator.strided_rows(&program.body)?
-    {
-        return generator.a.finish();
-    }
-    if program.functions.is_empty() && generator.fixed_byte_loop(&program.body) {
-        return generator.a.finish();
-    }
-    let slots = program.functions.iter()
-        .map(|f| f.params.len().max(f.results))
-        .max().unwrap_or(0);
-    generator.a.reserve_prefix(ARGS + 32 * slots as u32);
-    if generator.terminal_loop(program)?
-        || generator.checked_calls(&program.body)?
-        || generator.single_tail_entry(&program.body)?
-        || generator.range_digest(&program.body)?
-    {
-        return generator.a.finish();
-    }
-    let entry = Scope {
+    let mut entry = Scope {
         responses: responses::analyze(&mut program.body),
         ..Scope::default()
     };
-    generator.guarded_block(&entry, &program.body, abi_fold::empty_row_exit(&program.body))?;
+    let guard = abi_fold::empty_row_exit(&program.body);
+    if guard.is_none() {
+        entry.nonempty_batch = generator.empty_packed_batch(&entry, &program.body);
+    }
+    generator.guarded_block(&entry, &program.body, guard)?;
     generator.a.pair(0, 0, RETURN);
     generator.a.reserve_prefix(generator.a.peak());
     for function in &mut program.functions {

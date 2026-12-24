@@ -231,3 +231,311 @@ impl Generator<'_> {
         Ok(true)
     }
 }
+
+fn addressable(slot: &Slot) -> bool {
+    match slot {
+        Slot::Tuple(fields) => !fields.is_empty() && fields.iter().all(addressable),
+        Slot::Array(elem, count) => *count != Some(0) && addressable(elem),
+        _ => true,
+    }
+}
+
+enum Location {
+    Root,
+    Field(usize),
+    Element(Value),
+}
+
+struct View<'a> {
+    parent: usize,
+    slot: &'a Slot,
+    location: Location,
+}
+
+enum Access {
+    Locate(usize),
+    Load(usize, Local),
+    Bind(Local, Value),
+    Write(usize, Value),
+}
+
+enum ResultView {
+    Packet,
+    Bytes(usize),
+    Scalar(Value),
+}
+
+struct WirePlan<'a> {
+    views: Vec<View<'a>>,
+    bindings: HashMap<Local, usize>,
+    scalars: analysis::Live,
+    next: Local,
+    steps: Vec<Access>,
+    edited: Vec<usize>,
+}
+
+impl<'a> WirePlan<'a> {
+    fn path(&mut self, value: &Value) -> Option<usize> {
+        let (parent, slot, location) = match &value.value {
+            Expr::Local(id) => return self.bindings.get(id).copied(),
+            Expr::Field { base, index } => {
+                let parent = self.path(base)?;
+                let Slot::Tuple(fields) = self.views[parent].slot else { return None };
+                let slot = fields.get(*index)?;
+                (parent, slot, Location::Field(*index))
+            }
+            Expr::Index { base, index, .. } => {
+                let parent = self.path(base)?;
+                let Slot::Array(elem, _) = self.views[parent].slot else { return None };
+                if !mutation::scalar(index) || !expressions::stackable(index) { return None; }
+                let mut available = true;
+                analysis::visit(index, &mut |expr| {
+                    if let Expr::Local(id) = expr { available &= self.scalars.contains(id); }
+                });
+                if !available { return None; }
+                (parent, elem.as_ref(), Location::Element(index.as_ref().clone()))
+            }
+            _ => return None,
+        };
+        let existing = self.views.iter().position(|view| {
+            view.parent == parent && match (&view.location, &location) {
+                (Location::Field(a), Location::Field(b)) => a == b,
+                (Location::Element(a), Location::Element(b)) => dce::same_scalar(a, b),
+                _ => false,
+            }
+        });
+        if let Some(id) = existing { return Some(id); }
+        let id = self.views.len();
+        if id >= 128 { return None; }
+        self.views.push(View { parent, slot, location });
+        self.steps.push(Access::Locate(id));
+        Some(id)
+    }
+
+    fn rewrite(&mut self, value: &mut Value) -> Option<()> {
+        values::width(&value.ty)?;
+        let view = if let Some(seq) = length_of(value) {
+            let path = self.path(seq)?;
+            match self.views[path].slot {
+                Slot::Array(_, Some(n)) => {
+                    let mut word = vec![0; 32];
+                    word[28..].copy_from_slice(&u32::try_from(*n).ok()?.to_be_bytes());
+                    value.value = Expr::Constant(word);
+                    return Some(());
+                }
+                Slot::Array(_, None) | Slot::Bytes | Slot::String => path,
+                _ => return None,
+            }
+        } else {
+            match &mut value.value {
+                Expr::Local(id) => return self.scalars.contains(id).then_some(()),
+                Expr::Constant(_) => return Some(()),
+                Expr::Call { .. } => return analysis::stable(value).then_some(()),
+                Expr::Unary { operand, .. } | Expr::Cast { value: operand, check_width: false } =>
+                    return self.rewrite(operand),
+                Expr::Binary { op, left, right, check_divisor: false }
+                    if !matches!(op, Token::And | Token::Or) => {
+                    self.rewrite(left)?;
+                    return self.rewrite(right);
+                }
+                Expr::Field { .. } | Expr::Index { .. } => {
+                    let path = self.path(value)?;
+                    if !self.views[path].slot.scalar_word() { return None; }
+                    path
+                }
+                _ => return None,
+            }
+        };
+        if self.steps.len() >= 256 { return None; }
+        let local = self.next;
+        self.next = self.next.checked_add(1)?;
+        self.steps.push(Access::Load(view, local));
+        value.value = Expr::Local(local);
+        Some(())
+    }
+
+    fn scalar(&mut self, value: &Value) -> Option<Value> {
+        let mut normalized = value.clone();
+        self.rewrite(&mut normalized)?;
+        expressions::stackable(&normalized).then_some(normalized)
+    }
+
+    fn plan(scope: &Scope, id: Local, root: &'a Slot, rest: &[Stmt]) -> Option<(Self, ResultView, u8)> {
+        let (exit, body) = rest.split_last()?;
+        let (result, op) = match exit {
+            Stmt::Halt(Some(v)) => (v, RETURN),
+            Stmt::Revert(Some(v)) => (v, REVERT),
+            _ => return None,
+        };
+        if body.len() > 64 { return None; }
+        let locals = body.iter().filter_map(|stmt| match stmt {
+            Stmt::Decl { binding, .. } => Some(*binding),
+            _ => None,
+        });
+        let next = locals.chain(scope.vars.keys().copied()).fold(id, Local::max).checked_add(1)?;
+        let mut plan = Self {
+            views: vec![View { parent: 0, slot: root, location: Location::Root }],
+            bindings: HashMap::from([(id, 0)]),
+            scalars: scope.vars.keys().copied().collect(),
+            next,
+            steps: Vec::new(),
+            edited: Vec::new(),
+        };
+        for stmt in body {
+            match stmt {
+                Stmt::Decl { binding, value } if values::width(&value.ty).is_some() => {
+                    let rhs = plan.scalar(value)?;
+                    plan.steps.push(Access::Bind(*binding, rhs));
+                    plan.scalars.insert(*binding);
+                }
+                Stmt::Decl { binding, value } => {
+                    let path = plan.path(value)?;
+                    plan.bindings.insert(*binding, path);
+                }
+                Stmt::Assign { target, value } if analysis::root(target) == Some(id) => {
+                    let path = plan.path(target)?;
+                    if !plan.views[path].slot.scalar_word() { return None; }
+                    let rhs = plan.scalar(value)?;
+                    plan.steps.push(Access::Write(path, rhs));
+                    if !plan.edited.contains(&path) { plan.edited.push(path); }
+                    plan.bindings.retain(|binding, _| *binding == id);
+                }
+                _ => return None,
+            }
+        }
+        let output = match &result.value {
+            Expr::Call { target: Target::Encode { slots, selector: None }, args, .. }
+                if slots.as_slice() == std::slice::from_ref(root)
+                    && plan.path(args.first()?)? == 0 => ResultView::Packet,
+            _ if result.ty == Ty::Bytes => {
+                let path = plan.path(result)?;
+                if !matches!(plan.views[path].slot, Slot::Bytes | Slot::String) { return None; }
+                ResultView::Bytes(path)
+            }
+            _ => ResultView::Scalar(plan.scalar(result)?),
+        };
+        Some((plan, output, op))
+    }
+
+    fn locate(&self, g: &Generator<'_>, scope: &Scope, path: usize, addresses: &[Reg]) -> Result<Reg> {
+        let a = &g.a;
+        let view = &self.views[path];
+        let parent = addresses[view.parent];
+        let (base, head) = match &view.location {
+            Location::Field(index) => {
+                let Slot::Tuple(fields) = self.views[view.parent].slot else { unreachable!() };
+                let offset = Slot::size(&fields[..*index])?;
+                (parent, if offset == 0 { parent } else { a.add(parent, offset) })
+            }
+            Location::Element(index) => {
+                let Slot::Array(_, fixed) = self.views[view.parent].slot else { unreachable!() };
+                let i = g.read_operand(scope, index)?;
+                a.dup(i, 32);
+                match fixed {
+                    Some(n) => a.push_word(u32::try_from(*n)?),
+                    None => a.load_word(parent),
+                }
+                a.op(LT);
+                a.require_top();
+                let base = if fixed.is_some() { parent } else { a.add(parent, 32) };
+                a.dup(i, 32);
+                a.push_word(view.slot.head()?);
+                a.op(MUL);
+                a.dup(base, 32);
+                a.op(ADD);
+                (base, a.take())
+            }
+            Location::Root => unreachable!(),
+        };
+        Ok(if view.slot.dynamic() {
+            a.dup(base, 32);
+            a.load_word(head);
+            a.op(ADD);
+            a.take()
+        } else { head })
+    }
+
+    fn emit(&self, g: &Generator<'_>, scope: &Scope, input: Reg, result: ResultView, op: u8) -> Result<()> {
+        let a = &g.a;
+        let slots = std::slice::from_ref(self.views[0].slot);
+        a.isolated(|| {
+            if let Some((layout, fields)) = Layout::recognize(slots) {
+                a.validate_table(layout, input, fields, RecordOutput::Ignore, &[]);
+            } else {
+                let start = a.add(input, 32);
+                let end = a.bin(start, ADD, a.length(input));
+                let (_, tail) = a.decode_tuple::<false>(slots, start, end)?;
+                a.require(a.bin(tail, EQ, end));
+            }
+            Ok(())
+        })?;
+        let mut addresses = vec![a.add(input, 64)];
+        let mut inner = scope.clone();
+        for step in &self.steps {
+            match step {
+                Access::Locate(path) => {
+                    let mark = a.checkpoint();
+                    let address = self.locate(g, &inner, *path, &addresses)?;
+                    a.release(mark, &[address]);
+                    addresses.push(address);
+                }
+                Access::Load(path, id) => {
+                    inner.vars.insert(*id, a.length(addresses[*path]));
+                }
+                Access::Bind(id, value) => {
+                    let reg = g.read_operand(&inner, value)?;
+                    inner.vars.insert(*id, reg);
+                }
+                Access::Write(path, value) => {
+                    g.stack(&inner, value, 32, 0)?;
+                    a.store_at(addresses[*path]);
+                }
+            }
+        }
+        let (ptr, size) = match result {
+            ResultView::Packet => {
+                for &path in &self.edited {
+                    let slot = self.views[path].slot;
+                    if !slot.unrestricted() {
+                        a.validate(slot, a.length(addresses[path]))?;
+                    }
+                }
+                a.framed_range(input, a.length(input), false)
+            }
+            ResultView::Bytes(path) => {
+                let start = addresses[path];
+                a.framed_range(start, a.length(start), false)
+            }
+            ResultView::Scalar(value) => {
+                let width = values::width(&value.ty).context("missing scalar width")?;
+                g.stack(&inner, &value, width, 0)?;
+                a.dup(HP, 4);
+                a.push(&width.to_be_bytes());
+                a.op(op);
+                return Ok(());
+            }
+        };
+        a.dup(ptr, 4);
+        a.dup(size, 4);
+        a.op(op);
+        Ok(())
+    }
+}
+
+impl Generator<'_> {
+    pub(in crate::codegen::abi) fn projected_reply(
+        &self, scope: &Scope, source: Local, binding: Local, slots: &[Slot], rest: &[Stmt],
+    ) -> Result<bool> {
+        let [root] = slots else { return Ok(false) };
+        let Some(&input) = scope.vars.get(&source) else { return Ok(false) };
+        match root {
+            Slot::Tuple(_) if root.dynamic() => (),
+            Slot::Array(elem, _) if elem.dynamic() => (),
+            _ => return Ok(false),
+        }
+        if !addressable(root) { return Ok(false); }
+        let Some((plan, result, op)) = WirePlan::plan(scope, binding, root, rest) else { return Ok(false) };
+        self.a.isolated(|| plan.emit(self, scope, input, result, op))?;
+        Ok(true)
+    }
+}

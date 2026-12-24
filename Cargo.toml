@@ -31,3 +31,8 @@ harness = false
 name = "generality"
 path = "benches/performance/generality.rs"
 harness = false
+
+[[bench]]
+name = "performance_cliffs"
+path = "benches/performance/cliffs.rs"
+harness = false

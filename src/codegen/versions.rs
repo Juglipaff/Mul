@@ -4,14 +4,19 @@ pub(super) struct LiteralTable {
     rows: Vec<usize>,
     data: Vec<u8>,
     offsets: Vec<u32>,
-    pub(super) selected: Option<Selection>,
+    selected: Option<Selection>,
 }
 
-pub(super) struct Selection {
-    pub(super) index: Value,
-    pub(super) original: usize,
-    position: Option<usize>,
+struct Selection {
+    index: Value,
+    dynamic: bool,
     stride: u32,
+}
+
+fn constant_index(index: &Value) -> Option<usize> {
+    let Expr::Constant(bytes) = &index.value else { return None };
+    if bytes.len() != 32 || bytes[..28] != [0; 28] { return None; }
+    Some(u32::from_be_bytes(bytes[28..].try_into().ok()?) as usize)
 }
 
 fn independent(value: &Value) -> bool {
@@ -51,7 +56,7 @@ impl<'a> RecordVersions<'a> {
         }
         self.table = Some(LiteralTable { data, rows, offsets, selected: None });
         self.locals.insert(binding, self.nodes.len());
-        self.nodes.push(Component::Rows(None));
+        self.nodes.push(Component::Rows(BTreeMap::new()));
         Some(())
     }
 
@@ -95,12 +100,25 @@ impl<'a> RecordVersions<'a> {
         Some(())
     }
 
-    pub(super) fn index_value<'s>(&'s self, value: &'s Value) -> Option<&'s Value> {
+    fn index_value<'s>(&'s self, value: &'s Value) -> Option<&'s Value> {
         let value = if let Expr::Local(id) = value.value {
             let Component::Word(word) = self.nodes[*self.locals.get(&id)?] else { return None };
             &self.words[word]
         } else { value };
         independent(value).then_some(value)
+    }
+
+    pub(super) fn row_slot(&self, index: &Value) -> Option<(usize, usize)> {
+        let table = self.table.as_ref()?;
+        let selected = table.selected.as_ref()?;
+        let index = self.index_value(index)?;
+        let slot = if selected.dynamic {
+            if !dce::same_scalar(&selected.index, index) { return None; }
+            0
+        } else {
+            constant_index(index)?
+        };
+        Some((slot, *table.rows.get(slot)?))
     }
 
     pub(super) fn select_row(&mut self, target: &Value) -> Option<()> {
@@ -110,22 +128,16 @@ impl<'a> RecordVersions<'a> {
         if self.table.as_ref()?.selected.is_some() { return Some(()); }
         let index = self.index_value(index)?.clone();
         let mut table = self.table.take()?;
-        let position = match &index.value {
-            Expr::Constant(bytes) if bytes.len() == 32 && bytes[..28] == [0; 28] =>
-                Some(u32::from_be_bytes(bytes[28..].try_into().ok()?) as usize),
-            _ => None,
-        };
-        let slot = position.unwrap_or(0);
-        let original = *table.rows.get(slot)?;
-        let stride = table.offsets[slot + 1] - table.offsets[slot];
-        if position.is_none() {
+        let dynamic = constant_index(&index).is_none();
+        let stride = table.offsets[1] - table.offsets[0];
+        if dynamic {
             let mut width = 0;
             self.common_row(&table.rows, &mut width)?;
             if width != stride || !table.offsets.windows(2).all(|w| w[1] - w[0] == stride) {
                 return None;
             }
         }
-        table.selected = Some(Selection { index, original, position, stride });
+        table.selected = Some(Selection { index, dynamic, stride });
         self.table = Some(table);
         Some(())
     }
@@ -160,11 +172,74 @@ impl<'a> RecordVersions<'a> {
     }
 }
 
+enum Piece<'a> {
+    Table(u32, u32),
+    Previous(u32, u32),
+    Fields(Vec<Segment<'a>>),
+    BeforeIndex,
+    AfterIndex,
+}
+
+#[derive(Default)]
+struct Output<'a> {
+    pieces: Vec<Piece<'a>>,
+    previous: HashMap<usize, (u32, u32)>,
+    size: u32,
+    segments: usize,
+}
+
+impl<'a> Output<'a> {
+    fn unchanged(&mut self, start: u32, end: u32) {
+        if end > start {
+            self.pieces.push(Piece::Table(start, end - start));
+            self.size += end - start;
+        }
+    }
+
+    fn append(
+        &mut self, versions: &RecordVersions<'a>, table: &LiteralTable,
+        selection: &Selection, edits: &BTreeMap<usize, usize>,
+    ) -> Option<()> {
+        let mut cursor = 0;
+        for (&slot, &id) in edits {
+            let start = table.offsets[slot];
+            let end = table.offsets[slot + 1];
+            if selection.dynamic {
+                self.pieces.push(Piece::BeforeIndex);
+            } else {
+                self.unchanged(cursor, start);
+            }
+            if let Some(&(at, len)) = self.previous.get(&id) {
+                self.pieces.push(Piece::Previous(at, len));
+                self.size += len;
+            } else {
+                let mut fields = Vec::new();
+                let (len, _) = versions.layout(id, true, 0, &mut fields)?;
+                self.segments += fields.len();
+                if self.segments > 4096 { return None; }
+                if !selection.dynamic {
+                    self.previous.insert(id, (self.size, len));
+                }
+                self.pieces.push(Piece::Fields(fields));
+                self.size += len;
+            }
+            if selection.dynamic {
+                self.pieces.push(Piece::AfterIndex);
+                self.size += table.data.len() as u32 - selection.stride;
+                return Some(());
+            }
+            cursor = end;
+        }
+        self.unchanged(cursor, table.data.len() as u32);
+        Some(())
+    }
+}
+
 struct SerializedVersions<'a> {
     table: LiteralTable,
     selection: Selection,
     words: Vec<Value>,
-    parts: Vec<Option<Vec<Segment<'a>>>>,
+    pieces: Vec<Piece<'a>>,
     size: u32,
     framed: bool,
     op: u8,
@@ -192,29 +267,34 @@ impl<'a> SerializedVersions<'a> {
         }
         let mut table = versions.table.take()?;
         let selection = table.selected.take()?;
-        let mut size = 0u32;
-        let mut parts = Vec::new();
-        let mut segments = 0;
+        let mut result = Output::default();
         for output in outputs {
-            let Component::Rows(row) = versions.nodes[versions.lookup(output)?] else { return None };
-            size = size.checked_add(table.data.len() as u32)?;
-            if let Some(id) = row {
-                let mut out = Vec::new();
-                let (len, _) = versions.layout(id, true, 0, &mut out)?;
-                size = size.checked_sub(selection.stride)?.checked_add(len)?;
-                segments += out.len();
-                if segments > 4096 || out.iter().any(|s|
-                    matches!(s, Segment::Word(i, _) if !independent(&versions.words[*i]))) {
-                    return None;
-                }
-                parts.push(Some(out));
-            } else {
-                parts.push(None);
-            }
-            if size > 256 * 1024 { return None; }
+            let Component::Rows(edits) = &versions.nodes[versions.lookup(output)?] else { return None };
+            result.append(&versions, &table, &selection, edits)?;
+            if result.size > 256 * 1024 { return None; }
         }
-        Some(Self { table, selection, words: versions.words, parts, size,
-            framed: matches!(value.ty, Ty::Struct { .. }), op })
+        Some(Self { table, selection, words: versions.words, pieces: result.pieces,
+            size: result.size, framed: matches!(value.ty, Ty::Struct { .. }), op })
+    }
+
+    fn operands(&self) -> Vec<usize> {
+        let mut used = vec![false; self.words.len()];
+        let dependencies = |i: usize, used: &mut [bool]| {
+            analysis::visit(&self.words[i], &mut |expr| {
+                if let Expr::Local(id) = expr { used[*id] = true; }
+            });
+        };
+        for piece in &self.pieces {
+            if let Piece::Fields(fields) = piece {
+                for segment in fields {
+                    if let Segment::Word(id, _) = segment { dependencies(*id, &mut used); }
+                }
+            }
+        }
+        for id in (0..used.len()).rev() {
+            if used[id] { dependencies(id, &mut used); }
+        }
+        used.iter().enumerate().filter_map(|(id, &live)| live.then_some(id)).collect()
     }
 }
 
@@ -222,13 +302,14 @@ impl Generator<'_> {
     pub(in crate::codegen) fn versioned_exit(&self, program: &Program) -> Result<bool> {
         let Some(plan) = SerializedVersions::plan(program) else { return Ok(false) };
         let a = &self.a;
-        let scope = Scope::default();
+        let mut scope = Scope::default();
         let table = &plan.table;
         let size = table.data.len() as u32;
         let selected = &plan.selection;
-        let dynamic = selected.position.is_none();
-        let base = if dynamic { 96 } else { 0 };
-        if dynamic {
+        let operands = plan.operands();
+        let workspace = if selected.dynamic { 96 } else { 0 };
+        let base = workspace + 32 * u32::try_from(operands.len())?;
+        if selected.dynamic {
             self.stack(&scope, &selected.index, 32, 0)?;
             a.dup(0, 32);
             a.push_word(table.rows.len() as u32);
@@ -245,10 +326,16 @@ impl Generator<'_> {
             a.dup(32, 32);
             a.op(SUB);
         }
+        for (slot, id) in operands.into_iter().enumerate() {
+            let pos = workspace + 32 * slot as u32;
+            self.stack(&scope, &plan.words[id], 32, pos)?;
+            scope.vars.insert(id, pos);
+        }
         a.push(&table.data);
         let mut start = base + size;
         let span = start + 32;
-        if plan.parts.iter().flatten().flatten().any(|s| matches!(s, Segment::Span(..))) {
+        if plan.pieces.iter().any(|piece| matches!(piece, Piece::Fields(fields)
+            if fields.iter().any(|s| matches!(s, Segment::Span(..))))) {
             a.dup(0, 32);
             a.push_word(base);
             a.op(ADD);
@@ -258,34 +345,33 @@ impl Generator<'_> {
             start = span + selected.stride;
         }
         if plan.framed { a.push(&plan.size.to_le_bytes()); }
-        for part in plan.parts {
-            let Some(segments) = part else {
-                a.pair(base, size, DUP);
-                continue;
-            };
-            if let Some(i) = selected.position {
-                a.pair(base, table.offsets[i], DUP);
-            } else {
-                a.push(&base.to_be_bytes());
-                a.dup(0, 4);
-                a.op(DUP);
-            }
-            for segment in segments {
-                match segment {
-                    Segment::Prefix(len) => a.push(&len.to_le_bytes()),
-                    Segment::Literal([]) => (),
-                    Segment::Literal(bytes) => a.push(bytes),
-                    Segment::Word(index, width) => self.stack(&scope, &plan.words[index], width, 0)?,
-                    Segment::Span(off, length) => a.pair(span + off, length, DUP),
+        let payload = start + if plan.framed { 4 } else { 0 };
+        for piece in plan.pieces {
+            match piece {
+                Piece::Table(off, len) => a.pair(base + off, len, DUP),
+                Piece::Previous(off, len) => a.pair(payload + off, len, DUP),
+                Piece::BeforeIndex => {
+                    a.push(&base.to_be_bytes());
+                    a.dup(0, 4);
+                    a.op(DUP);
                 }
-            }
-            if let Some(i) = selected.position {
-                let end = table.offsets[i + 1];
-                if end < size { a.pair(base + end, size - end, DUP); }
-            } else {
-                a.dup(32, 4);
-                a.dup(64, 4);
-                a.op(DUP);
+                Piece::AfterIndex => {
+                    a.dup(32, 4);
+                    a.dup(64, 4);
+                    a.op(DUP);
+                }
+                Piece::Fields(fields) => for segment in fields {
+                    match segment {
+                        Segment::Prefix(len) => a.push(&len.to_le_bytes()),
+                        Segment::Literal([]) => (),
+                        Segment::Literal(bytes) => a.push(bytes),
+                        Segment::Word(id, width) => match scope.vars.get(&id) {
+                            Some(&reg) => a.dup(reg, width),
+                            None => self.stack(&scope, &plan.words[id], width, 0)?,
+                        },
+                        Segment::Span(off, length) => a.pair(span + off, length, DUP),
+                    }
+                },
             }
         }
         a.pair(start, plan.size + if plan.framed { 4 } else { 0 }, plan.op);

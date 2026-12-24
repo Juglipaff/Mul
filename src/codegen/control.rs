@@ -318,10 +318,15 @@ impl Generator<'_> {
             a.push_word(32);
             a.op(MUL);
             let size = a.take();
-            let copy = a.copy(HP);
-            a.append_mem(ptr, size);
+            a.dup(ptr, 4);
+            a.dup(size, 4);
+            a.op(DUP);
+            a.dup(HP, 32);
+            a.dup(size, 32);
+            a.op(ADD);
+            a.pair(HP, 32, SWAP);
+            a.store(ptr);
             a.write(dest, item, 32);
-            a.set(ptr, copy);
             return Ok(());
         }
         let place = self.place(scope, target)?;

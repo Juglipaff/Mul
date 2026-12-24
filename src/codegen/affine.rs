@@ -135,41 +135,66 @@ fn replacement(prefix: &[Stmt], output: &Value) -> Option<(usize, Value)> {
     (size(&result) < original).then_some((start, result))
 }
 
+fn scalar_step(stmt: &Stmt) -> Option<(Local, &Value)> {
+    let (id, value) = match stmt {
+        Stmt::Decl { binding, value } => (*binding, value),
+        Stmt::Assign { target, value } => (analysis::local(target)?, value),
+        _ => return None,
+    };
+    (value.ty == Ty::Uint).then_some((id, value))
+}
+
+fn has_divisor_check(value: &Value) -> bool {
+    let mut checked = false;
+    analysis::visit(value, &mut |expr| {
+        checked |= matches!(expr, Expr::Binary { check_divisor: true, .. });
+    });
+    checked
+}
+
+fn remove_identities(value: &mut Value) {
+    analysis::children(value, remove_identities);
+    if let Some(input) = bindings::identity_operand(&value.value) {
+        *value = input.clone();
+    }
+}
+
 fn ordered_replacement(prefix: &[Stmt], output: &Value) -> Option<(usize, Value)> {
-    if output.ty != Ty::Uint || !mutation::scalar(output) || size(output) > 64 { return None; }
+    if output.ty != Ty::Uint || size(output) > 64 { return None; }
+    let steps = prefix.iter().rev().map_while(scalar_step);
+    if !steps.clone().any(|(_, value)| has_divisor_check(value)) { return None; }
+    if !expressions::stackable(output) || !analysis::repeatable(output) { return None; }
     let mut result = output.clone();
     let mut start = prefix.len();
     let mut checked = false;
-    for (index, stmt) in prefix.iter().enumerate().rev() {
-        let (id, value) = match stmt {
-            Stmt::Decl { binding, value } => (*binding, value),
-            Stmt::Assign { target, value } if let Some(id) = analysis::local(target) => (id, value),
-            _ => break,
-        };
-        if value.ty != Ty::Uint { break; }
+    for (id, value) in steps {
+        if size(value) > 64 { break; }
         if mutation::scalar(value) {
             let uses = analysis::uses(&result, id);
-            let nodes = size(value);
-            if uses == 0 || (uses > 1 && (uses > 2 || nodes > 3))
-                || size(&result) + nodes * uses > 64 { break; }
-            inline::substitute(&mut result, &[id], std::slice::from_ref(value));
+            if uses == 0 || uses > 2 { break; }
+            let mut input = value.clone();
+            remove_identities(&mut input);
+            let nodes = size(&input);
+            if (uses > 1 && nodes > 3) || size(&result) + nodes * uses > 64 { break; }
+            inline::substitute(&mut result, &[id], &[input]);
         } else {
-            if !analysis::repeatable(value) || !substitute_first(&mut result, id, value) { break; }
+            if !has_divisor_check(value) || !analysis::repeatable(value)
+                || !substitute_first(&mut result, id, value) { break; }
             checked = true;
         }
-        start = index;
+        start -= 1;
     }
     checked.then_some((start, result))
 }
 
-pub(super) fn simplify_exit(body: &mut Block, ordered: bool) {
+pub(super) fn simplify_exit(body: &mut Block) {
     let Some((exit, prefix)) = body.split_last_mut() else { return };
     let out = match exit {
         Stmt::Halt(Some(value)) | Stmt::Revert(Some(value)) => value,
         Stmt::Return(values) if values.len() == 1 => &mut values[0],
         _ => return,
     };
-    let plan = if ordered { ordered_replacement(prefix, out) } else { None };
+    let plan = ordered_replacement(prefix, out);
     if let Some((start, result)) = plan.or_else(|| replacement(prefix, out)) {
         *out = result;
         let last = body.len()-1;

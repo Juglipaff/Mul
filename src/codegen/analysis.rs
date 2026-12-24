@@ -49,7 +49,7 @@ pub(super) fn discardable_op(expr: &Expr, pure: impl FnOnce(FunctionId) -> bool)
     }
 }
 
-fn unsigned_constant(value: &Value, n: u8) -> bool {
+pub(super) fn unsigned_constant(value: &Value, n: u8) -> bool {
     value.ty == Ty::Uint && matches!(&value.value, Expr::Constant(bytes)
         if bytes.len() == 32 && bytes[..31].iter().all(|b| *b == 0) && bytes[31] == n)
 }

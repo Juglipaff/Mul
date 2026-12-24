@@ -322,6 +322,142 @@ fn span(t: &mut Tape, limit: Option<u32>) {
     store(t, TOP);
 }
 
+fn lane_word(t: &mut Tape, count: usize, lane: impl Fn(usize) -> u32) {
+    let mut bytes = [0u8; 32];
+    for i in 0..count {
+        let end = 32 - i * 4;
+        bytes[end - 4..end].copy_from_slice(&lane(i).to_be_bytes());
+    }
+    t.push(&bytes);
+}
+
+fn lane(t: &mut Tape, slot: u32, index: usize) {
+    low(t, slot - index as u32 * 4);
+}
+
+fn packed_bounds(t: &mut Tape, base: u32, plan: Packing, nonempty: bool) {
+    let empty = (!nonempty).then(|| {
+        load(t, COUNT);
+        t.number(0);
+        t.op(EQ);
+        t.branch()
+    });
+    for (slot, available) in [(LEFT, 256u128), (RIGHT, 249)] {
+        load(t, slot);
+        load(t, COUNT);
+        t.op(ADD);
+        t.number(available + 1);
+        t.op(LT);
+        t.check();
+    }
+    let secondary = base + if plan.separate { 256 } else { 0 };
+    load(t, NEXT);
+    lane_word(t, 3, |i| [0, base, secondary + 1][i]);
+    t.op(ADD);
+    store(t, NEXT);
+    if let Some(pc) = empty { t.mark(pc); }
+}
+
+fn length_lanes(t: &mut Tape, lengths: &[u32]) {
+    t.push(&[0; 32][..32 - 4 * lengths.len()]);
+    for &slot in lengths.iter().rev() {
+        low(t, slot);
+    }
+}
+
+fn contiguous_row(t: &mut Tape, base: u32, plan: Packing) {
+    let count = plan.tails;
+    let lengths = &[LEFT, ROW, START, LENGTH][..count];
+    load(t, NEXT);
+    lane_word(t, 3, |i| [32, 1, 1][i]);
+    t.op(ADD);
+    load(t, INDEX);
+    t.number(1);
+    t.op(ADD);
+    t.range(SWAP, NEXT, 64);
+    discard(t, 64);
+
+    for j in 1..count {
+        load(t, if j % 2 == 0 { LEFT } else { RIGHT });
+        load(t, INDEX);
+        t.op(ADD);
+        if j >= 2 {
+            t.number(if j == 2 { 67 } else { 33 });
+            t.op(MOD);
+        }
+    }
+    let bytes = (count as u32 - 1) * 32;
+    t.range(SWAP, ROW, bytes);
+    discard(t, bytes);
+    if count == 4 {
+        load(t, LENGTH);
+        load(t, INDEX);
+        t.op(ADD);
+        t.number(256);
+        t.op(LT);
+        t.check();
+    }
+
+    lane_word(t, count, |_| 256);
+    length_lanes(t, lengths);
+    t.op(SUB);
+    lane_word(t, count, |_| 31);
+    t.op(AND);
+    store(t, PADDING);
+    load(t, PADDING);
+    length_lanes(t, lengths);
+    t.op(ADD);
+    lane_word(t, count, |_| 1);
+    t.op(MUL);
+    let head = 32 * (1 + count as u32);
+    lane_word(t, count, |i| {
+        let nested = plan.nested && i + 1 == count;
+        head + 32 * (i as u32 + 1) + 64 * u32::from(nested)
+    });
+    t.op(ADD);
+    store(t, TEMP);
+
+    for field in 0..=count {
+        if field == plan.id {
+            load(t, INDEX);
+        } else {
+            let col = field - usize::from(field > plan.id);
+            if col == 0 {
+                t.number(head.into());
+            } else {
+                t.push(&[0; 28]);
+                lane(t, TEMP, col - 1);
+            }
+        }
+    }
+    for (j, &length) in lengths.iter().enumerate() {
+        if plan.nested && j + 1 == count {
+            load(t, INDEX);
+            t.number(13);
+            t.op(ADD);
+            t.number(64);
+        }
+        load(t, length);
+        match j {
+            0 => lane(t, NEXT, 1),
+            1 => t.push(&(base + if plan.separate { 263 } else { 7 }).to_be_bytes()),
+            2 => t.push(&base.to_be_bytes()),
+            3 => lane(t, NEXT, 2),
+            _ => unreachable!(),
+        }
+        low(t, length);
+        t.op(DUP);
+        t.push(&ZERO.to_be_bytes());
+        lane(t, PADDING, j);
+        t.op(DUP);
+    }
+    load(t, TOP);
+    t.push(&[0; 28]);
+    lane(t, TEMP, count - 1);
+    t.op(ADD);
+    store(t, TOP);
+}
+
 fn packed_row(t: &mut Tape, base: u32, plan: Packing, snapshot: bool) {
     increment(t, INDEX, 1);
     if plan.tails > 1 {
@@ -472,6 +608,17 @@ fn reference(layout: Layout<'_>, bank: Option<&[u8]>, output: Output) -> Vec<u8>
     let mut t = Tape::default();
     let snapshot = matches!(output, Output::Snapshot);
     let base = setup(&mut t, layout, bank, snapshot);
+    let contiguous = matches!(layout, Layout::Packing(plan) if plan.tails >= 2 && !snapshot && !plan.external_width);
+    let empty_exit = if contiguous && matches!(output, Output::Return | Output::Revert | Output::Saved) {
+        t.range(DUP, COUNT + 31, 1);
+        let nonempty = t.branch();
+        let encoded = frame(&[word(32), word(0)].concat());
+        t.push(&encoded);
+        let op = if matches!(output, Output::Revert) { REVERT } else { RETURN };
+        t.range(op, base + bank.unwrap().len() as u32, encoded.len() as u32);
+        t.mark(nonempty);
+        true
+    } else { false };
     load(&mut t, TOP);
     store(&mut t, OUTPUT);
     t.push(&[0; 4]);
@@ -480,14 +627,18 @@ fn reference(layout: Layout<'_>, bank: Option<&[u8]>, output: Output) -> Vec<u8>
     store(&mut t, BODY);
     let encode = t.0.len() as u32;
     reserve_offsets(&mut t);
+    if contiguous && let Layout::Packing(plan) = layout {
+        packed_bounds(&mut t, base, plan, empty_exit);
+    }
     let head = t.0.len() as u32;
     load(&mut t, INDEX);
     load(&mut t, COUNT);
     t.op(EQ);
     let end = t.branch();
     write_offset(&mut t, TABLE, None);
-    increment(&mut t, NEXT, 32);
+    if !contiguous { increment(&mut t, NEXT, 32); }
     match layout {
+        Layout::Packing(plan) if contiguous => contiguous_row(&mut t, base, plan),
         Layout::Packing(plan) => packed_row(&mut t, base, plan, snapshot),
         Layout::Consecutive { stride, extra } => sequence_row(&mut t, base, stride, extra),
         Layout::Ragged { starts, step, reordered, .. } => {

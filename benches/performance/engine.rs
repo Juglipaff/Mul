@@ -1,7 +1,9 @@
 use super::*;
 use revm::{Database, DatabaseCommit, Evm, EvmContext, InMemoryDB, Inspector, inspector_handle_register};
 use revm::interpreter::{CallInputs, CallOutcome, Interpreter};
-use revm::primitives::{AccountInfo, ExecutionResult, Log, Output, ResultAndState, SpecId, TxKind, U256};
+use revm::primitives::{
+    AccountInfo, ExecutionResult, HaltReason, Log, OutOfGasError, Output, ResultAndState, SpecId, TxKind, U256,
+};
 
 pub const LIMIT: u64 = 100_000_000;
 
@@ -38,11 +40,12 @@ impl<DB: Database> Inspector<DB> for Trace {
 }
 
 fn transact(db: &mut InMemoryDB, to: TxKind, data: &[u8], value: u128, trace: &mut Trace) -> ResultAndState {
-    transact_on(db, to, data, value, trace, SpecId::CANCUN)
+    transact_on(db, to, data, value, trace, SpecId::CANCUN, LIMIT)
 }
 
 fn transact_on(
     db: &mut InMemoryDB, to: TxKind, data: &[u8], value: u128, trace: &mut Trace, spec: SpecId,
+    gas_limit: u64,
 ) -> ResultAndState {
     Evm::builder()
         .with_db(db)
@@ -59,7 +62,7 @@ fn transact_on(
             tx.transact_to = to;
             tx.value = U256::from(value);
             tx.data = data.to_vec().into();
-            tx.gas_limit = if spec == SpecId::PRAGUE { 20_000_000 } else { LIMIT };
+            tx.gas_limit = gas_limit;
             tx.gas_price = U256::ZERO;
         })
         .append_handler_register(inspector_handle_register)
@@ -152,10 +155,21 @@ impl Env {
         self.measure_on(case, label, program, SpecId::CANCUN, &[])
     }
 
+    pub const BEHAVIOR_LIMIT: u64 = 20_000_000;
+
     pub fn measure_on(
         &self, case: &Case, label: &str, program: Option<&[u8]>, spec: SpecId,
         contracts: &[([u8; 20], Vec<u8>)],
     ) -> (Value, Effects) {
+        let limit = if spec == SpecId::PRAGUE { Self::BEHAVIOR_LIMIT } else { LIMIT };
+        self.measure_limited(case, label, program, spec, contracts, limit)
+            .unwrap_or_else(|reason| panic!("{} / {label}: out of gas ({reason:?}), limit {limit}", case.name))
+    }
+
+    pub fn measure_limited(
+        &self, case: &Case, label: &str, program: Option<&[u8]>, spec: SpecId,
+        contracts: &[([u8; 20], Vec<u8>)], gas_limit: u64,
+    ) -> Result<(Value, Effects), OutOfGasError> {
         let (mut db,input) = match program {
             Some(code) => (self.vm.clone(),abi("multicall(bytes)",&[Token::Bytes(code.to_vec())])),
             None => (self.native.clone(),case.native.clone()),
@@ -166,7 +180,7 @@ impl Env {
             db.insert_account_info(Address::from(*address), info);
         }
         let mut trace = Trace::default();
-        let run = transact_on(&mut db,TxKind::Call(self.executor),&input,case.value,&mut trace,spec);
+        let run = transact_on(&mut db, TxKind::Call(self.executor), &input, case.value, &mut trace, spec, gas_limit);
         let tag = format!("{} / {label}",case.name);
         let gas = run.result.gas_used();
         let refund = match &run.result {
@@ -179,6 +193,8 @@ impl Env {
                 assert_eq!(output.as_ref(),case.expected.as_slice(),"{tag}: wrong revert");
                 0
             }
+            ExecutionResult::Halt { reason: HaltReason::OutOfGas(reason), .. }
+                if matches!(reason, OutOfGasError::Basic | OutOfGasError::Memory) => return Err(*reason),
             other => panic!("{tag}: unexpected result {other:?}"),
         };
         let count = trace.calls.iter().filter(|call| call.0==self.executor).count();
@@ -211,7 +227,7 @@ impl Env {
             metrics["copied_bytes"] = json!(bytes);
             metrics["dup_count"] = json!(count);
         }
-        (metrics,Effects {calls:trace.calls,storage,balances,logs:run.result.logs().to_vec()})
+        Ok((metrics, Effects { calls: trace.calls, storage, balances, logs: run.result.logs().to_vec() }))
     }
 }
 

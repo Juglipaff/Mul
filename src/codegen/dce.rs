@@ -26,13 +26,13 @@ fn trim(body: &mut Block) -> Flow {
             break;
         }
     }
-    let ordered = body.windows(2).any(|pair| {
+    let fold_first = body.windows(2).any(|pair| {
         increment(&pair[0]).is_some_and(|(_, delta)| !mutation::scalar(delta))
             && same_increment(&pair[0], &pair[1])
     });
-    if ordered { fold_increments(body); }
-    affine::simplify_exit(body, ordered);
-    if !ordered { fold_increments(body); }
+    if fold_first { fold_increments(body); }
+    affine::simplify_exit(body);
+    if !fold_first { fold_increments(body); }
     flow
 }
 
@@ -249,13 +249,17 @@ fn forward_slice_width(push: &mut Value, id: Local, value: &Value) -> bool {
     false
 }
 
-fn forward_scalar(stmt: &mut Stmt, id: Local, value: &Value) -> bool {
+fn forward_value(stmt: &mut Stmt, id: Local, value: &mut Value) -> bool {
     let consumer = match stmt {
         Stmt::Expr(push) => return forward_slice_width(push, id, value),
         Stmt::Decl { value, .. } | Stmt::Halt(Some(value)) | Stmt::Revert(Some(value)) => value,
         Stmt::Return(values) if values.len() == 1 => &mut values[0],
         _ => return false,
     };
+    if analysis::local(consumer) == Some(id) && consumer.ty == value.ty {
+        std::mem::swap(consumer, value);
+        return true;
+    }
     if value.ty == Ty::Bytes && analysis::local(value).is_some()
         && let Expr::Call { target: Target::Decode { .. }, args, .. } = &mut consumer.value
         && analysis::local(&args[0]) == Some(id)
@@ -279,9 +283,9 @@ pub(super) fn forward_returns(body: &mut Block) {
     let Some(Stmt::Return(_)) = body.last() else { return };
     fold_increments(body);
     let mut exit = body.pop().unwrap();
-    while let Some(Stmt::Assign { target, value }) = body.last()
+    while let Some(Stmt::Assign { target, value }) = body.last_mut()
         && let Some(id) = analysis::local(target)
-        && forward_scalar(&mut exit, id, value)
+        && forward_value(&mut exit, id, value)
     {
         body.pop();
     }
@@ -354,9 +358,9 @@ impl Sweep<'_> {
         }
         let mut pending = compact.into_iter().rev().peekable();
         while let Some(mut stmt) = pending.next() {
-            while let Some(Stmt::Decl { binding, value }) = pending.peek()
+            while let Some(Stmt::Decl { binding, value }) = pending.peek_mut()
                 && !live.contains(binding) && !self.stores.contains(binding)
-                && forward_scalar(&mut stmt, *binding, value)
+                && forward_value(&mut stmt, *binding, value)
             {
                 pending.next();
             }

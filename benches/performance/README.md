@@ -10,6 +10,29 @@ MUL_BENCH_FILTER=array cargo bench --bench performance
 
 The optional filter matches a case-sensitive substring of the case name. An empty selection fails. The table and largest transaction gas deltas go to stderr. Stdout gets one JSON report after all selected cases succeed. If using a shell wrapper that rewrites Cargo output, invoke Cargo directly or through `rtk proxy cargo`.
 
+## Performance cliffs
+
+Run the property tests and the reproducible benchmark with the same pinned fixtures.
+
+```sh
+cargo test --locked --release --test performance_cliffs
+cargo bench --locked --bench performance_cliffs > cliffs.json
+MUL_BENCH_FILTER=projection/edit_rows MUL_CLIFF_SEED=94 cargo bench --locked --bench performance_cliffs > replay.json
+```
+
+The benchmark uses seeds 17 and 94 by default. To replay a property failure, use the reported sweep name and seed (0 through 65535). Each seed selects input data, an additional size within the sweep range and a combination of local bindings and helper calls. The series also cover branch inversion, named guards, result temporaries and workload-specific rewrites. Runtime series keep both Mul and handwritten programs fixed while varying transaction values or contract replies. Generated series vary program structure or embedded data.
+
+Each comparison checks outputs, reverts and observable effects on Prague and Cancun. Only Cancun supplies gas figures. The report scores execution gas and total transaction gas independently.
+
+* `handwritten` means a Mul form exceeded 3× its matched handwritten V1 gas.
+* `equivalent` means a Mul form exceeded 3× the fastest equivalent Mul form at that size. A standalone control with a separate handwritten baseline has its own budget and stays outside the dispatch comparison.
+* `jump` flags a greater than 3× gas increase between neighboring sizes up to a doubling (including zero to one) when V1 stays within 3×. It also flags rising gas when the Mul to V1 ratio more than triples between samples.
+* `acceleration` checks four sizes in a doubling sequence. Each positive gas increment must exceed 3× the previous increment twice in succession, while the matched reference does not show the same pattern. This can reveal repeated copying even when a large fixed cost hides the difference in totals.
+
+Growth checks stop at invalid samples and changes between success and revert. Growth findings are diagnostic signals. Inspect the raw series before attributing a jump to the compiler.
+
+Stdout receives JSON with the requested sizes, measured forms, gas, bytecode sizes and hashes, step counts, copy traffic and peak frame sizes. Each series lists `invalid` comparisons separately from `findings`. Invalid measurements never count as cheap programs. The benchmark exits unsuccessfully after printing the report if either list contains entries. Multiple findings can refer to one program.
+
 ## Comparison
 
 Each input runs three times, once per implementation.

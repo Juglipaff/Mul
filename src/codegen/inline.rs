@@ -260,5 +260,9 @@ pub(super) fn expand(program: &mut Program) {
     let pass=Inliner::collect(&program.functions,&sites);
     if pass.0.is_empty() { return; }
     pass.block(&mut program.body);
-    for f in &mut program.functions { pass.block(&mut f.body); }
+    flow::normalize_guards(&mut program.body);
+    for f in &mut program.functions {
+        pass.block(&mut f.body);
+        flow::normalize_guards(&mut f.body);
+    }
 }

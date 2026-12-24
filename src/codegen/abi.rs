@@ -174,7 +174,7 @@ impl Generator<'_> {
             a.require(a.bin(a.read(start,4),EQ,a.raw(&hash)));
             start = a.add(start,4);
         }
-        let (values,tail) = a.decode_tuple(slots,start,end)?;
+        let (values,tail) = a.decode_tuple::<true>(slots,start,end)?;
         a.require(a.bin(tail,EQ,end));
         Ok(values)
     }
@@ -318,7 +318,7 @@ impl Asm {
         });
     }
 
-    fn decode_tuple(&self, fields: &[Slot], start: Reg, end: Reg) -> Result<(Vec<Reg>,Reg)> {
+    fn decode_tuple<const MATERIALIZE: bool>(&self, fields: &[Slot], start: Reg, end: Reg) -> Result<(Vec<Reg>,Reg)> {
         let size = self.num(Slot::size(fields)?);
         self.bounds(start,size,end);
         let mut offset = 0;
@@ -326,15 +326,19 @@ impl Asm {
         let mut out = Vec::new();
         for field in fields {
             let mark = self.checkpoint();
-            let value = self.decode_slot(field,start,self.add(start,offset),tail,end)?;
-            self.release(mark,&[value]);
-            out.push(value);
+            let value = self.decode_slot::<MATERIALIZE>(field,start,self.add(start,offset),tail,end)?;
+            if MATERIALIZE {
+                self.release(mark,&[value]);
+                out.push(value);
+            } else {
+                self.release(mark, &[]);
+            }
             offset += field.head()?;
         }
         Ok((out,tail))
     }
 
-    fn decode_slot(&self, slot: &Slot, base: Reg, head: Reg, tail: Reg, end: Reg) -> Result<Reg> {
+    fn decode_slot<const MATERIALIZE: bool>(&self, slot: &Slot, base: Reg, head: Reg, tail: Reg, end: Reg) -> Result<Reg> {
         let ptr = if slot.dynamic() {
             self.require(self.bin(self.read(head,32),EQ,self.bin(tail,SUB,base)));
             self.copy(tail)
@@ -359,7 +363,7 @@ impl Asm {
                 let value = self.read(ptr,n);
                 let padded = self.bin(value,SHL,self.num(8*(32-n)));
                 self.require(self.bin(padded,EQ,self.read(ptr,32)));
-                self.wrap(value,n)
+                if MATERIALIZE { self.wrap(value,n) } else { ptr }
             }
             Slot::Int(_) | Slot::Uint(_) | Slot::Address | Slot::Bool => {
                 let value = self.read(ptr,32);
@@ -367,11 +371,11 @@ impl Asm {
                 value
             }
             Slot::Tuple(ts) => {
-                let (values,next) = self.decode_tuple(ts,ptr,end)?;
+                let (values,next) = self.decode_tuple::<MATERIALIZE>(ts,ptr,end)?;
                 if slot.dynamic() {
                     self.set(tail,next);
                 }
-                self.sequence(&values)
+                if MATERIALIZE { self.sequence(&values) } else { ptr }
             }
             Slot::Array(elem,count) => {
                 let (n,start) = match count {
@@ -390,14 +394,17 @@ impl Asm {
                 let size = self.bin(n,MUL,stride);
                 self.bounds(start,size,end);
                 let next = self.bin(start,ADD,size);
-                if count.is_none() && elem.unrestricted() {
-                    self.set(tail,next);
+                if elem.unrestricted() && (count.is_none() || !MATERIALIZE) {
+                    if slot.dynamic() { self.set(tail,next); }
                     return Ok(ptr);
                 }
-                let result = self.copy(HP);
-                self.append(n,32);
+                let result = if MATERIALIZE {
+                    let dest = self.copy(HP);
+                    self.append(n,32);
+                    dest
+                } else { ptr };
                 if let Some(fields) = record_fields(elem) {
-                    self.reserve(size);
+                    if MATERIALIZE { self.reserve(size); }
                     self.isolated(|| {
                         self.set(tail, start);
                         let done = self.label();
@@ -410,8 +417,10 @@ impl Asm {
                         self.push_word(32);
                         self.op(SUB);
                         let limit = self.take();
-                        let dest = self.add(result, 32);
-                        let last = self.walk_records(start, n, limit, fields, RecordOutput::Materialize(dest), fail);
+                        let output = if MATERIALIZE {
+                            RecordOutput::Materialize(self.add(result, 32))
+                        } else { RecordOutput::Ignore };
+                        let last = self.walk_records(start, n, limit, fields, output, fail);
                         self.dup(last, 32);
                         self.push_word(32);
                         self.op(ADD);
@@ -424,11 +433,11 @@ impl Asm {
                     })?;
                     return Ok(result);
                 }
-                self.reserve(self.scale(n,true));
+                if MATERIALIZE { self.reserve(self.scale(n,true)); }
                 self.repeat(n,|i| {
                     let pos = self.bin(start,ADD,self.bin(i,MUL,stride));
-                    let value = self.decode_slot(elem,start,pos,next,end)?;
-                    self.write(self.element(result,i),value,32);
+                    let value = self.decode_slot::<MATERIALIZE>(elem,start,pos,next,end)?;
+                    if MATERIALIZE { self.write(self.element(result,i),value,32); }
                     Ok(())
                 })?;
                 if slot.dynamic() {
@@ -576,6 +585,9 @@ impl Generator<'_> {
         if let Some(source) = analysis::local(&args[0]) {
             let consumed = self.wire_exit(scope, source, *binding, slots, rest, false)?;
             if consumed > 0 { return Ok(consumed); }
+            if self.projected_reply(scope, source, *binding, slots, rest)? {
+                return Ok(body.len());
+            }
         }
         if let Some(source) = analysis::local(&args[0])
             && self.edit_records(scope, scope.vars[&source], *binding, slots, rest)?

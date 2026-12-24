@@ -1234,6 +1234,48 @@ impl Generator<'_> {
         Ok(())
     }
 
+    pub(in crate::codegen) fn empty_packed_batch(&self, scope: &Scope, body: &[Stmt]) -> Option<Local> {
+        let at = body.iter().position(|s| matches!(s, Stmt::While(_)))?;
+        let (prefix, tail) = body.split_at(at);
+        let [Stmt::While(inner), rest @ ..] = tail else { return None };
+        let RecordLoop { at, id, fields, steps } = RecordLoop::parse(scope, prefix, inner)?;
+        if at == 0 { return None; }
+        let count = batch_count(prefix, &steps)?;
+        let plan = VariableRecord::parse(fields, rest, id)?;
+        if !plan.multiple || plan.guard.is_some() || plan.native.is_some() { return None; }
+        let Destination::Exit(op) = plan.destination else { return None };
+        let pure = std::collections::HashSet::new();
+        let mut source = None;
+        for stmt in prefix.iter().rev() {
+            let Stmt::Decl { binding, value } = stmt else { return None };
+            if !analysis::discardable(value, &pure) { return None; }
+            if *binding == count {
+                source = Some(value.clone());
+            } else if let Some(expr) = &mut source
+                && matches!(value.value, Expr::Local(_) | Expr::Call { target: Target::Builtin(Builtin::CallValue), .. })
+            {
+                substitute(expr, &[(*binding, value.clone())]);
+            }
+        }
+        let lane = input_byte(&source?)?;
+        let a = &self.a;
+        let live = a.label();
+        a.op(CALLVALUE);
+        a.store(SCRATCH);
+        a.pair(SCRATCH + lane, 1, DUP);
+        a.branch_top(live);
+        let header = if plan.selector.is_some() { 68u32 } else { 64u32 };
+        a.push(&header.to_le_bytes());
+        if let Some(sig) = plan.selector { a.push(&sig); }
+        a.push_word(32);
+        a.push_word(0);
+        a.dup(HP, 4);
+        a.push(&(header + 4).to_be_bytes());
+        a.op(op);
+        a.mark(live);
+        Some(count)
+    }
+
     pub(in crate::codegen) fn pack_loop(&self, scope: &Scope, prefix: &[Stmt], body: &Block, rest: &[Stmt]) -> Result<bool> {
         let normalized = filtered_append(body);
         let body = normalized.as_ref().unwrap_or(body);
@@ -1748,6 +1790,236 @@ fn batch_count(prefix: &[Stmt], steps: &[Stmt]) -> Option<Local> {
         }
     }
     advanced.then_some(count)
+}
+
+#[derive(Clone, Copy)]
+struct RowOrigin {
+    preceding: Option<usize>,
+    fixed: u32,
+}
+
+enum RowSegment<'a> {
+    Scalar(&'a Value),
+    Fixed(u32),
+    Offset(usize, RowOrigin),
+    Payload(usize),
+}
+
+struct SpanPlan<'a> {
+    source: Local,
+    start: &'a Value,
+    length: &'a Value,
+    check: Option<u32>,
+    limit: Option<(Reg, u32)>,
+    pointer: Reg,
+    variable: bool,
+}
+
+#[derive(Default)]
+struct PackedOffsets<'a> {
+    segments: Vec<RowSegment<'a>>,
+    spans: Vec<SpanPlan<'a>>,
+    fixed: Vec<u32>,
+    header: u32,
+    maximum: u32,
+    zeros: Reg,
+}
+
+impl SliceFacts<'_> {
+    fn span_bound(&self, v: &Value) -> Option<u32> {
+        if let Some(limit) = Self::unsigned_bound(v) { return Some(limit); }
+        if let Some(id) = analysis::local(v) {
+            return self.loop_index_bound(v).or_else(|| Self::unsigned_bound(self.initializer(id)?));
+        }
+        if let Expr::Binary { op: Token::Plus, left, right, .. } = &v.value {
+            return self.span_bound(left)?.checked_add(self.span_bound(right)?);
+        }
+        None
+    }
+}
+
+impl<'a> PackedOffsets<'a> {
+    fn plan(scope: &Scope, facts: &SliceFacts<'_>, fields: &'a [Value]) -> Option<Self> {
+        if !facts.steps.iter().skip(1).all(|s| match s {
+            Stmt::Assign { value, .. } | Stmt::Decl { value, .. } => mutation::scalar(value),
+            _ => false,
+        }) { return None; }
+        let mut plan = Self::default();
+        plan.tuple(scope, facts, fields, RowOrigin { preceding: None, fixed: 0 })?;
+        plan.maximum.checked_add(plan.header)?;
+        (plan.spans.len() >= 2).then_some(plan)
+    }
+
+    fn tuple(&mut self, scope: &Scope, facts: &SliceFacts<'_>, fields: &'a [Value], origin: RowOrigin) -> Option<()> {
+        let width = u32::try_from(fields.len()).ok()?.checked_mul(32)?;
+        self.header = self.header.checked_add(width)?;
+        let first = self.spans.len();
+        let mut head = Vec::new();
+        let insertion = self.segments.len();
+        for field in fields {
+            if mutation::scalar(field) {
+                head.push(RowSegment::Scalar(field));
+                continue;
+            }
+            let lane = self.spans.len();
+            let base = if lane == first {
+                head.push(RowSegment::Fixed(width));
+                RowOrigin { preceding: origin.preceding, fixed: origin.fixed.checked_add(width)? }
+            } else {
+                head.push(RowSegment::Offset(lane - 1, origin));
+                RowOrigin { preceding: Some(lane - 1), fixed: 0 }
+            };
+            if let Expr::Call { target: Target::Constructor, args, .. } = &field.value {
+                self.tuple(scope, facts, args, base)?;
+                continue;
+            }
+            if lane >= 8 { return None; }
+            let (source, start, length, checked) = slice_args(field)?;
+            if !mutation::scalar(start) || !mutation::scalar(length) { return None; }
+            let size = u32::try_from(literal(facts.initializer(source)?)?.len()).ok()?;
+            let start_bound = facts.span_bound(start)?;
+            if start_bound > size { return None; }
+            let proven = facts.span_bound(length).is_some_and(|n| n <= size - start_bound);
+            let limit = if checked && !proven {
+                facts.last_slice_bound(scope, &PreparedSlice {
+                    field: lane, source, start, length, checked, fixed: None, padding: None, lookup: None,
+                })
+            } else { None };
+            let check = (checked && !proven && limit.is_none()).then_some(size.checked_add(1)?);
+            self.maximum = self.maximum.checked_add(size.checked_add(31)?)?;
+            self.header = self.header.checked_add(32)?;
+            self.fixed.push(self.header);
+            self.spans.push(SpanPlan { source, start, length, check, limit, pointer: 0, variable: false });
+            self.segments.push(RowSegment::Payload(lane));
+        }
+        self.segments.splice(insertion..insertion, head);
+        Some(())
+    }
+
+    fn prepare(&mut self, scope: &Scope, count: Reg, a: &Asm) {
+        self.zeros = a.num(0);
+        for span in &mut self.spans {
+            if let Some((width, end)) = span.limit {
+                a.dup(count, 32);
+                a.dup(width, 32);
+                a.op(ADD);
+                a.push_word(end);
+                a.op(LT);
+                a.require_top();
+            }
+            let start = literal(span.start).and_then(number);
+            span.variable = start.is_none();
+            span.pointer = a.add(scope.vars[&span.source], 32 + start.unwrap_or(0) as u32);
+        }
+    }
+
+    fn lane(reg: Reg, index: usize) -> u32 {
+        reg + 28 - index as u32 * 4
+    }
+
+    fn word(a: &Asm, reg: Reg, index: usize) {
+        a.push(&[0; 28]);
+        a.pair(Self::lane(reg, index), 4, DUP);
+    }
+
+    fn emit(&self, g: &Generator<'_>, scope: &Scope, table: &Table) -> Result<()> {
+        let a = &g.a;
+        let mark = a.checkpoint();
+        let total = self.spans.iter().map(|s|
+            u32::from(s.variable) + u32::from(analysis::local(s.length).is_none())).sum();
+        let base = a.reg_group(total);
+        let mut words = 0;
+        let mut spans = Vec::new();
+        for span in &self.spans {
+            let ptr = if span.variable {
+                a.dup(span.pointer, 32);
+                g.stack(scope, span.start, 32, words * 32 + 32)?;
+                a.op(ADD);
+                let reg = base + 32 * words;
+                words += 1;
+                reg
+            } else { span.pointer };
+            let len = if let Some(id) = analysis::local(span.length) {
+                scope.vars[&id]
+            } else {
+                g.stack(scope, span.length, 32, words * 32)?;
+                let reg = base + 32 * words;
+                words += 1;
+                reg
+            };
+            spans.push((ptr, len));
+        }
+        if words != 0 {
+            a.pair(base, words * 32, SWAP);
+            a.pop_top(words * 32);
+        }
+        for (span, &(_, len)) in self.spans.iter().zip(&spans) {
+            if let Some(bound) = span.check {
+                a.dup(len, 32);
+                a.push_word(bound);
+                g.stack(scope, span.start, 32, 64)?;
+                a.op(SUB);
+                a.op(LT);
+                a.require_top();
+            }
+        }
+        let bytes = (8 - spans.len()) * 4;
+        if bytes > 0 { a.push(&[0; 32][..bytes]); }
+        for &(_, len) in spans.iter().rev() { a.dup(len, 4); }
+        let widths = a.take();
+        a.push(&0xffffffe0u32.to_be_bytes().repeat(8));
+        a.dup(widths, 32);
+        a.op(SUB);
+        a.push(&31u32.to_be_bytes().repeat(8));
+        a.op(AND);
+        let pads = a.take();
+        a.dup(widths, 32);
+        a.dup(pads, 32);
+        a.op(ADD);
+        a.push(&1u32.to_be_bytes().repeat(8));
+        a.op(MUL);
+        let mut fixed = [0; 32];
+        for (i, position) in self.fixed.iter().enumerate() {
+            fixed[28 - 4 * i..32 - 4 * i].copy_from_slice(&position.to_be_bytes());
+        }
+        a.push(&fixed);
+        a.op(ADD);
+        let ends = a.take();
+        for segment in &self.segments {
+            match segment {
+                RowSegment::Scalar(value) => g.stack(scope, value, 32, 0)?,
+                RowSegment::Fixed(width) => a.push_word(*width),
+                RowSegment::Offset(lane, origin) => {
+                    Self::word(a, ends, *lane);
+                    if let Some(index) = origin.preceding {
+                        Self::word(a, ends, index);
+                        a.op(SUB);
+                    }
+                    if origin.fixed != 0 {
+                        a.push_word(origin.fixed);
+                        a.op(SUB);
+                    }
+                }
+                RowSegment::Payload(index) => {
+                    let (ptr, len) = spans[*index];
+                    a.dup(len, 32);
+                    a.dup(ptr, 4);
+                    a.dup(len, 4);
+                    a.op(DUP);
+                    a.push(&self.zeros.to_be_bytes());
+                    a.pair(Self::lane(pads, *index), 4, DUP);
+                    a.op(DUP);
+                }
+            }
+        }
+        a.dup(HP, 32);
+        Self::word(a, ends, spans.len() - 1);
+        a.op(ADD);
+        a.pair(HP, 32, SWAP);
+        a.write_record_offset(table);
+        a.release(mark, &[]);
+        Ok(())
+    }
 }
 
 struct Table {
@@ -2497,6 +2769,21 @@ impl Generator<'_> {
             Destination::Bytes(..) => 32,
         };
         let count = limit.map_or_else(|| a.num(0), |id| scope.vars[&id]);
+        let packed = plan.nested || plan.multiple && plan.fields.iter().filter(|f| slice_args(f).is_some()).count() > 2;
+        let mut at = at;
+        if packed && limit.is_some() && plan.edit.is_none() && at + 1 == steps.len() && at > 0
+            && let Stmt::Decl { binding, value: increment } = &steps[at - 1]
+            && let Stmt::Assign { target, value } = &steps[at]
+            && analysis::local(value) == Some(*binding)
+            && let Some(counter) = analysis::local(target)
+            && !plan.fields.iter().any(|field| references(field, counter))
+        {
+            let alias = Stmt::Decl { binding: *binding, value: target.clone() };
+            let advance = Stmt::Assign { target: target.clone(), value: increment.clone() };
+            steps[at - 1] = advance;
+            steps[at] = alias;
+            at += 1;
+        }
         let facts = SliceFacts { prefix: setup, steps: &steps };
         let bound = limit.and_then(|id| facts.count_bound(id));
         let nonempty = limit.is_some() && limit == scope.nonempty_batch;
@@ -2518,8 +2805,13 @@ impl Generator<'_> {
         let empty = (!nonempty && matches!(plan.destination, Destination::Bytes(..))).then_some(end);
         let table = limit.map(|_| a.reserve_table(count, plan.selector, prefix, minimum, empty, bound));
         let start = table.is_none().then(|| a.copy(HP));
-        let first_stride = if plan.nested { None } else { self.first_stride(scope, &steps, &plan, width) };
-        let mut row = if plan.nested { None } else { self.prepare_row(scope, &facts, at, plan.fields, first_stride) };
+        let mut packed_offsets = if packed && nonempty_index.is_some() && at == steps.len() {
+            PackedOffsets::plan(scope, &facts, plan.fields)
+        } else { None };
+        if let Some(layout) = &mut packed_offsets { layout.prepare(scope, count, a); }
+        let regular = !plan.nested && packed_offsets.is_none();
+        let first_stride = if regular { self.first_stride(scope, &steps, &plan, width) } else { None };
+        let mut row = if regular { self.prepare_row(scope, &facts, at, plan.fields, first_stride) } else { None };
         if at == steps.len() && nonempty_index.is_some() && let Some(row) = &mut row {
             for slice in &mut row.slices {
                 if slice.checked && let Some((width, end)) = facts.last_slice_bound(scope, slice) {
@@ -2558,7 +2850,9 @@ impl Generator<'_> {
         }
         let empty_source = !plan.multiple && facts.initializer(plan.source)
             .and_then(literal).is_some_and(|bytes| bytes.is_empty());
-        if let Some(row) = row {
+        if let Some(layout) = packed_offsets {
+            layout.emit(self, &inner, table.as_ref().context("missing array offsets")?)?;
+        } else if let Some(row) = row {
             let terminal = match (&plan.destination, nonempty_index) {
                 (Destination::Exit(op), Some(index)) if at == steps.len() && !plan.multiple =>
                     Some((index, count, *op)),

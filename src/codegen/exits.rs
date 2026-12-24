@@ -34,7 +34,7 @@ enum Component<'a> {
     Literal(&'a [u8]),
     Bytes(Vec<usize>),
     Record(Vec<usize>),
-    Rows(Option<usize>),
+    Rows(BTreeMap<usize, usize>),
     Span(u32, u32),
 }
 
@@ -59,11 +59,9 @@ impl<'a> RecordVersions<'a> {
         match &value.value {
             Expr::Local(id) => self.locals.get(id).copied(),
             Expr::Index { base, index, .. } => {
-                let table = self.table.as_ref()?;
-                let selected = table.selected.as_ref()?;
-                if !dce::same_scalar(&selected.index, self.index_value(index)?) { return None; }
-                let Component::Rows(edit) = self.nodes[self.lookup(base)?] else { return None };
-                Some(edit.unwrap_or(selected.original))
+                let (slot, original) = self.row_slot(index)?;
+                let Component::Rows(edits) = &self.nodes[self.lookup(base)?] else { return None };
+                Some(edits.get(&slot).copied().unwrap_or(original))
             }
             Expr::Field { base, index } => {
                 let Component::Record(fields) = &self.nodes[self.lookup(base)?] else { return None };
@@ -126,9 +124,14 @@ impl<'a> RecordVersions<'a> {
                     next = self.nodes.len() - 1;
                     cursor = base;
                 }
-                if let Expr::Index { base, .. } = &cursor.value {
-                    self.lookup(cursor)?;
-                    self.nodes.push(Component::Rows(Some(next)));
+                if let Expr::Index { base, index, .. } = &cursor.value {
+                    let (slot, _) = self.row_slot(index)?;
+                    let Component::Rows(previous) = &self.nodes[self.lookup(base)?] else { return None };
+                    self.copied_fields = self.copied_fields.checked_add(previous.len())?;
+                    if self.copied_fields > 4096 { return None; }
+                    let mut edits = previous.clone();
+                    edits.insert(slot, next);
+                    self.nodes.push(Component::Rows(edits));
                     next = self.nodes.len() - 1;
                     cursor = base;
                 }
